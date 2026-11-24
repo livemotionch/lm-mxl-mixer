@@ -262,21 +262,24 @@ fn main() {
     // The preview mosaic (lmiomixer's 8-bit engine): PVW, PGM and two source
     // tiles from 1080p v210 into the 1280×720 I420 mosaic, per preview frame.
     if want("preview") {
-        let ids: Vec<String> = (0..8).map(|i| format!("in-{}", i + 1)).collect();
-        let (tx, rx) = lm_mxl_mixer::preview::channel();
-        let mut tap = lm_mxl_mixer::preview::Tap::new(lm_mxl_mixer::preview::layout(&ids), 1.0, 1, W, H, tx);
-        tap.frame_done();
-        let pics: Vec<Option<(&[u8], usize, usize)>> = (0..8).map(|i| Some((if i % 2 == 0 { &a[..] } else { &b[..] }, W, H))).collect();
-        print(
-            "preview mosaic frame (PVW, PGM, 2 sources)",
-            time(frames, || {
-                tap.offer_preview(&a);
-                tap.offer_program(&b);
-                tap.offer_sources(&pics);
-                tap.frame_done();
-                while rx.try_recv().is_ok() {}
-            }),
-        );
+        for n in [8usize, 16] {
+            let ids: Vec<String> = (0..n).map(|i| format!("in-{}", i + 1)).collect();
+            let (tx, rx) = lm_mxl_mixer::preview::channel();
+            let mut tap = lm_mxl_mixer::preview::Tap::new(lm_mxl_mixer::preview::layout(&ids), 1.0, 1, W, H, tx);
+            tap.frame_done();
+            let pics: Vec<Option<(&[u8], usize, usize)>> =
+                (0..n).map(|i| Some((if i % 2 == 0 { &a[..] } else { &b[..] }, W, H))).collect();
+            print(
+                &format!("preview mosaic frame, {n} sources (PVW, PGM, 2 tiles)"),
+                time(frames, || {
+                    tap.offer_preview(&a);
+                    tap.offer_program(&b);
+                    tap.offer_sources(&pics);
+                    tap.frame_done();
+                    while rx.try_recv().is_ok() {}
+                }),
+            );
+        }
     }
     // N distinct visible sources at once: grids of boxes (worst case for
     // the number of inputs; one frame each, so memory traffic is real).

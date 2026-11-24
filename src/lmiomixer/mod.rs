@@ -32,6 +32,7 @@ pub mod pool;
 pub mod render;
 pub mod render10;
 pub mod scale;
+pub mod scale10;
 pub mod simd10;
 #[doc(hidden)]
 pub mod testing;

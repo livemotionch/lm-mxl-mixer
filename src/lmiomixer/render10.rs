@@ -33,7 +33,8 @@
 use std::cell::RefCell;
 
 use super::config::PixelRect;
-use super::kernels::multiversion;
+use super::kernels::{self, multiversion};
+use super::scale10::{self, HTab};
 use super::kernels10::{self, KeyShape, ONE};
 use super::layout::{Item, Plan};
 use super::pool::StripPool;
@@ -368,13 +369,31 @@ pub struct Prepared10 {
     pub key: LayerKey10,
     /// Unscaled: the source is drawn 1:1 (no tables)
     pub unscaled: bool,
-    luma_x: Table,
-    chroma_x: Table,
+    luma_x: HTab,
+    chroma_x: HTab,
+    /// Vertical table, over the rows read (every `vstep`-th from `phase`)
     y: Table,
+    vstep: usize,
+    phase: usize,
+    /// Whole-number box both ways `(kx, ky)`, small enough for 16-bit sums
+    boxed: Option<(usize, usize)>,
+}
+
+/// Whether strong vertical downscales read only some rows (as lmiomixer's
+/// `LMIO_MIXER_DECIMATE`; `0` turns it off).
+pub fn decimate() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LMIO_MIXER_DECIMATE").as_deref() != Ok("0"))
 }
 
 impl Prepared10 {
     pub fn new(key: LayerKey10) -> Prepared10 {
+        Self::with_options(key, decimate())
+    }
+
+    /// With or without decimation (tests compare both).
+    pub fn with_options(key: LayerKey10, decimate: bool) -> Prepared10 {
         let (x0, y0, x1, y1) = key.crop;
         let (pw, ph) = (key.size.0.max(0) as usize, key.size.1.max(0) as usize);
         let unscaled = (x1 - x0) as usize == pw && (y1 - y0) as usize == ph && x0 % 2 == 0;
@@ -383,12 +402,15 @@ impl Prepared10 {
             return Prepared10 {
                 key,
                 unscaled,
-                luma_x: empty(),
-                chroma_x: empty(),
+                luma_x: HTab::new(&empty()),
+                chroma_x: HTab::new(&empty()),
                 y: empty(),
+                vstep: 1,
+                phase: 0,
+                boxed: None,
             };
         }
-        // 1/1024 weights: the sums stay in u32 (1023 · 1024 · 1024).
+        // 1/1024 weights: vertical sums stay below 2^20, Q5 below 2^15.
         let luma_x = Table::with_total(x0 as f64, x1 as f64, pw, key.width, WEIGHTS);
         let chroma_x = Table::with_total(
             x0 as f64 / 2.0,
@@ -397,14 +419,37 @@ impl Prepared10 {
             key.width.div_ceil(2),
             WEIGHTS,
         );
-        let y = Table::with_total(y0 as f64, y1 as f64, ph, key.height, WEIGHTS);
+        let vstep = if decimate && ph > 0 {
+            super::render::vertical_step((y1 - y0) as f64 / ph as f64)
+        } else {
+            1
+        };
+        let y = Table::with_total(
+            y0 as f64 / vstep as f64,
+            y1 as f64 / vstep as f64,
+            ph,
+            key.height.div_ceil(vstep),
+            WEIGHTS,
+        );
+        let boxed = match (luma_x.box_k, chroma_x.box_k, y.box_k) {
+            (Some(kx), Some(kc), Some(ky)) if kx == kc && kx * ky <= 32 => Some((kx as usize, ky as usize)),
+            _ => None,
+        };
         Prepared10 {
             key,
             unscaled,
-            luma_x,
-            chroma_x,
+            luma_x: HTab::new(&luma_x),
+            chroma_x: HTab::new(&chroma_x),
             y,
+            vstep,
+            phase: (vstep - 1) / 2,
+            boxed,
         }
+    }
+
+    /// Source rows read per output row (1: all).
+    pub fn vstep(&self) -> usize {
+        self.vstep
     }
 }
 
@@ -453,11 +498,14 @@ struct Scratch {
     alpha: Vec<u16>,
     /// Key plane samples
     key: Vec<u16>,
-    /// Vertical sums (samples, key)
-    acc: Vec<u32>,
-    acc_key: Vec<u32>,
+    /// A source row's span (UYVY), its planes (Y, Cb, Cr, key), their
+    /// vertical sums, the sums as Q5, the filtered planes
     row: Vec<u16>,
     key_row: Vec<u16>,
+    planes: [Vec<u16>; 4],
+    acc: [Vec<u32>; 4],
+    q5: [Vec<u16>; 4],
+    out: [Vec<u16>; 3],
     tables: Vec<(KeyShape, Box<[u16; 1024]>)>,
 }
 
@@ -759,31 +807,9 @@ fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, fill: Option
     }
 }
 
-/// `(sum + total / 2) / total` with a multiply: `total` is the same for a
-/// whole layer.
-#[derive(Clone, Copy)]
-struct Divide {
-    half: u64,
-    mul: u64,
-}
-
-impl Divide {
-    fn new(total: u32) -> Divide {
-        let total = total.max(1) as u64;
-        Divide {
-            half: total / 2,
-            mul: (1u64 << 40).div_ceil(total),
-        }
-    }
-
-    #[inline(always)]
-    fn div(self, sum: u32) -> u16 {
-        (((sum as u64 + self.half) * self.mul) >> 40).min(1023) as u16
-    }
-}
-
 /// Filter the picture's pixels `x0..x1` of canvas row `y = picture.y + j`
-/// into `s.src` (and the key into `s.key`). `false`: nothing to draw.
+/// into `s.src` (and the key into `s.key`). `false`: nothing to draw. See
+/// [`super::scale10`] for the steps.
 fn filter_span(
     s: &mut Scratch,
     input: &LayerInput10,
@@ -798,153 +824,169 @@ fn filter_span(
         return false;
     }
     let n = x1 - x0;
-    // Outputs inside the picture.
     let ox0 = (x0 as i64 - picture.x as i64) as usize;
     let ox1 = ox0 + n;
     if ox1 > prep.luma_x.len {
         return false;
     }
-    let key = matches!(input.keying, Keying::Linear(_)) && src.key.is_some();
-    if let (Some(kx), Some(ky)) = (prep.luma_x.box_k, prep.y.box_k) {
-        if prep.chroma_x.box_k == Some(kx) && ky * 1023 <= u16::MAX as u32 && !key {
-            filter_box(s, input, j, ox0, n, kx as usize, ky as usize);
-            return true;
-        }
-    }
-    let (lx0, lx1) = prep.luma_x.source_range(ox0, ox1);
-    let (cq0, cq1) = prep.chroma_x.source_range(ox0 / 2, ox1.div_ceil(2).min(prep.chroma_x.len));
-    // Source pixels to read: even start, both channels' windows.
+    let (lt, ct) = (&prep.luma_x, &prep.chroma_x);
+    let (oc0, oc1) = (ox0 / 2, ox1.div_ceil(2).min(ct.len));
+    // Source pixels read: even start, both channels' windows.
+    let lx0 = lt.start[ox0] as usize;
+    let lx1 = lt.start[ox1 - 1] as usize + 2 * lt.pairs;
+    let cq0 = ct.start[oc0] as usize;
+    let cq1 = if oc1 > oc0 { ct.start[oc1 - 1] as usize + 2 * ct.pairs } else { cq0 };
     let p0 = lx0.min(2 * cq0) & !1;
-    let p1 = lx1.max(2 * cq1).min(src.width.div_ceil(2) * 2);
-    let p1 = p1.max(p0);
+    let p1 = ((lx1.max(2 * cq1) + 1) & !1).min(src.width & !1).max(p0);
     let np = p1 - p0;
-    // Padding: taps may reach past the last read pixel (zero weight).
-    let pad = 2 * (prep.luma_x.taps + 2 * prep.chroma_x.taps + 4);
-    grow(&mut s.acc, 2 * np + pad);
+    let key = matches!(input.keying, Keying::Linear(_)) && src.key.is_some();
+    let nplanes = if key { 4 } else { 3 };
+    let len = |c: usize| if c == 1 || c == 2 { np / 2 } else { np };
+    // Slack for the filter's reach past the last sample read (zeros).
+    let pad = 2 * (lt.reach.max(ct.reach) + 8);
     grow(&mut s.row, 2 * np);
-    let acc = &mut s.acc[..2 * np + pad];
-    acc.fill(0);
-    if key {
-        grow(&mut s.acc_key, np + pad);
-        grow(&mut s.key_row, np);
-        s.acc_key[..np + pad].fill(0);
+    grow(&mut s.key_row, np);
+    for c in 0..nplanes {
+        grow(&mut s.planes[c], np + pad);
+        grow(&mut s.acc[c], np + pad);
+        grow(&mut s.q5[c], np + pad);
     }
+    if let Some((kx, ky)) = prep.boxed {
+        return filter_box(s, input, j, ox0, n, kx, ky, key, p0, np, pad);
+    }
+    // Vertical: the source rows of output row j, one after the other.
     let w = prep.y.weights(j);
     let start = prep.y.start[j] as usize;
+    let mut first = true;
     for (t, &wt) in w.iter().enumerate() {
         if wt == 0 {
             continue;
         }
-        let sy = (start + t).min(src.height - 1);
-        let srow = src.row(sy);
-        let r = &mut s.row[..2 * np];
-        v210::unpack(srow, 2 * p0, r);
-        let wt = wt as u32;
-        acc_rows(&mut acc[..2 * np], r, wt);
+        let sy = ((start + t) * prep.vstep + prep.phase).min(src.height - 1);
+        // The next source row is read next: ask for it now (16 bytes per
+        // 6 pixels).
+        if w.get(t + 1).is_some_and(|&w| w != 0) {
+            let ny = ((start + t + 1) * prep.vstep + prep.phase).min(src.height - 1);
+            let row = src.row(ny);
+            let b0 = (8 * p0 / 3).min(row.len());
+            kernels::prefetch(&row[b0..(b0 + 8 * np / 3 + 16).min(row.len())]);
+        }
+        {
+            let [py, pcb, pcr, _] = &mut s.planes;
+            v210::unpack_planar(src.row(sy), p0, &mut py[..np + 2], &mut pcb[..np / 2 + 1], &mut pcr[..np / 2 + 1]);
+        }
         if key {
-            let kr = &mut s.key_row[..np];
+            let kr = &mut s.planes[3][..np];
             v210::unpack_key(src.key_row(sy).unwrap(), p0, kr);
-            acc_rows(&mut s.acc_key[..np], kr, wt);
         }
+        for c in 0..nplanes {
+            let (acc, row) = (&mut s.acc[c][..len(c)], &s.planes[c][..len(c)]);
+            if first {
+                scale10::acc_first(acc, row, wt as u32);
+            } else {
+                scale10::acc_add(acc, row, wt as u32);
+            }
+        }
+        first = false;
     }
-    let div = Divide::new(prep.y.total * prep.luma_x.total);
+    if first {
+        return false;
+    }
+    for c in 0..nplanes {
+        let l = len(c);
+        scale10::normalize(&mut s.q5[c][..l], &s.acc[c][..l], prep.y.total);
+        s.q5[c][l..l + pad].fill(0);
+    }
+    // Horizontal, per plane.
+    for c in 0..3 {
+        grow(&mut s.out[c], n);
+    }
+    let [oy, ocb, ocr] = &mut s.out;
+    scale10::hfilter(&mut oy[..n], &s.q5[0], lt, ox0, p0);
+    scale10::hfilter(&mut ocb[..n / 2], &s.q5[1], ct, oc0, p0 / 2);
+    scale10::hfilter(&mut ocr[..n / 2], &s.q5[2], ct, oc0, p0 / 2);
     grow(&mut s.src, 2 * n);
-    let out = &mut s.src[..2 * n];
-    // Luma: sample 2·p + 1 of pixel p.
-    let lt = prep.luma_x.taps;
-    for o in 0..n {
-        let jx = ox0 + o;
-        let st = prep.luma_x.start[jx] as usize - p0;
-        let ws = prep.luma_x.weights(jx);
-        let mut sum = 0u32;
-        for t in 0..lt {
-            sum += acc[2 * (st + t) + 1] * ws[t] as u32;
-        }
-        out[2 * o + 1] = div.div(sum);
-    }
-    // Chroma: pair q is samples 4q (Cb) and 4q + 2 (Cr).
-    let ct = prep.chroma_x.taps;
-    let cdiv = Divide::new(prep.y.total * prep.chroma_x.total);
-    for o in 0..n / 2 {
-        let jq = ox0 / 2 + o;
-        if jq >= prep.chroma_x.len {
-            break;
-        }
-        let st = prep.chroma_x.start[jq] as usize - p0 / 2;
-        let ws = prep.chroma_x.weights(jq);
-        let (mut cb, mut cr) = (0u32, 0u32);
-        for t in 0..ct {
-            let w = ws[t] as u32;
-            cb += acc[4 * (st + t)] * w;
-            cr += acc[4 * (st + t) + 2] * w;
-        }
-        out[4 * o] = cdiv.div(cb);
-        out[4 * o + 2] = cdiv.div(cr);
-    }
+    scale10::interleave(&oy[..n], &ocb[..n / 2], &ocr[..n / 2], &mut s.src[..2 * n]);
     if key {
         grow(&mut s.key, n);
-        for o in 0..n {
-            let jx = ox0 + o;
-            let st = prep.luma_x.start[jx] as usize - p0;
-            let ws = prep.luma_x.weights(jx);
-            let mut sum = 0u32;
-            for t in 0..lt {
-                sum += s.acc_key[st + t] * ws[t] as u32;
-            }
-            s.key[o] = div.div(sum);
-        }
+        scale10::hfilter(&mut s.key[..n], &s.q5[3], lt, ox0, p0);
     }
     true
 }
 
-/// Whole-number downscales (`kx` by `ky`, chroma by `kx` too): sums of
-/// whole boxes, vertical in `u16`, no weights.
+/// Whole-number boxes both ways: the source rows' planes summed as `u16`
+/// one row after the other, then [`scale10::hbox`] (or the filter with
+/// weights of 1 for box widths other than 1, 2, 4, 8).
 #[allow(clippy::too_many_arguments)]
-fn filter_box(s: &mut Scratch, input: &LayerInput10, j: usize, ox0: usize, n: usize, kx: usize, ky: usize) {
+fn filter_box(
+    s: &mut Scratch,
+    input: &LayerInput10,
+    j: usize,
+    ox0: usize,
+    n: usize,
+    kx: usize,
+    ky: usize,
+    key: bool,
+    p0: usize,
+    np: usize,
+    pad: usize,
+) -> bool {
     let prep = input.prepared;
     let src = &input.source;
-    let p0 = prep.luma_x.start[ox0] as usize;
-    let np = n * kx;
-    let sy0 = prep.y.start[j] as usize;
-    grow(&mut s.row, 2 * np);
-    grow(&mut s.dst, 2 * np);
-    let acc = &mut s.dst[..2 * np];
-    v210::unpack(src.row(sy0.min(src.height - 1)), 2 * p0, acc);
-    for t in 1..ky {
-        let r = &mut s.row[..2 * np];
-        v210::unpack(src.row((sy0 + t).min(src.height - 1)), 2 * p0, r);
-        add_rows(acc, r);
+    let nplanes = if key { 4 } else { 3 };
+    let len = |c: usize| if c == 1 || c == 2 { np / 2 } else { np };
+    let start = prep.y.start[j] as usize;
+    for t in 0..ky {
+        let sy = ((start + t) * prep.vstep + prep.phase).min(src.height - 1);
+        if t + 1 < ky {
+            let ny = ((start + t + 1) * prep.vstep + prep.phase).min(src.height - 1);
+            let row = src.row(ny);
+            let b0 = (8 * p0 / 3).min(row.len());
+            kernels::prefetch(&row[b0..(b0 + 8 * np / 3 + 16).min(row.len())]);
+        }
+        // The first row's planes are the sums; the next rows are added.
+        let target = if t == 0 { &mut s.q5 } else { &mut s.planes };
+        {
+            let [py, pcb, pcr, _] = target;
+            v210::unpack_planar(src.row(sy), p0, &mut py[..np + 2], &mut pcb[..np / 2 + 1], &mut pcr[..np / 2 + 1]);
+        }
+        if key {
+            v210::unpack_key(src.key_row(sy).unwrap(), p0, &mut target[3][..np]);
+        }
+        if t > 0 {
+            for c in 0..nplanes {
+                let l = len(c);
+                add_rows(&mut s.q5[c][..l], &s.planes[c][..l]);
+            }
+        }
     }
-    let div = Divide::new((kx * ky) as u32);
+    for c in 0..nplanes {
+        let l = len(c);
+        s.q5[c][l..l + pad].fill(0);
+    }
+    for c in 0..3 {
+        grow(&mut s.out[c], n);
+    }
+    let div = (kx * ky) as u32;
+    let (lt, ct) = (&prep.luma_x, &prep.chroma_x);
+    let plane = |out: &mut [u16], sums: &[u16], tab: &HTab, j0: usize, base: usize| {
+        if matches!(kx, 1 | 2 | 4 | 8) {
+            // Box outputs start at whole boxes from the window's start.
+            let first = tab.start[j0] as usize - base;
+            scale10::hbox(out, &sums[first..], kx, div);
+        } else {
+            scale10::hfilter_div(out, sums, tab, j0, base, 1.0 / div as f32);
+        }
+    };
+    let [oy, ocb, ocr] = &mut s.out;
+    plane(&mut oy[..n], &s.q5[0], lt, ox0, p0);
+    plane(&mut ocb[..n / 2], &s.q5[1], ct, ox0 / 2, p0 / 2);
+    plane(&mut ocr[..n / 2], &s.q5[2], ct, ox0 / 2, p0 / 2);
     grow(&mut s.src, 2 * n);
-    let out = &mut s.src[..2 * n];
-    // Output pair q: source pixels p0 + 2q·kx ..; its samples start at
-    // 4q·kx (pairs of the source: kx of them).
-    if kx == 2 {
-        for q in 0..n / 2 {
-            let a = &acc[8 * q..8 * q + 8];
-            out[4 * q] = div.div(a[0] as u32 + a[4] as u32);
-            out[4 * q + 1] = div.div(a[1] as u32 + a[3] as u32);
-            out[4 * q + 2] = div.div(a[2] as u32 + a[6] as u32);
-            out[4 * q + 3] = div.div(a[5] as u32 + a[7] as u32);
-        }
-        return;
+    scale10::interleave(&oy[..n], &ocb[..n / 2], &ocr[..n / 2], &mut s.src[..2 * n]);
+    if key {
+        grow(&mut s.key, n);
+        plane(&mut s.key[..n], &s.q5[3], lt, ox0, p0);
     }
-    for q in 0..n / 2 {
-        let a = &acc[4 * q * kx..4 * (q + 1) * kx];
-        let (mut cb, mut cr, mut y0, mut y1) = (0u32, 0u32, 0u32, 0u32);
-        for t in 0..kx {
-            cb += a[4 * t] as u32;
-            cr += a[4 * t + 2] as u32;
-        }
-        // Luma: pixels 0..kx and kx..2kx of the box pair (sample 2p + 1).
-        for p in 0..kx {
-            y0 += a[2 * p + 1] as u32;
-            y1 += a[2 * (kx + p) + 1] as u32;
-        }
-        out[4 * q] = div.div(cb);
-        out[4 * q + 1] = div.div(y0);
-        out[4 * q + 2] = div.div(cr);
-        out[4 * q + 3] = div.div(y1);
-    }
+    true
 }

@@ -325,6 +325,8 @@ fn render(layers: &[(Layer10, Option<&Frame>)], width: usize, height: usize, poo
     let list: Vec<Layer10> = layers.iter().map(|(l, _)| l.clone()).collect();
     let mut mixer = Mixer10::new();
     mixer.force_parallel = Some(pool.is_some());
+    // The reference reads every row.
+    mixer.decimate = Some(false);
     mixer.draw(&mut out, width, height, &list, Some(BLACK10), pool, 0.02);
     out
 }
@@ -540,3 +542,56 @@ fn box_downscales_match_the_reference() {
         }
     }
 }
+
+/// Decimated downscales (7.5:1 and more): the same picture as the reference
+/// drawn from the rows read (every n-th, from the middle of each block), as
+/// lmiomixer's planar test does.
+#[test]
+fn decimated_downscales_read_every_nth_row() {
+    use super::render::vertical_step;
+    let mut rng = Lcg(9);
+    let (w, h) = (480, 270);
+    let f = Frame::random(1920, 1080, true, &mut rng);
+    for (bw, bh, vstep) in [(240.0, 134.0, 2usize), (192.0, 108.0, 2), (120.0, 66.0, 4)] {
+        assert_eq!(vertical_step(1080.0 / bh), vstep);
+        let phase = (vstep - 1) / 2;
+        let rows: Vec<usize> = (0..1080 / vstep).map(|i| i * vstep + phase).collect();
+        let sub = Frame::from_samples(
+            1920,
+            rows.len(),
+            rows.iter().map(|&r| f.samples[r].clone()).collect(),
+            Some(rows.iter().map(|&r| f.key.as_ref().unwrap()[r].clone()).collect()),
+        );
+        let layer = CompositionLayer {
+            x: 0.1,
+            y: 0.1,
+            w: bw / w as f64,
+            h: bh / h as f64,
+            fit: LayerFit::Stretch,
+            ..Default::default()
+        };
+        for keyed in [false, true] {
+            let mk = |fr: &'static Frame| {
+                let (mut l, _) = with_source(fr, layer.clone());
+                if keyed {
+                    l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
+                }
+                l
+            };
+            let fs: &'static Frame = Box::leak(Box::new(Frame::from_samples(f.width, f.height, f.samples.clone(), f.key.clone())));
+            let ss: &'static Frame = Box::leak(Box::new(Frame::from_samples(sub.width, sub.height, sub.samples.clone(), sub.key.clone())));
+            let mut a = vec![0u8; v210::frame_bytes(w, h, false)];
+            let mut b = a.clone();
+            let mut m = Mixer10::new();
+            m.force_parallel = Some(false);
+            m.decimate = Some(true);
+            m.draw(&mut a, w, h, &[mk(fs)], Some(BLACK10), None, 0.02);
+            let mut m = Mixer10::new();
+            m.force_parallel = Some(false);
+            m.decimate = Some(false);
+            m.draw(&mut b, w, h, &[mk(ss)], Some(BLACK10), None, 0.02);
+            compare(&read_canvas(&a, w, h), &read_canvas(&b, w, h), 1, &format!("{bw}x{bh} keyed {keyed}"));
+        }
+    }
+}
+

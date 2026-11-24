@@ -309,6 +309,52 @@ pub fn unpack_key(row: &[u8], x0: usize, out: &mut [u16]) {
     }
 }
 
+/// Unpack pixels `p0..p0 + y.len()` (`p0` and the count even) of a v210 row
+/// straight into planes: Y (`n`), Cb and Cr (`n/2`). Whole 6-pixel blocks
+/// go through SSSE3 shuffles (no UYVY row in between); `y`, `cb`, `cr` need
+/// 2, 1 and 1 samples of slack after their ends (the stores overlap).
+pub fn unpack_planar(row: &[u8], p0: usize, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
+    let n = y.len().min(2 * cb.len()).min(2 * cr.len()) & !1;
+    let n = n.min(y.len().saturating_sub(2));
+    let p1 = p0 + n;
+    let mut p = p0;
+    let pair = |row: &[u8], p: usize, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]| {
+        let s = 2 * p;
+        let o = p - p0;
+        cb[o / 2] = sample(row, s);
+        y[o] = sample(row, s + 1);
+        cr[o / 2] = sample(row, s + 2);
+        y[o + 1] = sample(row, s + 3);
+    };
+    while p < p1 && p % 6 != 0 {
+        pair(row, p, y, cb, cr);
+        p += 2;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if level() >= 1 {
+        let blocks = ((p1 - p) / 6).min((row.len() / 16).saturating_sub(p / 6));
+        if blocks > 0 {
+            let o = p - p0;
+            // SAFETY: SSSE3 checked; reads `blocks` whole blocks of the row,
+            // writes 8/4/4 samples at each step (slack given by the caller).
+            unsafe {
+                super::simd10::unpack_planar_ssse3(
+                    &row[16 * (p / 6)..16 * (p / 6 + blocks)],
+                    &mut y[o..],
+                    &mut cb[o / 2..],
+                    &mut cr[o / 2..],
+                    blocks,
+                )
+            };
+            p += 6 * blocks;
+        }
+    }
+    while p < p1 {
+        pair(row, p, y, cb, cr);
+        p += 2;
+    }
+}
+
 /// The largest key sample of pixels `x0..x1` of a v210a key row.
 pub fn max_key(row: &[u8], x0: usize, x1: usize) -> u16 {
     let mut m = 0u16;
@@ -457,6 +503,24 @@ mod tests {
             mix_words(&mut d1, &b[..4 * words], level);
             mix_words_scalar(&mut d2, &b[..4 * words], level);
             assert_eq!(d1, d2, "level {level}");
+        }
+    }
+
+    #[test]
+    fn planar_unpack_any_start() {
+        let n = 600;
+        let src = samples(n, 21);
+        let row = row_of(&src);
+        for p0 in [0usize, 2, 4, 6, 8, 10, 12] {
+            for len in [0usize, 2, 4, 6, 10, 12, 14, 36, 100] {
+                let (mut y, mut cb, mut cr) = (vec![0; len + 2], vec![0; len / 2 + 1], vec![0; len / 2 + 1]);
+                // As callers pass them: exactly len + slack.
+                unpack_planar(&row, p0, &mut y, &mut cb, &mut cr);
+                for q in 0..len / 2 {
+                    let s = 2 * p0 + 4 * q;
+                    assert_eq!((cb[q], y[2 * q], cr[q], y[2 * q + 1]), (src[s], src[s + 1], src[s + 2], src[s + 3]), "{p0} {len} {q}");
+                }
+            }
         }
     }
 

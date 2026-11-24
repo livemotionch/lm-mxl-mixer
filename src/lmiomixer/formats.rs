@@ -206,21 +206,33 @@ pub fn load(loader: Loader, src: &[u8], b0: usize, b1: usize, out: &mut [u8]) {
             }
         }
         Loader::V210 => {
-            // 12 UYVY bytes (6 pixels) per 16 v210 bytes: the words are
-            // unpacked to 10-bit samples with the 10-bit engine's SIMD kernel
-            // (`v210::unpack_words`), then rounded to 8 bits. (In lm-io-server
-            // this was a scalar loop; same results.)
+            // 12 UYVY bytes (6 pixels) per 16 v210 bytes, each sample
+            // rounded to 8 bits. (In lm-io-server this is a scalar loop; the
+            // results are the same.)
             let g0 = b0 / 12;
             let groups = (b1 - b0) / 12;
             let src = &src[g0 * 16..g0 * 16 + groups * 16];
+            // Straight to bytes in one pass where the CPU can (SSSE3), else
+            // through 10-bit samples.
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the CPU has the features (checked at run time).
+            let done = match super::kernels::level() {
+                2 => unsafe { super::simd10::unpack_words_u8_avx2(src, out) },
+                1 => unsafe { super::simd10::unpack_words_u8_ssse3(src, out) },
+                _ => 0,
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
+            let src = &src[4 * done..];
+            let rest = &mut out[3 * done..groups * 12];
             V210_ROW.with(|buf| {
                 let buf = &mut *buf.borrow_mut();
-                if buf.len() < groups * 12 {
-                    buf.resize(groups * 12, 0);
+                if buf.len() < rest.len() {
+                    buf.resize(rest.len(), 0);
                 }
-                let tmp = &mut buf[..groups * 12];
+                let tmp = &mut buf[..rest.len()];
                 super::v210::unpack_words(src, tmp);
-                ten_to_eight(tmp, out);
+                ten_to_eight(tmp, rest);
             });
         }
     }
@@ -257,6 +269,32 @@ pub fn all_opaque(row: &[u8], alpha: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn v210_rows_load_like_the_scalar_rounding() {
+        // Long rows take the SIMD path; every length up to a few steps.
+        let mut x = 99u32;
+        for groups in [1usize, 2, 3, 5, 8, 33, 320] {
+            let mut row = vec![0u8; 16 * groups];
+            let mut want = vec![0u8; 12 * groups];
+            for (w, chunk) in row.chunks_exact_mut(4).enumerate() {
+                let mut v = 0u32;
+                for f in 0..3 {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    let s = x % 1024;
+                    v |= s << (10 * f);
+                    want[3 * w + f as usize] = ((s + 2) >> 2).min(255) as u8;
+                }
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            let mut out = vec![0u8; 12 * groups];
+            load(Loader::V210, &row, 0, 12 * groups, &mut out);
+            assert_eq!(out, want, "{groups} groups");
+        }
+    }
+
     use super::*;
 
     #[test]

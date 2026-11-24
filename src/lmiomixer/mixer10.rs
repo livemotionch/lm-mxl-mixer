@@ -131,6 +131,9 @@ pub struct Mixer10 {
     pub threading: Threading,
     /// Always draw on one thread (`Some(false)`) or in strips (`Some(true)`)
     pub force_parallel: Option<bool>,
+    /// Decimate strong vertical downscales (`None`: `LMIO_MIXER_DECIMATE`,
+    /// on by default)
+    pub decimate: Option<bool>,
 }
 
 impl Mixer10 {
@@ -206,7 +209,7 @@ impl Mixer10 {
             stats.layers += 1;
             let slot = &mut self.prepared[*index];
             if slot.as_ref().is_none_or(|p| p.key != key) {
-                *slot = Some(Box::new(Prepared10::new(key)));
+                *slot = Some(Box::new(Prepared10::with_options(key, self.decimate.unwrap_or_else(super::render10::decimate))));
                 stats.tables_built += 1;
             }
         }

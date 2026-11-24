@@ -125,6 +125,21 @@ impl Tap {
     fn draw(&mut self, tile: usize, data: &[u8], width: usize, height: usize) {
         let t = &self.layout.tiles[tile];
         let picture = PixelRect { x: t.x, y: t.y, width: t.w, height: t.h };
+        let stride = v210::line_bytes(width);
+        if data.len() < stride * height {
+            return;
+        }
+        // Thumbnails of 7.5:1 and more read every n-th row (lmiomixer's
+        // decimation): a view of the frame with a longer stride, starting
+        // in the middle of the first block of rows.
+        let vstep = if crate::lmiomixer::render10::decimate() {
+            crate::lmiomixer::render::vertical_step(height as f64 / t.h.max(1) as f64)
+        } else {
+            1
+        };
+        let phase = (vstep - 1) / 2;
+        let data = &data[phase * stride..];
+        let (height, stride_read) = ((height - phase) / vstep, stride * vstep);
         let key = LayerKey {
             format: SrcFormat::V210,
             width,
@@ -139,10 +154,6 @@ impl Tap {
             self.prepared[tile] = Some(Prepared::new(key));
         }
         let prepared = self.prepared[tile].as_ref().unwrap();
-        let stride = v210::line_bytes(width);
-        if data.len() < stride * height {
-            return;
-        }
         let plan = Plan {
             background: Vec::new(),
             items: vec![Item::Layer {
@@ -174,7 +185,7 @@ impl Tap {
                     width,
                     height,
                     planes: [data, &[], &[]],
-                    strides: [stride, 0, 0],
+                    strides: [stride_read, 0, 0],
                     model: Model::yuv(BT709),
                 },
                 prepared,
@@ -338,6 +349,40 @@ pub fn channel() -> (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flat grey source in every tile (decimated for the 16-source
+    /// layout's thumbnails): the mosaic's luma is the grey's.
+    #[test]
+    fn mosaic_tiles_show_their_sources() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut frame = vec![0u8; v210::frame_bytes(w, h, false)];
+        let stride = v210::line_bytes(w);
+        // Y 502 (8-bit 126), Cb Cr 512.
+        let row: Vec<u16> = (0..2 * w).map(|s| if s % 2 == 1 { 502 } else { 512 }).collect();
+        for y in 0..h {
+            v210::pack(&mut frame[y * stride..(y + 1) * stride], 0, &row);
+        }
+        for n in [8usize, 16] {
+            let ids: Vec<String> = (0..n).map(|i| format!("in-{i}")).collect();
+            let layout = layout(&ids);
+            let (tx, rx) = channel();
+            let mut tap = Tap::new(layout.clone(), 1.0, 1, w, h, tx);
+            tap.frame_done();
+            tap.offer_preview(&frame);
+            tap.offer_program(&frame);
+            let pics: Vec<Option<(&[u8], usize, usize)>> = (0..n).map(|_| Some((&frame[..], w, h))).collect();
+            for _ in 0..n {
+                tap.offer_sources(&pics);
+            }
+            tap.frame_done();
+            let mosaic = rx.try_recv().expect("a frame");
+            for t in &layout.tiles {
+                let (x, y) = ((t.x + t.w / 2) as usize, (t.y + t.h / 2) as usize);
+                let v = mosaic[y * layout.width + x];
+                assert!((v as i32 - 126).abs() <= 1, "{n} sources, tile {}: {v}", t.id);
+            }
+        }
+    }
 
     #[test]
     fn layout_fits_the_sources() {
