@@ -199,6 +199,7 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/mixer/fade-to-black", post(ftb))
         .route("/api/v1/panels/{id}/transition", patch(transition))
         .route("/api/v1/panels/{id}/next", patch(next))
+        .route("/api/v1/panels/{id}/ftb", patch(ftb_rate))
         .route("/api/v1/keyers", get(keyers))
         .route("/api/v1/keyers/{id}", patch(keyer_patch))
         .route("/api/v1/keyers/{id}/auto", post(keyer_auto))
@@ -414,6 +415,16 @@ async fn transition(State(app): State<App>, Path(id): Path<String>, Json(patch):
 async fn next(State(app): State<App>, Path(id): Path<String>, Json(b): Json<NextBody>) -> ApiResult {
     let me = parse_me(&id)?;
     command(&app, |c| c.set_ties(me, b.background, b.ties))
+}
+
+#[derive(Deserialize)]
+struct RateBody {
+    rate_ms: u32,
+}
+
+async fn ftb_rate(State(app): State<App>, Path(id): Path<String>, Json(b): Json<RateBody>) -> ApiResult {
+    let me = parse_me(&id)?;
+    command(&app, |c| c.set_ftb_rate(me, b.rate_ms))
 }
 
 async fn keyers(State(app): State<App>) -> Json<Value> {

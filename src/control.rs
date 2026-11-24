@@ -325,6 +325,17 @@ impl Control {
         Ok(())
     }
 
+    pub fn set_ftb_rate(&mut self, me: usize, ms: u32) -> CmdResult {
+        let m = self.me_index(me)?;
+        if ms == 0 || ms > 60_000 {
+            return Err(CommandError::bad("rate_ms: 1–60000"));
+        }
+        self.mes[m].ftb_ms = ms;
+        self.settings[m].ftb_ms = ms;
+        self.changed();
+        Ok(())
+    }
+
     pub fn set_transition(&mut self, me: usize, t: TransitionSettings) -> CmdResult {
         let m = self.me_index(me)?;
         self.mes[m].spec = t.spec()?;
