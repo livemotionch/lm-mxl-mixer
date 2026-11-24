@@ -25,14 +25,20 @@ pub mod color;
 pub mod config;
 pub mod formats;
 pub mod kernels;
+pub mod kernels10;
 pub mod layout;
+pub mod mixer10;
 pub mod pool;
 pub mod render;
+pub mod render10;
 pub mod scale;
 #[doc(hidden)]
 pub mod testing;
+pub mod v210;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests10;
 
 pub use layout::{MixerLayer, MixerLayout};

@@ -18,7 +18,8 @@ pub struct Table {
     pub len: usize,
     /// Weights per output (zero-padded)
     pub taps: usize,
-    /// Sum of the weights of every output (≤ 256)
+    /// Sum of the weights of every output (≤ 256, or the `max_total` of
+    /// [`Table::with_total`])
     pub total: u32,
     /// First source index of each output
     pub start: Vec<u32>,
@@ -36,6 +37,13 @@ impl Table {
     /// of an odd crop) onto `n` outputs. Source indices are clamped to
     /// `0..limit`.
     pub fn new(a: f64, b: f64, n: usize, limit: usize) -> Table {
+        Table::with_total(a, b, n, limit, MAX_TOTAL)
+    }
+
+    /// [`Table::new`] with fractional weights quantised to `max_total`
+    /// instead of 256 (the 10-bit renderer uses 1024: 1/256 steps are
+    /// visible at 10 bits).
+    pub fn with_total(a: f64, b: f64, n: usize, limit: usize, max_total: u32) -> Table {
         if n == 0 || limit == 0 || b <= a {
             return Table {
                 len: 0,
@@ -53,7 +61,7 @@ impl Table {
         let k = s.round();
         if (s - k).abs() < 1e-9
             && k >= 1.0
-            && k <= MAX_TOTAL as f64
+            && k <= max_total as f64
             && (a - a.round()).abs() < 1e-9
             && a >= 0.0
             && a.round() as i64 + (n as i64) * (k as i64) - 1 <= last
@@ -109,13 +117,13 @@ impl Table {
             rows.push((first, dense));
         }
 
-        // Quantize to integers summing to MAX_TOTAL (largest remainder).
+        // Quantize to integers summing to max_total (largest remainder).
         let mut quantized: Vec<(i64, Vec<u16>)> = Vec::with_capacity(n);
         for (first, dense) in rows {
             let sum: f64 = dense.iter().sum();
-            let exact: Vec<f64> = dense.iter().map(|v| v / sum * MAX_TOTAL as f64).collect();
+            let exact: Vec<f64> = dense.iter().map(|v| v / sum * max_total as f64).collect();
             let mut q: Vec<u16> = exact.iter().map(|v| v.floor() as u16).collect();
-            let mut missing = MAX_TOTAL as i64 - q.iter().map(|&v| v as i64).sum::<i64>();
+            let mut missing = max_total as i64 - q.iter().map(|&v| v as i64).sum::<i64>();
             let mut order: Vec<usize> = (0..q.len()).collect();
             order.sort_by(|&x, &y| {
                 let fx = exact[x] - exact[x].floor();
@@ -147,7 +155,7 @@ impl Table {
         Table {
             len: n,
             taps,
-            total: MAX_TOTAL,
+            total: max_total,
             start,
             weight,
             box_k: None,

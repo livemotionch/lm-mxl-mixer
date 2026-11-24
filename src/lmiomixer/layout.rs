@@ -91,9 +91,18 @@ pub struct Plan {
 }
 
 fn snap_even(rect: PixelRect) -> PixelRect {
+    snap_axes(rect, true, true)
+}
+
+/// `rect` with its edges moved to even pixels on the axes asked for.
+fn snap_axes(rect: PixelRect, x: bool, y: bool) -> PixelRect {
     let round = |v: i32| v + v.rem_euclid(2);
-    let (x0, y0) = (round(rect.x), round(rect.y));
-    let (x1, y1) = (round(rect.x + rect.width), round(rect.y + rect.height));
+    let (rx, ry) = (
+        |v: i32| if x { round(v) } else { v },
+        |v: i32| if y { round(v) } else { v },
+    );
+    let (x0, y0) = (rx(rect.x), ry(rect.y));
+    let (x1, y1) = (rx(rect.x + rect.width), ry(rect.y + rect.height));
     PixelRect {
         x: x0,
         y: y0,
@@ -134,13 +143,27 @@ pub fn plan(
     height: u32,
     even: bool,
 ) -> Plan {
+    plan_snapped(layout, sources, width, height, even, even)
+}
+
+/// [`plan`] with even snapping per axis: a 4:2:2 canvas (v210) needs even
+/// pixels horizontally only.
+pub fn plan_snapped(
+    layout: &MixerLayout,
+    sources: &[Option<SourceGeom>],
+    width: u32,
+    height: u32,
+    even_x: bool,
+    even_y: bool,
+) -> Plan {
+    let even = even_x || even_y;
     let canvas = PixelRect {
         x: 0,
         y: 0,
         width: width as i32,
         height: height as i32,
     };
-    let snap = |r: PixelRect| if even { snap_even(r) } else { r };
+    let snap = |r: PixelRect| snap_axes(r, even_x, even_y);
 
     // Picture rectangles of the layers that draw something.
     let pictures: Vec<Option<(PixelRect, CompositionLayer)>> = layout
