@@ -309,7 +309,10 @@ function keyerCards(target, list, upstream) {
         num("Border px", d.border.width, (v) => set({ dme: { border: { width: Math.max(0, Math.round(v)) } } }), { min: 0, max: 40 }),
         el("label", {}, "Colour", el("input", { type: "color", value: d.border.color.slice(0, 7), onchange: (e) => set({ dme: { border: { color: e.target.value } } }) }))));
       card.append(el("div", { class: "buttons", style: "margin-top:.35rem" },
-        [["TL", .03, .04], ["TR", .62, .04], ["BL", .03, .61], ["BR", .62, .61]].map(([n, x, y]) => el("button", { class: "btn", onclick: () => set({ dme: { enabled: true, x, y, w: .35, h: .35 } }) }, n)),
+        // Presets at a third or half of the canvas: whole-number scales take the fast box filter.
+        [["TL", .0417, .0556], ["TR", .625, .0556], ["BL", .0417, .6111], ["BR", .625, .6111]].map(([n, x, y]) => el("button", { class: "btn", onclick: () => set({ dme: { enabled: true, x, y, w: 1 / 3, h: 1 / 3 } }) }, n)),
+        el("button", { class: "btn", onclick: () => set({ dme: { enabled: true, x: 0, y: 0, w: .5, h: 1 } }) }, "LEFT ½"),
+        el("button", { class: "btn", onclick: () => set({ dme: { enabled: true, x: .5, y: 0, w: .5, h: 1 } }) }, "RIGHT ½"),
         el("button", { class: "btn", onclick: () => set({ dme: { enabled: true, x: 0, y: 0, w: 1, h: 1 } }) }, "FULL")));
     }
     box.append(card);

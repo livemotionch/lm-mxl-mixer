@@ -67,13 +67,16 @@ pub struct DmeBox {
 }
 
 impl Default for DmeBox {
+    /// A third of the canvas in the top right: whole-number sizes (1/2,
+    /// 1/3, 1/4 of the source) take the renderer's box filter, about 2–3×
+    /// faster than other sizes.
     fn default() -> Self {
         Self {
             enabled: false,
-            x: 0.6,
-            y: 0.05,
-            w: 0.35,
-            h: 0.35,
+            x: 0.625,
+            y: 0.0556,
+            w: 1.0 / 3.0,
+            h: 1.0 / 3.0,
             crop: Crop::default(),
             border: Border::default(),
         }
