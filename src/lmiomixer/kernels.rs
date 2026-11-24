@@ -69,7 +69,7 @@ macro_rules! multiversion {
                 #[target_feature(enable = "sse4.1")]
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn sse$(<$($g: $bound),*>)?($($arg: $ty),*) $(-> $ret)? { imp($($arg),*) }
-                match level() {
+                match $crate::lmiomixer::kernels::level() {
                     // SAFETY: the CPU has the feature (checked at run time).
                     2 => return unsafe { avx($($arg),*) },
                     1 => return unsafe { sse($($arg),*) },
@@ -80,6 +80,7 @@ macro_rules! multiversion {
         }
     };
 }
+pub(crate) use multiversion;
 
 /// Evaluate `$body` with `$q` bound to the (inlined) Q6 conversion for
 /// `$scale`.

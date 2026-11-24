@@ -33,6 +33,7 @@
 use std::cell::RefCell;
 
 use super::config::PixelRect;
+use super::kernels::multiversion;
 use super::kernels10::{self, KeyShape, ONE};
 use super::layout::{Item, Plan};
 use super::pool::StripPool;
@@ -225,26 +226,126 @@ impl WipePattern {
 
 impl WipeMask {
     /// Q15 level at canvas pixel (`x`, `y`).
-    #[inline]
-    fn level(&self, x: usize, y: usize, width: usize, height: usize) -> u16 {
-        let u = (x as f32 + 0.5) / width as f32;
-        let v = (y as f32 + 0.5) / height as f32;
-        let mut value = self.pattern.value(u, v, width as f32 / height as f32);
-        if self.reverse {
-            value = 1.0 - value;
-        }
+    pub fn level(&self, x: usize, y: usize, width: usize, height: usize) -> u16 {
+        let mut out = [0u16; 1];
+        self.row_levels(y, x, &mut out, width, height);
+        out[0]
+    }
+
+    /// Q15 levels of pixels `x0..x0 + out.len()` of row `y`. One loop per
+    /// pattern, so that each vectorises.
+    pub fn row_levels(&self, y: usize, x0: usize, out: &mut [u16], width: usize, height: usize) {
+        let (wf, hf) = (width as f32, height as f32);
+        let (iw, ih) = (1.0 / wf, 1.0 / hf);
+        let v = (y as f32 + 0.5) * ih;
+        let aspect = wf * ih;
         let s = self.soft.max(0.0);
         let p = self.progress.clamp(0.0, 1.0);
-        let a = if s <= 0.0 {
-            if value < p {
-                1.0
-            } else {
-                0.0
+        let top = p * (1.0 + s);
+        let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+        let reverse = self.reverse;
+        // Pattern values first (one plain loop per pattern, vectorised),
+        // then the levels.
+        thread_local! {
+            static VALUES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        }
+        VALUES.with(|vals| {
+            let vals = &mut *vals.borrow_mut();
+            if vals.len() < out.len() {
+                vals.resize(out.len(), 0.0);
+            }
+            let vals = &mut vals[..out.len()];
+            let u0 = (x0 as f32 + 0.5) * iw;
+            match self.pattern {
+                WipePattern::Horizontal => mask_values(vals, u0, iw, 0, 0.0, 0.0, 0.0),
+                WipePattern::Vertical => vals.fill(v),
+                WipePattern::BarnDoorVertical => mask_values(vals, u0, iw, 1, 0.0, 0.0, 0.0),
+                WipePattern::BarnDoorHorizontal => vals.fill((v - 0.5).abs() * 2.0),
+                WipePattern::Box => mask_values(vals, u0, iw, 2, (v - 0.5).abs() * 2.0, 0.0, 0.0),
+                WipePattern::Iris => {
+                    let norm = 1.0 / (0.25 * aspect * aspect + 0.25).sqrt();
+                    mask_values(vals, u0, iw, 3, (v - 0.5) * (v - 0.5), aspect, norm)
+                }
+                WipePattern::Diagonal => mask_values(vals, u0, iw, 4, v, 0.0, 0.0),
+            }
+            mask_levels(out, vals, reverse, s, p, top, inv_s);
+        });
+    }
+}
+
+multiversion! {
+    /// Wipe pattern values of a row: `u = u0 + i·iw`; `kind` 0 horizontal,
+    /// 1 barn door, 2 box (`c`: the row's part), 3 iris (`c`: dy²), 4
+    /// diagonal (`c`: v).
+    pub fn mask_values(vals: &mut [f32], u0: f32, iw: f32, kind: u8, c: f32, aspect: f32, norm: f32) {
+        const LANES: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let mut base = u0;
+        let step = 8.0 * iw;
+        macro_rules! each {
+            (|$u:ident| $e:expr) => {{
+                let mut chunks = vals.chunks_exact_mut(8);
+                for ch in &mut chunks {
+                    for k in 0..8 {
+                        let $u = base + LANES[k] * iw;
+                        ch[k] = $e;
+                    }
+                    base += step;
+                }
+                for (k, o) in chunks.into_remainder().iter_mut().enumerate() {
+                    let $u = base + LANES[k] * iw;
+                    *o = $e;
+                }
+            }};
+        }
+        match kind {
+            0 => each!(|u| u),
+            1 => each!(|u| (u - 0.5).abs() * 2.0),
+            2 => each!(|u| ((u - 0.5).abs() * 2.0).max(c)),
+            3 => each!(|u| {
+                let dx = (u - 0.5) * aspect;
+                (dx * dx + c).sqrt() * norm
+            }),
+            _ => each!(|u| (u + c) * 0.5),
+        }
+    }
+}
+
+multiversion! {
+    /// Q15 levels of wipe pattern values.
+    pub fn mask_levels(out: &mut [u16], vals: &mut [f32], reverse: bool, s: f32, p: f32, top: f32, inv_s: f32) {
+        if reverse {
+            for v in vals.iter_mut() {
+                *v = 1.0 - *v;
+            }
+        }
+        if s <= 0.0 {
+            for (o, &v) in out.iter_mut().zip(vals.iter()) {
+                *o = if v < p { ONE as u16 } else { 0 };
             }
         } else {
-            ((p * (1.0 + s) - value) / s).clamp(0.0, 1.0)
-        };
-        (a * ONE as f32).round() as u16
+            for (o, &v) in out.iter_mut().zip(vals.iter()) {
+                let a = ((top - v) * inv_s).max(0.0).min(1.0);
+                *o = (a * ONE as f32 + 0.5) as i32 as u16;
+            }
+        }
+    }
+}
+
+multiversion! {
+    /// `acc += row · w`
+    pub fn acc_rows(acc: &mut [u32], row: &[u16], w: u32) {
+        for (a, &v) in acc.iter_mut().zip(row.iter()) {
+            *a += v as u32 * w;
+        }
+    }
+}
+
+multiversion! {
+    /// `acc += row`
+    pub fn add_rows(acc: &mut [u16], row: &[u16]) {
+        for (a, &v) in acc.iter_mut().zip(row.iter()) {
+            *a = a.wrapping_add(v);
+        }
     }
 }
 
@@ -460,79 +561,14 @@ fn draw_span(
     let n = x1 - x0;
     let plain = matches!(input.keying, Keying::None) && input.mask.is_none();
 
-    if prep.unscaled {
-        let sy = cy0 as usize + j;
-        if sy >= src.height {
-            return;
-        }
-        let sx0 = (cx0 as i64 + x0 as i64 - picture.x as i64) as usize;
-        let srow = src.row(sy);
-        if plain {
-            let (d0, s0) = (2 * x0, 2 * sx0);
-            if d0 % 3 == s0 % 3 {
-                // Whole words line up: copy or mix the words in place.
-                if opacity >= ONE && d0 == s0 && x0 == 0 && x1 == (canvas.width & !1) && srow.len() == row.len() {
-                    // A whole row in place: the bytes, padding included.
-                    row.copy_from_slice(srow);
-                    return;
-                }
-                let shift = (s0 as isize - d0 as isize) / 3 * 4;
-                let srow = shifted(srow, shift, row.len());
-                if opacity >= ONE {
-                    v210::copy(row, &srow, d0, d0 + 2 * n);
-                } else {
-                    v210::mix(row, &srow, d0, d0 + 2 * n, opacity);
-                }
-                return;
-            }
-        }
-        grow(&mut s.src, 2 * n);
-        v210::unpack(srow, 2 * sx0, &mut s.src[..2 * n]);
-        if plain {
-            if opacity >= ONE {
-                v210::pack(row, 2 * x0, &s.src[..2 * n]);
-            } else {
-                grow(&mut s.dst, 2 * n);
-                v210::unpack(row, 2 * x0, &mut s.dst[..2 * n]);
-                kernels10::mix16(&mut s.dst[..2 * n], &s.src[..2 * n], opacity);
-                v210::pack(row, 2 * x0, &s.dst[..2 * n]);
-            }
-            return;
-        }
-        grow(&mut s.alpha_px, n);
-        match &input.keying {
-            Keying::None => s.alpha_px[..n].fill(ONE as u16),
-            Keying::Luma(shape) => {
-                let t = s.table(shape);
-                let (tables, src16, alpha) = (&s.tables, &s.src, &mut s.alpha_px);
-                kernels10::luma_key(&src16[..2 * n], &tables[t].1, &mut alpha[..n]);
-            }
-            Keying::Linear(shape) => match src.key_row(sy) {
-                Some(krow) => {
-                    grow(&mut s.key, n);
-                    v210::unpack_key(krow, sx0, &mut s.key[..n]);
-                    let t = s.table(shape);
-                    kernels10::key_levels(&s.key[..n], &s.tables[t].1, &mut s.alpha_px[..n]);
-                }
-                None => s.alpha_px[..n].fill(ONE as u16),
-            },
-        }
-    } else {
+    if !prep.unscaled {
         if !filter_span(s, input, picture, j, x0, x1) {
             return;
         }
         if plain {
-            if opacity >= ONE {
-                v210::pack(row, 2 * x0, &s.src[..2 * n]);
-            } else {
-                grow(&mut s.dst, 2 * n);
-                v210::unpack(row, 2 * x0, &mut s.dst[..2 * n]);
-                kernels10::mix16(&mut s.dst[..2 * n], &s.src[..2 * n], opacity);
-                v210::pack(row, 2 * x0, &s.dst[..2 * n]);
-            }
+            put_filtered(s, row, x0, n, opacity);
             return;
         }
-        // Levels: the filtered key, or a luma key of the filtered picture.
         grow(&mut s.alpha_px, n);
         match &input.keying {
             Keying::None => s.alpha_px[..n].fill(ONE as u16),
@@ -541,24 +577,118 @@ fn draw_span(
                 let (tables, src16, alpha) = (&s.tables, &s.src, &mut s.alpha_px);
                 kernels10::luma_key(&src16[..2 * n], &tables[t].1, &mut alpha[..n]);
             }
-            Keying::Linear(shape) => {
-                if src.key.is_some() {
-                    let t = s.table(shape);
-                    let (tables, key, alpha) = (&s.tables, &s.key, &mut s.alpha_px);
-                    kernels10::key_levels(&key[..n], &tables[t].1, &mut alpha[..n]);
-                } else {
-                    s.alpha_px[..n].fill(ONE as u16);
-                }
+            Keying::Linear(shape) if src.key.is_some() => {
+                let t = s.table(shape);
+                let (tables, key, alpha) = (&s.tables, &s.key, &mut s.alpha_px);
+                kernels10::key_levels(&key[..n], &tables[t].1, &mut alpha[..n]);
             }
+            Keying::Linear(_) => s.alpha_px[..n].fill(ONE as u16),
         }
+        apply_mask(s, input, canvas, y, x0, n);
+        kernels10::scale_alpha(&mut s.alpha_px[..n], opacity);
+        blend_runs(s, row, x0, n, None);
+        return;
     }
+
+    // Unscaled: source pixel of canvas pixel x is sx0 + (x − x0).
+    let sy = cy0 as usize + j;
+    if sy >= src.height {
+        return;
+    }
+    let sx0 = (cx0 as i64 + x0 as i64 - picture.x as i64) as usize;
+    let srow = src.row(sy);
+    let aligned = (2 * x0) % 3 == (2 * sx0) % 3;
+    if plain {
+        put_unscaled(s, row, srow, canvas.width, x0, sx0, n, opacity, aligned);
+        return;
+    }
+    // Levels first: transparent runs never read the fill.
+    grow(&mut s.alpha_px, n);
+    let mut have_fill = false;
+    match &input.keying {
+        Keying::None => s.alpha_px[..n].fill(ONE as u16),
+        Keying::Luma(shape) => {
+            grow(&mut s.src, 2 * n);
+            v210::unpack(srow, 2 * sx0, &mut s.src[..2 * n]);
+            have_fill = true;
+            let t = s.table(shape);
+            let (tables, src16, alpha) = (&s.tables, &s.src, &mut s.alpha_px);
+            kernels10::luma_key(&src16[..2 * n], &tables[t].1, &mut alpha[..n]);
+        }
+        Keying::Linear(shape) => match src.key_row(sy) {
+            Some(krow) => {
+                // A key row at or below the key's start is transparent.
+                if !shape.invert && v210::max_key(krow, sx0, sx0 + n) as f32 <= shape.lo {
+                    return;
+                }
+                grow(&mut s.key, n);
+                v210::unpack_key(krow, sx0, &mut s.key[..n]);
+                let t = s.table(shape);
+                kernels10::key_levels(&s.key[..n], &s.tables[t].1, &mut s.alpha_px[..n]);
+            }
+            None => s.alpha_px[..n].fill(ONE as u16),
+        },
+    }
+    apply_mask(s, input, canvas, y, x0, n);
+    kernels10::scale_alpha(&mut s.alpha_px[..n], opacity);
+    let fill = if have_fill { None } else { Some((srow, sx0, aligned)) };
+    blend_runs(s, row, x0, n, fill);
+}
+
+/// Multiply the levels by the layer's wipe mask.
+fn apply_mask(s: &mut Scratch, input: &LayerInput10, canvas: &Canvas10, y: usize, x0: usize, n: usize) {
     if let Some(mask) = &input.mask {
-        for i in 0..n {
-            let m = mask.level(x0 + i, y, canvas.width, canvas.height) as u32;
-            s.alpha_px[i] = ((s.alpha_px[i] as u32 * m + 16384) >> 15) as u16;
-        }
+        grow(&mut s.key_row, n);
+        mask.row_levels(y, x0, &mut s.key_row[..n], canvas.width, canvas.height);
+        kernels10::mul_alpha(&mut s.alpha_px[..n], &s.key_row[..n]);
     }
-    blend_runs(s, row, x0, n, opacity);
+}
+
+/// An unscaled, unkeyed span: copied or mixed as words when the source's
+/// words line up with the canvas's, else through 16-bit samples.
+#[allow(clippy::too_many_arguments)]
+fn put_unscaled(
+    s: &mut Scratch,
+    row: &mut [u8],
+    srow: &[u8],
+    width: usize,
+    x0: usize,
+    sx0: usize,
+    n: usize,
+    opacity: u32,
+    aligned: bool,
+) {
+    let (d0, s0) = (2 * x0, 2 * sx0);
+    if aligned {
+        if opacity >= ONE && d0 == s0 && x0 == 0 && n == (width & !1) && srow.len() == row.len() {
+            // A whole row in place: the bytes, padding included.
+            row.copy_from_slice(srow);
+            return;
+        }
+        let shift = (s0 as isize - d0 as isize) / 3 * 4;
+        let srow = shifted(srow, shift, row.len());
+        if opacity >= ONE {
+            v210::copy(row, &srow, d0, d0 + 2 * n);
+        } else {
+            v210::mix(row, &srow, d0, d0 + 2 * n, opacity);
+        }
+        return;
+    }
+    grow(&mut s.src, 2 * n);
+    v210::unpack(srow, s0, &mut s.src[..2 * n]);
+    put_filtered(s, row, x0, n, opacity);
+}
+
+/// `s.src` (2·n samples) into the row at pixel `x0` with one level.
+fn put_filtered(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, opacity: u32) {
+    if opacity >= ONE {
+        v210::pack(row, 2 * x0, &s.src[..2 * n]);
+    } else {
+        grow(&mut s.dst, 2 * n);
+        v210::unpack(row, 2 * x0, &mut s.dst[..2 * n]);
+        kernels10::mix16(&mut s.dst[..2 * n], &s.src[..2 * n], opacity);
+        v210::pack(row, 2 * x0, &s.dst[..2 * n]);
+    }
 }
 
 /// `row` offset by `shift` bytes (whole words), padded so that indices up to
@@ -582,23 +712,40 @@ fn shifted(row: &[u8], shift: isize, len: usize) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-/// Blend `s.src` (2·n samples at pixel `x0`) into the row with the levels
-/// in `s.alpha_px` times `opacity`, in runs of 48 pixels: transparent runs
-/// are skipped, opaque runs packed, the rest blended.
-fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, opacity: u32) {
+/// Blend a layer's span (pixel `x0`, `n` pixels) into the row with the
+/// levels in `s.alpha_px`, in runs of 48 pixels: transparent runs are
+/// skipped, opaque runs written, the rest blended. The layer's samples are
+/// `s.src`, or (`fill`) read here from the source row (`srow`, its first
+/// pixel, whether its words line up) only for the runs that show.
+fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, fill: Option<(&[u8], usize, bool)>) {
     const RUN: usize = 48;
     grow(&mut s.alpha, 2 * n);
     grow(&mut s.dst, 2 * n);
-    kernels10::scale_alpha(&mut s.alpha_px[..n], opacity);
-    kernels10::alpha_to_samples(&s.alpha_px[..n], &mut s.alpha[..2 * n]);
+    grow(&mut s.src, 2 * n);
     let mut i = 0;
     while i < n {
         let m = RUN.min(n - i);
         let (a0, a1) = (2 * i, 2 * (i + m));
-        match kernels10::uniform(&s.alpha[a0..a1]) {
+        match kernels10::uniform(&s.alpha_px[i..i + m]) {
             Some(false) => {}
-            Some(true) => v210::pack(row, 2 * (x0 + i), &s.src[a0..a1]),
+            Some(true) => match fill {
+                Some((srow, sx0, true)) => {
+                    let (d0, s0) = (2 * (x0 + i), 2 * (sx0 + i));
+                    let shift = (s0 as isize - d0 as isize) / 3 * 4;
+                    let srow = shifted(srow, shift, row.len());
+                    v210::copy(row, &srow, d0, d0 + 2 * m);
+                }
+                Some((srow, sx0, false)) => {
+                    v210::unpack(srow, 2 * (sx0 + i), &mut s.src[a0..a1]);
+                    v210::pack(row, 2 * (x0 + i), &s.src[a0..a1]);
+                }
+                None => v210::pack(row, 2 * (x0 + i), &s.src[a0..a1]),
+            },
             None => {
+                if let Some((srow, sx0, _)) = fill {
+                    v210::unpack(srow, 2 * (sx0 + i), &mut s.src[a0..a1]);
+                }
+                kernels10::alpha_to_samples(&s.alpha_px[i..i + m], &mut s.alpha[a0..a1]);
                 let d = &mut s.dst[a0..a1];
                 v210::unpack(row, 2 * (x0 + i), d);
                 kernels10::blend16(d, &s.src[a0..a1], &s.alpha[a0..a1]);
@@ -606,6 +753,29 @@ fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, opacity: u32
             }
         }
         i += m;
+    }
+}
+
+/// `(sum + total / 2) / total` with a multiply: `total` is the same for a
+/// whole layer.
+#[derive(Clone, Copy)]
+struct Divide {
+    half: u64,
+    mul: u64,
+}
+
+impl Divide {
+    fn new(total: u32) -> Divide {
+        let total = total.max(1) as u64;
+        Divide {
+            half: total / 2,
+            mul: (1u64 << 40).div_ceil(total),
+        }
+    }
+
+    #[inline(always)]
+    fn div(self, sum: u32) -> u16 {
+        (((sum as u64 + self.half) * self.mul) >> 40).min(1023) as u16
     }
 }
 
@@ -631,6 +801,13 @@ fn filter_span(
     if ox1 > prep.luma_x.len {
         return false;
     }
+    let key = matches!(input.keying, Keying::Linear(_)) && src.key.is_some();
+    if let (Some(kx), Some(ky)) = (prep.luma_x.box_k, prep.y.box_k) {
+        if prep.chroma_x.box_k == Some(kx) && ky * 1023 <= u16::MAX as u32 && !key {
+            filter_box(s, input, j, ox0, n, kx as usize, ky as usize);
+            return true;
+        }
+    }
     let (lx0, lx1) = prep.luma_x.source_range(ox0, ox1);
     let (cq0, cq1) = prep.chroma_x.source_range(ox0 / 2, ox1.div_ceil(2).min(prep.chroma_x.len));
     // Source pixels to read: even start, both channels' windows.
@@ -644,7 +821,6 @@ fn filter_span(
     grow(&mut s.row, 2 * np);
     let acc = &mut s.acc[..2 * np + pad];
     acc.fill(0);
-    let key = matches!(input.keying, Keying::Linear(_)) && src.key.is_some();
     if key {
         grow(&mut s.acc_key, np + pad);
         grow(&mut s.key_row, np);
@@ -661,19 +837,14 @@ fn filter_span(
         let r = &mut s.row[..2 * np];
         v210::unpack(srow, 2 * p0, r);
         let wt = wt as u32;
-        for i in 0..2 * np {
-            acc[i] += r[i] as u32 * wt;
-        }
+        acc_rows(&mut acc[..2 * np], r, wt);
         if key {
             let kr = &mut s.key_row[..np];
             v210::unpack_key(src.key_row(sy).unwrap(), p0, kr);
-            for i in 0..np {
-                s.acc_key[i] += kr[i] as u32 * wt;
-            }
+            acc_rows(&mut s.acc_key[..np], kr, wt);
         }
     }
-    let total = prep.y.total * prep.luma_x.total;
-    let half = total / 2;
+    let div = Divide::new(prep.y.total * prep.luma_x.total);
     grow(&mut s.src, 2 * n);
     let out = &mut s.src[..2 * n];
     // Luma: sample 2·p + 1 of pixel p.
@@ -686,12 +857,11 @@ fn filter_span(
         for t in 0..lt {
             sum += acc[2 * (st + t) + 1] * ws[t] as u32;
         }
-        out[2 * o + 1] = ((sum + half) / total).min(1023) as u16;
+        out[2 * o + 1] = div.div(sum);
     }
     // Chroma: pair q is samples 4q (Cb) and 4q + 2 (Cr).
     let ct = prep.chroma_x.taps;
-    let ctotal = prep.y.total * prep.chroma_x.total;
-    let chalf = ctotal / 2;
+    let cdiv = Divide::new(prep.y.total * prep.chroma_x.total);
     for o in 0..n / 2 {
         let jq = ox0 / 2 + o;
         if jq >= prep.chroma_x.len {
@@ -705,8 +875,8 @@ fn filter_span(
             cb += acc[4 * (st + t)] * w;
             cr += acc[4 * (st + t) + 2] * w;
         }
-        out[4 * o] = ((cb + chalf) / ctotal).min(1023) as u16;
-        out[4 * o + 2] = ((cr + chalf) / ctotal).min(1023) as u16;
+        out[4 * o] = cdiv.div(cb);
+        out[4 * o + 2] = cdiv.div(cr);
     }
     if key {
         grow(&mut s.key, n);
@@ -718,8 +888,60 @@ fn filter_span(
             for t in 0..lt {
                 sum += s.acc_key[st + t] * ws[t] as u32;
             }
-            s.key[o] = ((sum + half) / total).min(1023) as u16;
+            s.key[o] = div.div(sum);
         }
     }
     true
+}
+
+/// Whole-number downscales (`kx` by `ky`, chroma by `kx` too): sums of
+/// whole boxes, vertical in `u16`, no weights.
+#[allow(clippy::too_many_arguments)]
+fn filter_box(s: &mut Scratch, input: &LayerInput10, j: usize, ox0: usize, n: usize, kx: usize, ky: usize) {
+    let prep = input.prepared;
+    let src = &input.source;
+    let p0 = prep.luma_x.start[ox0] as usize;
+    let np = n * kx;
+    let sy0 = prep.y.start[j] as usize;
+    grow(&mut s.row, 2 * np);
+    grow(&mut s.dst, 2 * np);
+    let acc = &mut s.dst[..2 * np];
+    v210::unpack(src.row(sy0.min(src.height - 1)), 2 * p0, acc);
+    for t in 1..ky {
+        let r = &mut s.row[..2 * np];
+        v210::unpack(src.row((sy0 + t).min(src.height - 1)), 2 * p0, r);
+        add_rows(acc, r);
+    }
+    let div = Divide::new((kx * ky) as u32);
+    grow(&mut s.src, 2 * n);
+    let out = &mut s.src[..2 * n];
+    // Output pair q: source pixels p0 + 2q·kx ..; its samples start at
+    // 4q·kx (pairs of the source: kx of them).
+    if kx == 2 {
+        for q in 0..n / 2 {
+            let a = &acc[8 * q..8 * q + 8];
+            out[4 * q] = div.div(a[0] as u32 + a[4] as u32);
+            out[4 * q + 1] = div.div(a[1] as u32 + a[3] as u32);
+            out[4 * q + 2] = div.div(a[2] as u32 + a[6] as u32);
+            out[4 * q + 3] = div.div(a[5] as u32 + a[7] as u32);
+        }
+        return;
+    }
+    for q in 0..n / 2 {
+        let a = &acc[4 * q * kx..4 * (q + 1) * kx];
+        let (mut cb, mut cr, mut y0, mut y1) = (0u32, 0u32, 0u32, 0u32);
+        for t in 0..kx {
+            cb += a[4 * t] as u32;
+            cr += a[4 * t + 2] as u32;
+        }
+        // Luma: pixels 0..kx and kx..2kx of the box pair (sample 2p + 1).
+        for p in 0..kx {
+            y0 += a[2 * p + 1] as u32;
+            y1 += a[2 * (kx + p) + 1] as u32;
+        }
+        out[4 * q] = div.div(cb);
+        out[4 * q + 1] = div.div(y0);
+        out[4 * q + 2] = div.div(cr);
+        out[4 * q + 3] = div.div(y1);
+    }
 }

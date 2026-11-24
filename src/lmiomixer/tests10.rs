@@ -141,26 +141,9 @@ fn intersect(a: &PixelRect, b: &PixelRect) -> PixelRect {
     }
 }
 
-/// Mask level as the renderer defines it (`WipeMask::level`).
+/// Mask level (the mask's definition is `WipeMask::level`).
 fn mask_level(m: &WipeMask, x: usize, y: usize, w: usize, h: usize) -> f64 {
-    let u = (x as f32 + 0.5) / w as f32;
-    let v = (y as f32 + 0.5) / h as f32;
-    let mut value = m.pattern.value(u, v, w as f32 / h as f32);
-    if m.reverse {
-        value = 1.0 - value;
-    }
-    let s = m.soft.max(0.0);
-    let p = m.progress.clamp(0.0, 1.0);
-    let a = if s <= 0.0 {
-        if value < p {
-            1.0
-        } else {
-            0.0
-        }
-    } else {
-        ((p * (1.0 + s) - value) / s).clamp(0.0, 1.0)
-    };
-    ((a * ONE as f32).round() as f64) / ONE as f64
+    m.level(x, y, w, h) as f64 / ONE as f64
 }
 
 fn key_level(shape: &KeyShape, v: f64) -> f64 {
@@ -532,5 +515,28 @@ fn random_layouts_match_the_reference() {
         compare(&got, &want, tolerance, &format!("round {round}"));
         // Strips on the pool draw the same bytes.
         assert!(render(&layers, w, h, Some(&pool)) == bytes, "round {round}: parallel");
+    }
+}
+
+#[test]
+fn box_downscales_match_the_reference() {
+    let mut rng = Lcg(4);
+    let (w, h) = (96, 8);
+    for k in 1..=5usize {
+        let f = Frame::random(w * k, h * k, false, &mut rng);
+        // Whole canvas, and a box at an offset (also not word aligned).
+        for (x, y, size) in [(0.0, 0.0, 1.0), (10.0 / 96.0, 2.0 / 8.0, 0.5), (22.0 / 96.0, 0.0, 0.25)] {
+            let layer = CompositionLayer {
+                x,
+                y,
+                w: size,
+                h: size,
+                fit: LayerFit::Stretch,
+                ..Default::default()
+            };
+            let layers = vec![with_source(&f, layer)];
+            let got = read_canvas(&render(&layers, w, h, None), w, h);
+            compare(&got, &reference(&layers, w, h), 1, &format!("box {k} at {x} size {size}"));
+        }
     }
 }

@@ -7,13 +7,27 @@
 // Index loops over several slices at once are intentional here.
 #![allow(clippy::needless_range_loop)]
 
-use super::kernels::level;
+use super::kernels::{level, multiversion};
 
 /// Q15 one.
 pub const ONE: u32 = 32768;
 
 /// `dst = dst + (src − dst) · a / 32768`, one level for all samples.
 pub fn mix16(dst: &mut [u16], src: &[u16], a: u32) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the CPU has the features (checked at run time).
+        done = match level() {
+            2 => unsafe { super::simd10::mix16_avx2(dst, src, a) },
+            1 => unsafe { super::simd10::mix16_ssse3(dst, src, a) },
+            _ => 0,
+        };
+    }
+    mix16_scalar(&mut dst[done..], &src[done.min(src.len())..], a)
+}
+
+pub fn mix16_scalar(dst: &mut [u16], src: &[u16], a: u32) {
     let n = dst.len().min(src.len());
     let a = a.min(ONE) as i32;
     for i in 0..n {
@@ -24,12 +38,18 @@ pub fn mix16(dst: &mut [u16], src: &[u16], a: u32) {
 
 /// `dst = dst + (src − dst) · alpha / 32768`, a level per sample.
 pub fn blend16(dst: &mut [u16], src: &[u16], alpha: &[u16]) {
+    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if level() >= 2 {
-        // SAFETY: AVX2 checked at run time.
-        return unsafe { blend16_avx2(dst, src, alpha) };
+    {
+        // SAFETY: the CPU has the features (checked at run time).
+        done = match level() {
+            2 => unsafe { super::simd10::blend16_avx2(dst, src, alpha) },
+            1 => unsafe { super::simd10::blend16_ssse3(dst, src, alpha) },
+            _ => 0,
+        };
     }
-    blend16_scalar(dst, src, alpha)
+    let n = dst.len().min(src.len()).min(alpha.len());
+    blend16_scalar(&mut dst[done..n], &src[done..n], &alpha[done..n])
 }
 
 pub fn blend16_scalar(dst: &mut [u16], src: &[u16], alpha: &[u16]) {
@@ -41,51 +61,60 @@ pub fn blend16_scalar(dst: &mut [u16], src: &[u16], alpha: &[u16]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn blend16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16]) {
-    blend16_scalar(dst, src, alpha)
-}
-
-/// Levels per sample from levels per pixel (`px` covers whole pixel pairs):
-/// a luma sample takes its pixel's level, the pair's chroma the mean of the
-/// two.
-pub fn alpha_to_samples(px: &[u16], out: &mut [u16]) {
-    let pairs = (px.len() / 2).min(out.len() / 4);
-    for q in 0..pairs {
-        let (a0, a1) = (px[2 * q], px[2 * q + 1]);
-        let c = ((a0 as u32 + a1 as u32 + 1) / 2) as u16;
-        out[4 * q] = c;
-        out[4 * q + 1] = a0;
-        out[4 * q + 2] = c;
-        out[4 * q + 3] = a1;
+multiversion! {
+    /// Levels per sample from levels per pixel (`px` covers whole pixel
+    /// pairs): a luma sample takes its pixel's level, the pair's chroma the
+    /// mean of the two.
+    pub fn alpha_to_samples(px: &[u16], out: &mut [u16]) {
+        for (p, o) in px.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+            let (a0, a1) = (p[0], p[1]);
+            let c = ((a0 as u32 + a1 as u32 + 1) / 2) as u16;
+            o[0] = c;
+            o[1] = a0;
+            o[2] = c;
+            o[3] = a1;
+        }
     }
 }
 
-/// Scale levels by `opacity` (Q15).
-pub fn scale_alpha(alpha: &mut [u16], opacity: u32) {
-    if opacity >= ONE {
-        return;
-    }
-    for a in alpha.iter_mut() {
-        *a = ((*a as u32 * opacity + 16384) >> 15) as u16;
+multiversion! {
+    /// Scale levels by `opacity` (Q15).
+    pub fn scale_alpha(alpha: &mut [u16], opacity: u32) {
+        if opacity >= ONE {
+            return;
+        }
+        for a in alpha.iter_mut() {
+            *a = ((*a as u32 * opacity + 16384) >> 15) as u16;
+        }
     }
 }
 
-/// Whether every level is 0 (`Some(false)`), every level is one
-/// (`Some(true)`), or neither (`None`).
-pub fn uniform(alpha: &[u16]) -> Option<bool> {
-    let (mut any, mut all) = (false, true);
-    for &a in alpha {
-        any |= a != 0;
-        all &= a as u32 >= ONE;
+multiversion! {
+    /// `a = a · m` (Q15 levels).
+    pub fn mul_alpha(alpha: &mut [u16], m: &[u16]) {
+        for (a, &m) in alpha.iter_mut().zip(m) {
+            *a = ((*a as u32 * m as u32 + 16384) >> 15) as u16;
+        }
     }
-    if !any {
-        Some(false)
-    } else if all {
-        Some(true)
-    } else {
-        None
+}
+
+multiversion! {
+    /// Whether every level is 0 (`Some(false)`), every level is one
+    /// (`Some(true)`), or neither (`None`).
+    pub fn uniform(alpha: &[u16]) -> Option<bool> {
+        let (mut or, mut and) = (0u16, u16::MAX);
+        for &a in alpha {
+            or |= a;
+            // Levels are at most 32768: bit 15 is set only for "one".
+            and &= a;
+        }
+        if or == 0 {
+            Some(false)
+        } else if and & 0x8000 != 0 {
+            Some(true)
+        } else {
+            None
+        }
     }
 }
 
@@ -142,19 +171,21 @@ impl KeyShape {
     }
 }
 
-/// Per-pixel levels of a luma key from unpacked samples (UYVY order).
-pub fn luma_key(samples: &[u16], table: &[u16; 1024], out: &mut [u16]) {
-    let n = (samples.len() / 2).min(out.len());
-    for x in 0..n {
-        out[x] = table[(samples[2 * x + 1] & 0x3FF) as usize];
+multiversion! {
+    /// Per-pixel levels of a luma key from unpacked samples (UYVY order).
+    pub fn luma_key(samples: &[u16], table: &[u16; 1024], out: &mut [u16]) {
+        for (p, o) in samples.chunks_exact(2).zip(out.iter_mut()) {
+            *o = table[(p[1] & 0x3FF) as usize];
+        }
     }
 }
 
-/// Per-pixel levels from key samples.
-pub fn key_levels(key: &[u16], table: &[u16; 1024], out: &mut [u16]) {
-    let n = key.len().min(out.len());
-    for x in 0..n {
-        out[x] = table[(key[x] & 0x3FF) as usize];
+multiversion! {
+    /// Per-pixel levels from key samples.
+    pub fn key_levels(key: &[u16], table: &[u16; 1024], out: &mut [u16]) {
+        for (k, o) in key.iter().zip(out.iter_mut()) {
+            *o = table[(*k & 0x3FF) as usize];
+        }
     }
 }
 
@@ -215,5 +246,30 @@ mod tests {
         assert_eq!(uniform(&[0, 0]), Some(false));
         assert_eq!(uniform(&[32768, 32768]), Some(true));
         assert_eq!(uniform(&[0, 32768]), None);
+    }
+
+    #[test]
+    fn simd_matches_scalar() {
+        let mut x = 12345u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let n = 1000;
+        let d: Vec<u16> = (0..n).map(|_| (next() % 1024) as u16).collect();
+        let s: Vec<u16> = (0..n).map(|_| (next() % 1024) as u16).collect();
+        let a: Vec<u16> = (0..n).map(|i| [0, 32768, (next() % 32769) as u16][i % 3]).collect();
+        let (mut d1, mut d2) = (d.clone(), d.clone());
+        blend16(&mut d1, &s, &a);
+        blend16_scalar(&mut d2, &s, &a);
+        assert_eq!(d1, d2);
+        for level in [0u32, 1, 16384, 32767, 32768] {
+            let (mut d1, mut d2) = (d.clone(), d.clone());
+            mix16(&mut d1, &s, level);
+            mix16_scalar(&mut d2, &s, level);
+            assert_eq!(d1, d2, "{level}");
+        }
     }
 }

@@ -22,6 +22,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::kernels::level;
+#[cfg(target_arch = "x86_64")]
+use super::simd10;
 
 /// Bytes of a v210 row of `width` pixels (128-byte aligned).
 pub fn line_bytes(width: usize) -> usize {
@@ -213,12 +215,17 @@ pub fn lerp(d: u16, s: u16, a: u32) -> u16 {
 
 /// Unpack whole words: 3 samples per word.
 pub fn unpack_words(src: &[u8], out: &mut [u16]) {
+    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if level() >= 2 {
-        // SAFETY: AVX2 checked at run time.
-        return unsafe { simd::unpack_words_avx2(src, out) };
+    {
+        // SAFETY: the CPU has the features (checked at run time).
+        done = match level() {
+            2 => unsafe { simd10::unpack_words_avx2(src, out) },
+            1 => unsafe { simd10::unpack_words_ssse3(src, out) },
+            _ => 0,
+        };
     }
-    unpack_words_scalar(src, out)
+    unpack_words_scalar(&src[4 * done..], &mut out[3 * done..])
 }
 
 pub fn unpack_words_scalar(src: &[u8], out: &mut [u16]) {
@@ -232,12 +239,17 @@ pub fn unpack_words_scalar(src: &[u8], out: &mut [u16]) {
 
 /// Pack whole words: 3 samples per word (samples are masked to 10 bits).
 pub fn pack_words(inp: &[u16], dst: &mut [u8]) {
+    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if level() >= 2 {
-        // SAFETY: AVX2 checked at run time.
-        return unsafe { simd::pack_words_avx2(inp, dst) };
+    {
+        // SAFETY: the CPU has the features (checked at run time).
+        done = match level() {
+            2 => unsafe { simd10::pack_words_avx2(inp, dst) },
+            1 => unsafe { simd10::pack_words_ssse3(inp, dst) },
+            _ => 0,
+        };
     }
-    pack_words_scalar(inp, dst)
+    pack_words_scalar(&inp[3 * done..], &mut dst[4 * done..])
 }
 
 pub fn pack_words_scalar(inp: &[u16], dst: &mut [u8]) {
@@ -249,12 +261,17 @@ pub fn pack_words_scalar(inp: &[u16], dst: &mut [u8]) {
 
 /// Mix whole words with one level `a` (`0..32768`).
 pub fn mix_words(dst: &mut [u8], src: &[u8], a: u32) {
+    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if level() >= 2 {
-        // SAFETY: AVX2 checked at run time.
-        return unsafe { simd::mix_words_avx2(dst, src, a) };
+    {
+        // SAFETY: the CPU has the features (checked at run time).
+        done = match level() {
+            2 => unsafe { simd10::mix_words_avx2(dst, src, a) },
+            1 => unsafe { simd10::mix_words_ssse3(dst, src, a) },
+            _ => 0,
+        };
     }
-    mix_words_scalar(dst, src, a)
+    mix_words_scalar(&mut dst[4 * done..], &src[4 * done..], a)
 }
 
 pub fn mix_words_scalar(dst: &mut [u8], src: &[u8], a: u32) {
@@ -289,87 +306,31 @@ pub fn unpack_key(row: &[u8], x0: usize, out: &mut [u16]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-mod simd {
-    use std::arch::x86_64::*;
-
-    /// 8 words → 24 samples per round: the three fields of each word are
-    /// shifted into place with variable shifts, then gathered with a
-    /// byte shuffle within each 128-bit lane.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn unpack_words_avx2(src: &[u8], out: &mut [u16]) {
-        let words = (src.len() / 4).min(out.len() / 3);
-        let rounds = words / 8;
-        unsafe {
-            let mask = _mm256_set1_epi32(0x3FF);
-            // Within a 128-bit lane: 4 words → 12 samples (24 bytes, of
-            // which 16 go to the first store and 8 to the second).
-            for r in 0..rounds {
-                let v = _mm256_loadu_si256(src.as_ptr().add(32 * r) as *const __m256i);
-                let f0 = _mm256_and_si256(v, mask);
-                let f1 = _mm256_and_si256(_mm256_srli_epi32(v, 10), mask);
-                let f2 = _mm256_and_si256(_mm256_srli_epi32(v, 20), mask);
-                // f0|f1<<16 per word: samples 0,1 of each word as u16 pairs.
-                let p01 = _mm256_or_si256(f0, _mm256_slli_epi32(f1, 16));
-                // Each lane: words a b c d → [a0 a1 b0 b1 c0 c1 d0 d1] and
-                // [a2 b2 c2 d2] (u16) → interleave to a0 a1 a2 b0 b1 b2 ...
-                let mut tmp01 = [0u32; 8];
-                let mut tmp2 = [0u32; 8];
-                _mm256_storeu_si256(tmp01.as_mut_ptr() as *mut __m256i, p01);
-                _mm256_storeu_si256(tmp2.as_mut_ptr() as *mut __m256i, f2);
-                let o = out.as_mut_ptr().add(24 * r);
-                for k in 0..8 {
-                    let pair = tmp01[k];
-                    *o.add(3 * k) = pair as u16;
-                    *o.add(3 * k + 1) = (pair >> 16) as u16;
-                    *o.add(3 * k + 2) = tmp2[k] as u16;
-                }
-            }
+/// The largest key sample of pixels `x0..x1` of a v210a key row.
+pub fn max_key(row: &[u8], x0: usize, x1: usize) -> u16 {
+    let mut m = 0u16;
+    let mut x = x0;
+    while x < x1 && x % 3 != 0 {
+        m = m.max(sample(row, x));
+        x += 1;
+    }
+    let (w0, w1) = (x / 3, x1 / 3);
+    if w1 > w0 {
+        let mut mw = [0u32; 3];
+        for w in row[4 * w0..4 * w1].chunks_exact(4) {
+            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            mw[0] = mw[0].max(v & MASK);
+            mw[1] = mw[1].max((v >> 10) & MASK);
+            mw[2] = mw[2].max((v >> 20) & MASK);
         }
-        super::unpack_words_scalar(&src[32 * rounds..4 * words], &mut out[24 * rounds..3 * words]);
+        m = m.max(mw[0].max(mw[1]).max(mw[2]) as u16);
+        x = 3 * w1;
     }
-
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn pack_words_avx2(inp: &[u16], dst: &mut [u8]) {
-        super::pack_words_scalar(inp, dst)
+    while x < x1 {
+        m = m.max(sample(row, x));
+        x += 1;
     }
-
-    /// Mix 8 words (24 samples) per round in 32-bit lanes, one field at a
-    /// time: `d + ((s − d) · a + 2^14) >> 15`.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn mix_words_avx2(dst: &mut [u8], src: &[u8], a: u32) {
-        let words = (dst.len() / 4).min(src.len() / 4);
-        let rounds = words / 8;
-        unsafe {
-            let mask = _mm256_set1_epi32(0x3FF);
-            let av = _mm256_set1_epi32(a as i32);
-            let half = _mm256_set1_epi32(16384);
-            for r in 0..rounds {
-                let dp = dst.as_mut_ptr().add(32 * r) as *mut __m256i;
-                let d = _mm256_loadu_si256(dp);
-                let s = _mm256_loadu_si256(src.as_ptr().add(32 * r) as *const __m256i);
-                let mut out = _mm256_setzero_si256();
-                macro_rules! one {
-                    ($shift:expr) => {{
-                        let df = _mm256_and_si256(_mm256_srli_epi32(d, $shift), mask);
-                        let sf = _mm256_and_si256(_mm256_srli_epi32(s, $shift), mask);
-                        let diff = _mm256_sub_epi32(sf, df);
-                        let m = _mm256_srai_epi32(
-                            _mm256_add_epi32(_mm256_mullo_epi32(diff, av), half),
-                            15,
-                        );
-                        let v = _mm256_and_si256(_mm256_add_epi32(df, m), mask);
-                        out = _mm256_or_si256(out, _mm256_slli_epi32(v, $shift));
-                    }};
-                }
-                one!(0);
-                one!(10);
-                one!(20);
-                _mm256_storeu_si256(dp, out);
-            }
-        }
-        super::mix_words_scalar(&mut dst[32 * rounds..4 * words], &src[32 * rounds..4 * words], a);
-    }
+    m
 }
 
 #[cfg(test)]
@@ -493,6 +454,18 @@ mod tests {
             mix_words(&mut d1, &b[..4 * words], level);
             mix_words_scalar(&mut d2, &b[..4 * words], level);
             assert_eq!(d1, d2, "level {level}");
+        }
+    }
+
+    #[test]
+    fn key_max() {
+        let src = samples(100, 11);
+        let row = row_of(&src);
+        for x0 in 0..7 {
+            for x1 in x0..60 {
+                let want = src[x0..x1].iter().copied().max().unwrap_or(0);
+                assert_eq!(max_key(&row, x0, x1), want, "{x0} {x1}");
+            }
         }
     }
 
