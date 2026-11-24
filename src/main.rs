@@ -125,6 +125,19 @@ async fn run(config: Config) -> ExitCode {
         Ok(o) => o,
         Err(e) => return abort(&config, EX_CONFIG, format!("MXL outputs: {e}")),
     };
+    let audio = match lm_mxl_mixer::engine::audio::AudioPath::new(
+        &api,
+        &config.output_domain_dir,
+        config.audio,
+        config.audio_channels,
+        config.inputs,
+        &config.seed,
+        &format!("{} PGM Audio", config.label),
+        &config.nmos_label,
+    ) {
+        Ok(a) => a,
+        Err(e) => return abort(&config, EX_CONFIG, format!("MXL audio output: {e}")),
+    };
     let connections_path = config.state_dir.join("connections.json");
     let node = match nmos::build(&config, shared.clone(), connections_path.clone()) {
         Ok(n) => n,
@@ -179,7 +192,7 @@ async fn run(config: Config) -> ExitCode {
         let (config, api, shared) = ((*config).clone(), api.clone(), shared.clone());
         std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || engine::run(config, api, shared, outputs))
+            .spawn(move || engine::run(config, api, shared, outputs, audio))
             .expect("engine thread")
     };
 

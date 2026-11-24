@@ -257,6 +257,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "inputs": st.inputs,
     });
     v["preview"] = preview_json(&app);
+    v["audio"] = json!(*app.shared.audio.lock().unwrap_or_else(|e| e.into_inner()));
     Json(v)
 }
 
@@ -607,6 +608,16 @@ async fn metrics(State(app): State<App>) -> Response {
             "# HELP lm_mixer_preview_frames_total Preview mosaic frames sent to the encoder\n# TYPE lm_mixer_preview_frames_total counter\nlm_mixer_preview_frames_total {}\n# HELP lm_mixer_preview_dropped_total Preview frames dropped (encoder busy)\n# TYPE lm_mixer_preview_dropped_total counter\nlm_mixer_preview_dropped_total {}\n# HELP lm_mixer_preview_draw_seconds_total Time spent drawing the preview mosaic\n# TYPE lm_mixer_preview_draw_seconds_total counter\nlm_mixer_preview_draw_seconds_total {}",
             tap.drawn, tap.dropped, tap.draw_ms / 1e3
         );
+    }
+    {
+        let a = app.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if a.mode.is_some() {
+            let _ = writeln!(
+                m,
+                "# HELP lm_mixer_audio_frames_total Programme audio frames written\n# TYPE lm_mixer_audio_frames_total counter\nlm_mixer_audio_frames_total {}\n# HELP lm_mixer_audio_input_gaps_total Input audio not there in time (silence instead)\n# TYPE lm_mixer_audio_input_gaps_total counter\nlm_mixer_audio_input_gaps_total {}",
+                a.frames, a.input_gaps
+            );
+        }
     }
     let _ = writeln!(
         m,

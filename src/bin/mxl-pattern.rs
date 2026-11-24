@@ -3,8 +3,12 @@
 //! flow number as blocks, optionally v210a (fill + a key: a lower third).
 //!
 //! ```sh
-//! mxl-pattern <domain dir> [--flows N] [--format 1080p50] [--key] [--label Pattern] [--seed s]
+//! mxl-pattern <domain dir> [--flows N] [--format 1080p50] [--key] [--audio] [--label Pattern] [--seed s]
 //! ```
+//!
+//! With `--audio`, each video flow gets a 2-channel float32 48 kHz flow too,
+//! holding the constant level `(n + 1) / 10` (n: the flow's number from 0):
+//! easy to recognise in a mix.
 //!
 //! Prints `<flow id> <label>` for each flow, then writes until SIGTERM/ctrl-C.
 //! Frames are made once (50 per flow) and copied into each grain.
@@ -65,12 +69,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut dir = None;
     let (mut flows, mut format, mut key, mut label, mut seed) = (1usize, "1080p50".to_string(), false, "Pattern".to_string(), None);
+    let mut with_audio = false;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--flows" => flows = it.next().and_then(|v| v.parse().ok()).expect("--flows N"),
             "--format" => format = it.next().expect("--format").clone(),
             "--key" => key = true,
+            "--audio" => with_audio = true,
             "--label" => label = it.next().expect("--label").clone(),
             "--seed" => seed = Some(it.next().expect("--seed").clone()),
             d => dir = Some(PathBuf::from(d)),
@@ -86,6 +92,7 @@ fn main() {
     let (w, h) = (f.width as usize, f.height as usize);
     let frames_per = 50;
     let mut writers = Vec::new();
+    let mut audio_writers = Vec::new();
     let mut pictures = Vec::new();
     for i in 0..flows {
         let id = mxl_nmos::ids::derive_id(&seed, &format!("flow-{i}"));
@@ -94,6 +101,14 @@ fn main() {
         let (wr, _) = inst.writer(&def).expect("writer");
         println!("{} {l}", wr.id());
         writers.push(wr);
+        if with_audio {
+            let aid = mxl_nmos::ids::derive_id(&seed, &format!("audio-{i}"));
+            let al = format!("{label} {} Audio", i + 1);
+            let def = flowdef::audio(aid, &al, "mxl-pattern test tone (constant level)", &label, 2);
+            let (aw, _) = inst.writer(&def).expect("audio writer");
+            println!("{} {al}", aw.id());
+            audio_writers.push((aw, (i + 1) as f32 / 10.0));
+        }
         pictures.push((0..frames_per).map(|t| frame(i, t, frames_per, w, h, key)).collect::<Vec<_>>());
     }
     // SIGTERM and SIGINT are blocked here and taken by a waiting thread
@@ -124,6 +139,21 @@ fn main() {
                 let k = p.len().min(pic.len());
                 p[..k].copy_from_slice(&pic[..k]);
             });
+        }
+        // Audio: the samples of [t(n), t(n + 1)).
+        if !audio_writers.is_empty() {
+            let ar = mxlio::rational(48_000, 1);
+            let s0 = clock.time_to_index(&ar, clock.index_to_time(&rate, n));
+            let s1 = clock.time_to_index(&ar, clock.index_to_time(&rate, n + 1));
+            for (aw, level) in audio_writers.iter_mut() {
+                let level = *level;
+                let _ = aw.write_samples(s1, (s1 - s0) as usize, |slices| {
+                    for (a, b) in slices.iter_mut() {
+                        a.fill(level);
+                        b.fill(level);
+                    }
+                });
+            }
         }
         n += 1;
         let now = clock.index_now(&rate);

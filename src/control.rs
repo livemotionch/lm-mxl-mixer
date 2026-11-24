@@ -483,6 +483,41 @@ impl Control {
         outs
     }
 
+    /// Audio follows video: each video input's level in the programme of
+    /// ME 1 at TAI `time` (equal-power through transitions, a dip through
+    /// silence, FTB), through re-entered MEs.
+    pub fn audio_weights(&self, time: u64, inputs: usize) -> Vec<f64> {
+        let mut w = vec![0.0; inputs];
+        self.add_weights(0, 1.0, time, &mut w, 0);
+        w
+    }
+
+    fn add_weights(&self, m: usize, gain: f64, time: u64, w: &mut [f64], depth: usize) {
+        let Some(me) = self.mes.get(m) else { return };
+        if depth > self.mes.len() {
+            return;
+        }
+        let gain = gain * (1.0 - me.ftb_at(time)).clamp(0.0, 1.0);
+        if gain <= 0.0 {
+            return;
+        }
+        for (i, s) in self.sources.iter().enumerate() {
+            let pw = me.program_weight(i, time);
+            if pw <= 0.0 {
+                continue;
+            }
+            match s.kind {
+                SourceKind::Input(k) => {
+                    if let Some(v) = w.get_mut(k) {
+                        *v += gain * pw;
+                    }
+                }
+                SourceKind::Me(j) if j > m => self.add_weights(j, gain * pw, time, w, depth + 1),
+                _ => {}
+            }
+        }
+    }
+
     /// The saved state.
     pub fn saved(&self) -> Saved {
         Saved {
@@ -634,6 +669,24 @@ mod tests {
         c.frame(0);
         let t: Vec<(bool, bool)> = c.tally.iter().map(|t| (t.program, t.preview)).collect();
         assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (false, false), (true, false)]);
+    }
+
+    #[test]
+    fn audio_follows_video_through_re_entry_and_ftb() {
+        let mut c = Control::new(&config());
+        c.program(1, Some("in-2")).unwrap();
+        assert_eq!(c.audio_weights(0, 4), vec![0.0, 1.0, 0.0, 0.0]);
+        c.program(2, Some("in-3")).unwrap();
+        c.program(1, Some("me-2")).unwrap();
+        assert_eq!(c.audio_weights(0, 4), vec![0.0, 0.0, 1.0, 0.0]);
+        // T-bar halfway in ME 1 from ME 2 (in-3) to in-1: equal power.
+        c.preview(1, Some("in-1")).unwrap();
+        c.tbar(1, 0.5).unwrap();
+        let w = c.audio_weights(0, 4);
+        assert!((w[0] - w[2]).abs() < 1e-9 && (w[0] * w[0] + w[2] * w[2] - 1.0).abs() < 1e-9);
+        c.tbar(1, 0.0).unwrap();
+        c.ftb(1, Some(true), true).unwrap();
+        assert_eq!(c.audio_weights(0, 4), vec![0.0; 4]);
     }
 
     #[test]

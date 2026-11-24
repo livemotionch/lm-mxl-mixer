@@ -5,6 +5,8 @@
 //! mxl-grab <domain dir> <flow id> x,y [x,y ...]   # prints "x,y Y Cb Cr" per pixel (10-bit)
 //! mxl-grab <domain dir> <flow id> --ppm out.ppm [--scale 2]
 //! mxl-grab <domain dir> <flow id> --watch 5        # grains per second and gaps over 5 s
+//! mxl-grab <domain dir> <flow id> --audio [ms]     # an audio flow: mean level per channel
+//!                                                  # over the newest ms (default 20)
 //! ```
 
 use std::io::Write;
@@ -22,6 +24,23 @@ fn main() {
     let api = mxlio::load().expect("libmxl");
     let inst = Instance::new(&api, Path::new(&args[1])).expect("domain");
     let flow: uuid::Uuid = args[2].parse().expect("flow id");
+    if args[3] == "--audio" {
+        let ms: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(20);
+        let r = inst.audio_reader(flow).expect("audio reader");
+        let head = r.head().expect("head");
+        let count = 48 * ms;
+        let mut buf = vec![Vec::new(); r.channels];
+        if r.read(head, count, &mut buf).expect("read") {
+            let means: Vec<String> = buf
+                .iter()
+                .map(|c| format!("{:.4}", c.iter().map(|v| *v as f64).sum::<f64>() / c.len().max(1) as f64))
+                .collect();
+            println!("head {head} channels {} mean {}", r.channels, means.join(" "));
+        } else {
+            println!("head {head}: no samples");
+        }
+        return;
+    }
     let def = InputFlow::parse(&inst.flow_def(flow).expect("flow")).expect("v210 flow");
     let reader = inst.video_reader(flow).expect("reader");
     let clock = Clock::new(api.clone());

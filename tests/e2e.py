@@ -79,13 +79,15 @@ def main():
     shutil.rmtree(ROOT, ignore_errors=True)
     os.makedirs(f"{ROOT}/state")
     env = dict(os.environ)
-    pat = subprocess.Popen([f"{BIN}/mxl-pattern", f"{ROOT}/pattern", "--flows", "3", "--format", FMT, "--label", "E2E"],
-                           stdout=subprocess.PIPE, text=True)
+    pat = subprocess.Popen([f"{BIN}/mxl-pattern", f"{ROOT}/pattern", "--flows", "3", "--format", FMT, "--label", "E2E",
+                            "--audio"], stdout=subprocess.PIPE, text=True)
     procs.append(pat)
     key = subprocess.Popen([f"{BIN}/mxl-pattern", f"{ROOT}/keysrc", "--flows", "1", "--format", FMT, "--key",
                             "--label", "E2E Key", "--seed", "e2e-key"], stdout=subprocess.PIPE, text=True)
     procs.append(key)
-    flows = [pat.stdout.readline().split()[0] for _ in range(3)]
+    lines = [pat.stdout.readline().split() for _ in range(6)]
+    flows = [l[0] for l in lines if l[-1] != "Audio"]
+    audio_flows = [l[0] for l in lines if l[-1] == "Audio"]
     key_flow = key.stdout.readline().split()[0]
     env.update({
         "MXL_DOMAIN_SCAN_PATH": ROOT, "MXL_OUTPUT_DOMAIN_DIR": f"{ROOT}/mixer", "MIXER_STATE_DIR": f"{ROOT}/state",
@@ -125,8 +127,11 @@ def main():
     for i in range(3):
         route(f"VM In {i + 1} Video", pattern_domain, flows[i])
     route("VM Key 1 Video", key_domain, key_flow)
+    for i in range(3):
+        route(f"VM In {i + 1} Audio", pattern_domain, audio_flows[i])
     out = {}
-    for key_, label in [("pgm", "VM PGM Video"), ("pvw", "VM PVW Video"), ("clean", "VM Clean Video")]:
+    for key_, label in [("pgm", "VM PGM Video"), ("pvw", "VM PVW Video"), ("clean", "VM Clean Video"),
+                        ("audio", "VM PGM Audio")]:
         tp = call("GET", f"{node}/x-nmos/connection/v1.2/single/senders/{senders[label]['id']}/active")["transport_params"][0]
         out[key_] = tp["mxl_flow_id"]
     mixer_dir = f"{ROOT}/mixer"
@@ -138,16 +143,28 @@ def main():
     pvw = lambda *p: grab(mixer_dir, out["pvw"], *p)
     clean = lambda *p: grab(mixer_dir, out["clean"], *p)
 
+    def level():
+        out_ = subprocess.run([f"{BIN}/mxl-grab", mixer_dir, out["audio"], "--audio", "20"], capture_output=True,
+                              text=True, timeout=10).stdout.split()
+        return [float(v) for v in out_[out_.index("mean") + 1:]] if "mean" in out_ else None
+
     check("PGM shows input 1", near(pgm(c)[0], C[0]), f"{pgm(c)} vs {C[0]}")
+    lv = level()
+    check("PGM audio is input 1's", lv is not None and all(abs(v - 0.1) < 1e-3 for v in lv), str(lv))
     check("PVW shows input 2", near(pvw(c)[0], C[1]), f"{pvw(c)} vs {C[1]}")
 
     call("POST", f"{API}/mixer/cut", {"me": 1}); settle()
     check("cut: PGM input 2, PVW input 1", near(pgm(c)[0], C[1]) and near(pvw(c)[0], C[0]))
+    lv = level()
+    check("audio follows the cut", lv is not None and all(abs(v - 0.2) < 1e-3 for v in lv), str(lv))
 
     call("POST", f"{API}/mixer/preview", {"me": 1, "source": "in-3"})
     call("PATCH", f"{API}/panels/me-1/transition", {"type": "mix", "duration_ms": 400}); settle()
     call("POST", f"{API}/mixer/position", {"me": 1, "position": 0.5}); settle()
     check("T-bar halfway mixes 50/50", near(pgm(c)[0], mid(C[1], C[2]), 2), f"{pgm(c)} vs {mid(C[1], C[2])}")
+    lv = level()
+    want = 0.5 ** 0.5 * (0.2 + 0.3)
+    check("audio halfway: equal power", lv is not None and all(abs(v - want) < 2e-3 for v in lv), f"{lv} vs {want:.4f}")
     call("POST", f"{API}/mixer/position", {"me": 1, "position": 0.0}); settle()
     check("T-bar back cancels", near(pgm(c)[0], C[1]))
 
@@ -194,6 +211,8 @@ def main():
 
     call("POST", f"{API}/mixer/fade-to-black", {"me": 1, "on": True, "cut": True}); settle()
     check("FTB: black", near(pgm(c)[0], BLACK, 1), f"{pgm(c)}")
+    lv = level()
+    check("FTB: silence", lv is not None and all(abs(v) < 1e-4 for v in lv), str(lv))
     call("POST", f"{API}/mixer/fade-to-black", {"me": 1, "on": False, "cut": True})
 
     # Output timing: every grain of PGM over 3 s.

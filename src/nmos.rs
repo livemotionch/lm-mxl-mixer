@@ -57,11 +57,28 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
     let own = config.output_domain_dir.clone();
     let keys = receiver_keys(config);
     let keys_cb = keys.clone();
+    let audio_keys: Vec<String> = crate::engine::audio::receivers(config.audio, config.inputs, &config.label)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    let audio_cb = audio_keys.clone();
     let implementation = NodeImplementation::new(move |activation| {
         let shared = shared.clone();
         let keys = keys_cb.clone();
+        let audio_keys = audio_cb.clone();
         Box::pin(async move {
             if activation.role == Role::Receiver {
+                if let Some(i) = audio_keys.iter().position(|k| *k == activation.key) {
+                    let route = match (activation.master_enable, activation.domain_path, activation.mxl_flow_id) {
+                        (true, Some(domain), Some(flow)) => Some(Route { domain, flow }),
+                        _ => None,
+                    };
+                    tracing::info!("IS-05: {} → {:?}", activation.key, route);
+                    if let Some(r) = shared.audio_routes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i) {
+                        *r = route;
+                    }
+                    return Ok(());
+                }
                 if let Some(i) = keys.iter().position(|k| *k == activation.key) {
                     let route = match (activation.master_enable, activation.domain_path, activation.mxl_flow_id) {
                         (true, Some(domain), Some(flow)) => Some(Route { domain, flow }),
@@ -104,6 +121,68 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
             (format!("{} Key {} Video", config.label, i + 1 - config.inputs), true)
         };
         node.insert_receiver(receiver(config, key, label, key_input)).map_err(err)?;
+    }
+    for (key, label) in crate::engine::audio::receivers(config.audio, config.inputs, &config.label) {
+        let types = vec![media_types::AUDIO_FLOAT32.to_string()];
+        let mut r = Receiver::mxl(&key, DEVICE, Format::Audio, types.clone());
+        r.description = format!("{label}: audio (float32, 48 kHz)");
+        r.label = label.clone();
+        r.caps = ReceiverCaps {
+            media_types: types,
+            constraint_sets: vec![json!({
+                "urn:x-nmos:cap:format:channel_count": {"minimum": 1, "maximum": 64},
+                "urn:x-nmos:cap:format:sample_rate": {"enum": [{"numerator": 48000, "denominator": 1}]},
+                "urn:x-nmos:cap:format:sample_depth": {"enum": [32]}
+            })],
+            version: None,
+        };
+        mxl_nmos::add_group_hint(&mut r.tags, &config.nmos_label, &label);
+        node.insert_receiver(r).map_err(err)?;
+    }
+    if config.audio != crate::config::AudioMode::Off {
+        let key = "pgm-audio";
+        let label = format!("{} PGM Audio", config.label);
+        let flow_id = crate::engine::audio::flow_id(&config.seed);
+        let channels: Vec<mxl_nmos::Channel> = (0..config.audio_channels)
+            .map(|c| mxl_nmos::Channel::new(format!("Ch {}", c + 1)))
+            .collect();
+        let mut source = Source::audio(key, DEVICE, channels);
+        source.label = label.clone();
+        mxl_nmos::add_group_hint(&mut source.tags, &config.nmos_label, &label);
+        node.insert_source(source).map_err(err)?;
+        let mut flow = Flow::audio(key, key, DEVICE, media_types::AUDIO_FLOAT32, Rational::new(48_000, 1), Some(32));
+        flow.label = label.clone();
+        mxl_nmos::add_group_hint(&mut flow.tags, &config.nmos_label, &label);
+        node.insert_flow(flow).map_err(err)?;
+        let mut sender = Sender::mxl(key, key, DEVICE);
+        sender.label = label.clone();
+        sender.description = "Programme audio of ME 1 (audio follows video, or passed through)".into();
+        sender.mxl_domain_id = Some(config.output_domain_id);
+        sender.mxl_flow_id = Some(flow_id);
+        mxl_nmos::add_group_hint(&mut sender.tags, &config.nmos_label, &label);
+        node.insert_sender(sender).map_err(err)?;
+        node.set_staged(
+            Role::Sender,
+            key,
+            StagedConnection {
+                master_enable: true,
+                peer_id: None,
+                mxl_domain_id: Some(config.output_domain_id).into(),
+                mxl_flow_id: Some(flow_id).into(),
+            },
+        )
+        .map_err(err)?;
+        node.set_active(
+            Role::Sender,
+            key,
+            ActiveConnection {
+                master_enable: true,
+                peer_id: None,
+                mxl_domain_id: Some(config.output_domain_id),
+                mxl_flow_id: Some(flow_id),
+            },
+        )
+        .map_err(err)?;
     }
     let f = &config.format;
     for (key, _me, _kind, label, description) in outputs::plan(config) {

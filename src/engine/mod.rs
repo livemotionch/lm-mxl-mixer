@@ -7,6 +7,7 @@
 //! highest ME first, so that lower MEs can take its programme the same
 //! frame). A frame that can't be drawn in time is skipped, never waited for.
 
+pub mod audio;
 pub mod inputs;
 pub mod outputs;
 pub mod scene;
@@ -105,6 +106,9 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// Frames for the preview encoder
     pub preview: Mutex<Option<crate::preview::Tap>>,
+    /// Routes of the audio receivers
+    pub audio_routes: Mutex<Vec<Option<Route>>>,
+    pub audio: Mutex<audio::AudioStats>,
 }
 
 impl Shared {
@@ -115,6 +119,8 @@ impl Shared {
             stats: Mutex::new(EngineStats::default()),
             stop: AtomicBool::new(false),
             preview: Mutex::new(None),
+            audio_routes: Mutex::new(vec![None; inputs]),
+            audio: Mutex::new(audio::AudioStats::default()),
         })
     }
 
@@ -128,7 +134,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Run the engine on this thread until `shared.stop`.
-pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) {
+pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, mut audio: Option<audio::AudioPath>) {
     let clock = Clock::new(api.clone());
     let f = config.format;
     let rate = mxlio::rational(f.rate_n, f.rate_d);
@@ -342,6 +348,21 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
                 } else {
                     os.errors += 1;
                 }
+            }
+        }
+
+        // Programme audio for this frame.
+        if let Some(a) = audio.as_mut() {
+            a.set_routes(&lock(&shared.audio_routes));
+            let t1 = clock.index_to_time(&rate, n + 1);
+            let (w0, w1) = {
+                let c = lock(&shared.control);
+                (c.audio_weights(t_n, config.inputs), c.audio_weights(t1, config.inputs))
+            };
+            let offset = config.read_offset * f.frame_ns();
+            a.frame(&api, &mut instances, &clock, t_n, t1, offset, &w0, &w1);
+            if a.stats.frames % 25 == 1 {
+                *lock(&shared.audio) = a.stats.clone();
             }
         }
 
