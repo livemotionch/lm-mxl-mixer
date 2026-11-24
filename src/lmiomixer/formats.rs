@@ -206,34 +206,35 @@ pub fn load(loader: Loader, src: &[u8], b0: usize, b1: usize, out: &mut [u8]) {
             }
         }
         Loader::V210 => {
-            // 12 UYVY bytes (6 pixels) per 16 v210 bytes.
+            // 12 UYVY bytes (6 pixels) per 16 v210 bytes: the words are
+            // unpacked to 10-bit samples with the 10-bit engine's SIMD kernel
+            // (`v210::unpack_words`), then rounded to 8 bits. (In lm-io-server
+            // this was a scalar loop; same results.)
             let g0 = b0 / 12;
             let groups = (b1 - b0) / 12;
-            let src = &src[g0 * 16..];
-            let ten = |w: u32, i: u32| -> u8 {
-                let v = (w >> (10 * i)) & 0x3FF;
-                ((v + 2) >> 2).min(255) as u8
-            };
-            for g in 0..groups {
-                let s = &src[g * 16..g * 16 + 16];
-                let w: [u32; 4] = std::array::from_fn(|i| {
-                    u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap())
-                });
-                // Cb0 Y0 Cr0 | Y1 Cb2 Y2 | Cr2 Y3 Cb4 | Y4 Cr4 Y5
-                let o = &mut out[g * 12..g * 12 + 12];
-                o[0] = ten(w[0], 0);
-                o[1] = ten(w[0], 1);
-                o[2] = ten(w[0], 2);
-                o[3] = ten(w[1], 0);
-                o[4] = ten(w[1], 1);
-                o[5] = ten(w[1], 2);
-                o[6] = ten(w[2], 0);
-                o[7] = ten(w[2], 1);
-                o[8] = ten(w[2], 2);
-                o[9] = ten(w[3], 0);
-                o[10] = ten(w[3], 1);
-                o[11] = ten(w[3], 2);
-            }
+            let src = &src[g0 * 16..g0 * 16 + groups * 16];
+            V210_ROW.with(|buf| {
+                let buf = &mut *buf.borrow_mut();
+                if buf.len() < groups * 12 {
+                    buf.resize(groups * 12, 0);
+                }
+                let tmp = &mut buf[..groups * 12];
+                super::v210::unpack_words(src, tmp);
+                ten_to_eight(tmp, out);
+            });
+        }
+    }
+}
+
+thread_local! {
+    static V210_ROW: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+super::kernels::multiversion! {
+    /// 10-bit samples to 8 bits, rounded: `min((v + 2) >> 2, 255)`.
+    pub fn ten_to_eight(src: &[u16], out: &mut [u8]) {
+        for (o, &v) in out.iter_mut().zip(src) {
+            *o = ((v as u32 + 2) >> 2).min(255) as u8;
         }
     }
 }

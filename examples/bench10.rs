@@ -85,12 +85,13 @@ fn time(frames: usize, mut f: impl FnMut()) -> Timing {
 }
 
 fn print(name: &str, t: Timing) {
-    println!(
-        "{name:<48} {:>7.3} ms best {:>7.3} ms avg  {:>5.1}% of a core at 50p",
-        t.best,
-        t.avg,
-        t.avg / 20.0 * 100.0
-    );
+    // On several threads the wall time is not the CPU time: no % then.
+    let share = if name.contains("wall") {
+        String::new()
+    } else {
+        format!("  {:>5.1}% of a core at 50p", t.avg / 20.0 * 100.0)
+    };
+    println!("{name:<52} {:>7.3} ms best {:>7.3} ms avg{share}", t.best, t.avg);
 }
 
 fn main() {
@@ -183,7 +184,7 @@ fn main() {
         let t = time(frames, || {
             mixer.draw(&mut out, W, H, layers, Some(BLACK10), Some(&pool), 0.02);
         });
-        let suffix = if parallel { " (4 threads)" } else { "" };
+        let suffix = if parallel { " (4 threads, wall)" } else { "" };
         print(&format!("scene: {name}{suffix}"), t);
     };
 
@@ -258,6 +259,54 @@ fn main() {
         .collect();
     scene("quad split (4 × 1:2)", &quad, false);
     scene("quad split (4 × 1:2)", &quad, true);
+    // The preview mosaic (lmiomixer's 8-bit engine): PVW, PGM and two source
+    // tiles from 1080p v210 into the 1280×720 I420 mosaic, per preview frame.
+    if want("preview") {
+        let ids: Vec<String> = (0..8).map(|i| format!("in-{}", i + 1)).collect();
+        let (tx, rx) = lm_mxl_mixer::preview::channel();
+        let mut tap = lm_mxl_mixer::preview::Tap::new(lm_mxl_mixer::preview::layout(&ids), 1.0, 1, W, H, tx);
+        tap.frame_done();
+        let pics: Vec<Option<(&[u8], usize, usize)>> = (0..8).map(|i| Some((if i % 2 == 0 { &a[..] } else { &b[..] }, W, H))).collect();
+        print(
+            "preview mosaic frame (PVW, PGM, 2 sources)",
+            time(frames, || {
+                tap.offer_preview(&a);
+                tap.offer_program(&b);
+                tap.offer_sources(&pics);
+                tap.frame_done();
+                while rx.try_recv().is_ok() {}
+            }),
+        );
+    }
+    // N distinct visible sources at once: grids of boxes (worst case for
+    // the number of inputs; one frame each, so memory traffic is real).
+    if want("grid") {
+        let frames_n: Vec<Vec<u8>> = (0..16).map(|i| frame(100 + i, false)).collect();
+        for (n, cols, k) in [(4usize, 2usize, 0.5f64), (8, 4, 0.25), (16, 4, 0.25)] {
+            let rows = n.div_ceil(cols);
+            let layers: Vec<Layer10> = (0..n)
+                .map(|i| {
+                    let src = Source10::new(&frames_n[i], W, H, false).unwrap();
+                    let mut l = Layer10::full(src);
+                    l.layer.x = (i % cols) as f64 * k;
+                    l.layer.y = (i / cols) as f64 * (1.0 / rows.max(2) as f64);
+                    l.layer.w = k;
+                    l.layer.h = 1.0 / rows.max(2) as f64;
+                    l
+                })
+                .collect();
+            let mut gm = Mixer10::new();
+            let mut gout = vec![0u8; v210::frame_bytes(W, H, false)];
+            for parallel in [false, true] {
+                gm.force_parallel = Some(parallel);
+                let t = time(frames, || {
+                    gm.draw(&mut gout, W, H, &layers, Some(BLACK10), Some(&pool), 0.02);
+                });
+                let suffix = if parallel { " (4 threads, wall)" } else { "" };
+                print(&format!("grid: {n} different sources in boxes{suffix}"), t);
+            }
+        }
+    }
     let mut heavy = vec![full_a.clone(), full_b.clone().opacity(0.5), pip(0.65, 0.05, 0.3, sb_static)];
     heavy.push(dsk.clone());
     scene("mix + PiP 0.3 + DSK", &heavy, false);
