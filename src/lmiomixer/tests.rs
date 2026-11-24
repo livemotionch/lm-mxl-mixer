@@ -854,6 +854,7 @@ fn colours_are_exact() {
 }
 
 
+
 /// `src`'s planes and strides as they are. (In lm-io-server this repacks
 /// with GStreamer's plane layout; this repository has no GStreamer.)
 fn tight(src: &OwnedSource) -> (Vec<Vec<u8>>, [usize; 3]) {
@@ -1035,6 +1036,10 @@ fn cache_holds_only_the_part_on_the_canvas() {
     }
 }
 
+
+
+
+
 /// Every size the composition allows for a source with transparency
 /// (`config::alpha_sizes`) has a dedicated kernel, on both canvases.
 #[test]
@@ -1062,3 +1067,308 @@ fn allowed_alpha_sizes_take_dedicated_kernels() {
         }
     }
 }
+
+/// Largest difference between two canvases of the same format and size.
+fn max_diff(a: &OwnedCanvas, b: &OwnedCanvas) -> u8 {
+    a.planes
+        .iter()
+        .zip(&b.planes)
+        .flat_map(|(x, y)| x.iter().zip(y).map(|(&p, &q)| p.abs_diff(q)))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Layers of planar 4:2:0 sources (source size, crop, picture on a 1080p
+/// canvas, kernel expected): copies, crops, whole-number downscales with a
+/// box or an area filter vertically, vertical-only scaling, a vertical
+/// upscale, pictures partly outside the canvas. Multiview sizes included.
+fn planar_cases() -> Vec<(
+    (usize, usize),
+    (u32, u32, u32, u32),
+    PixelRect,
+    &'static str,
+)> {
+    let full = (0, 0, 1920, 1080);
+    vec![
+        ((1920, 1080), full, rect(0, 0, 1920, 1080), "planar420-same"),
+        (
+            (1920, 1080),
+            full,
+            rect(-300, 200, 1920, 1080),
+            "planar420-same",
+        ),
+        (
+            (1920, 1080),
+            (100, 60, 1820, 1020),
+            rect(98, 60, 1720, 960),
+            "planar420-same",
+        ),
+        ((1920, 1080), full, rect(960, 0, 960, 540), "planar420"),
+        ((1920, 1080), full, rect(0, 540, 480, 270), "planar420"),
+        // Multiview thumbnails: 8:1 across, 1080 → 134 or 136 lines.
+        ((1920, 1080), full, rect(240, 744, 240, 134), "planar420"),
+        ((1920, 1080), full, rect(1680, 946, 240, 136), "planar420"),
+        // 1:3 and 1:6 (box widths without a SIMD kernel), 1:5 by an area
+        // filter vertically.
+        ((1920, 1080), full, rect(0, 0, 640, 360), "planar420"),
+        ((1920, 1080), full, rect(640, 360, 320, 180), "planar420"),
+        ((1920, 1080), full, rect(100, 100, 384, 210), "planar420"),
+        // Vertical only, and a vertical upscale.
+        ((1920, 1080), full, rect(0, 270, 1920, 540), "planar420"),
+        (
+            (1280, 720),
+            (0, 0, 1280, 720),
+            rect(0, 0, 640, 1000),
+            "planar420",
+        ),
+        // Crop and scale, partly outside the canvas.
+        (
+            (1920, 1080),
+            (240, 136, 1680, 944),
+            rect(1500, 800, 720, 404),
+            "planar420",
+        ),
+        ((1920, 1080), full, rect(-200, -100, 480, 270), "planar420"),
+        // An odd crop puts chroma between samples: general path.
+        (
+            (1920, 1080),
+            (241, 0, 1681, 1080),
+            rect(0, 0, 720, 540),
+            "general",
+        ),
+    ]
+}
+
+/// The planar 4:2:0 kernels against the general path (without decimation),
+/// NV12 and I420 onto both 4:2:0 canvases, opaque and at half opacity.
+///
+/// Tolerance: 1 level. Box filters of power-of-two areas are exact on both;
+/// otherwise the general path rounds its horizontal sums to Q6, while the
+/// kernels round an area filter's vertical sums to Q4 and divide by
+/// multiplying with a 15-bit reciprocal (within 0.07 of the exact quotient).
+#[test]
+fn planar420_kernels_match_the_general_path() {
+    for format in [SrcFormat::Nv12, SrcFormat::I420] {
+        let mut sources = std::collections::HashMap::new();
+        for (size, crop, pic, path) in planar_cases() {
+            let src = sources
+                .entry(size)
+                .or_insert_with(|| OwnedSource::new(format, size.0, size.1, 11));
+            for canvas_format in [CanvasFormat::Nv12, CanvasFormat::I420] {
+                for opacity in [255, 128] {
+                    let mut fast = fresh(canvas_format, 1920, 1080);
+                    let key = key_for(src, &fast, crop, pic);
+                    let kernel = Prepared::with_options(key.clone(), true, false);
+                    assert_eq!(kernel.path(), path, "{format:?} {crop:?} -> {pic:?}");
+                    draw_one(src, &mut fast, &kernel, opacity, None);
+                    let mut general = fresh(canvas_format, 1920, 1080);
+                    draw_one(src, &mut general, &Prepared::general(key), opacity, None);
+                    let d = max_diff(&fast, &general);
+                    assert!(
+                        d <= 1,
+                        "{format:?} on {canvas_format:?} {crop:?} -> {pic:?} at {opacity}: differs by {d}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Decimated vertical downscales read every `vstep`-th row (the middle one
+/// of each block): the same picture as the general path drawing a source
+/// made of just those rows, within the tolerance above.
+#[test]
+fn decimated_downscales_read_every_nth_row() {
+    use super::render::vertical_step;
+    // 1080 lines → thumbnails (8:1, vstep 2), 108 lines (10:1, 2), 66 (16:1, 4)
+    for (pic, vstep) in [
+        (rect(0, 0, 240, 134), 2),
+        (rect(240, 136, 240, 136), 2),
+        (rect(0, 0, 192, 108), 2),
+        (rect(64, 64, 120, 66), 4),
+    ] {
+        assert_eq!(vertical_step(1080.0 / pic.height as f64), vstep);
+        for format in [SrcFormat::Nv12, SrcFormat::I420] {
+            let src = OwnedSource::new(format, 1920, 1080, 5);
+            // The rows read, as a frame of their own.
+            let mut rows = src.copy_frame();
+            let phase = (vstep - 1) / 2;
+            rows.height = 1080 / vstep;
+            let spec = format.spec();
+            for p in 0..spec.planes {
+                let stride = src.strides[p];
+                let n = src.height.div_ceil(spec.vsub[p] as usize) / vstep;
+                rows.planes[p] = (0..n)
+                    .flat_map(|i| {
+                        let r = i * vstep + phase;
+                        src.planes[p][r * stride..(r + 1) * stride].iter().copied()
+                    })
+                    .collect();
+            }
+            for canvas_format in [CanvasFormat::Nv12, CanvasFormat::I420] {
+                let mut fast = fresh(canvas_format, 1920, 1080);
+                let key = key_for(&src, &fast, (0, 0, 1920, 1080), pic);
+                let kernel = Prepared::with_options(key, true, true);
+                assert_eq!(kernel.path(), "planar420");
+                draw_one(&src, &mut fast, &kernel, 255, None);
+                let mut want = fresh(canvas_format, 1920, 1080);
+                let key = key_for(&rows, &want, (0, 0, 1920, rows.height as u32), pic);
+                draw_one(&rows, &mut want, &Prepared::general(key), 255, None);
+                let d = max_diff(&fast, &want);
+                assert!(
+                    d <= 1,
+                    "{format:?} on {canvas_format:?} -> {pic:?}: differs by {d}"
+                );
+            }
+        }
+    }
+}
+
+/// Strips, the pixel cache and covered parts (several visible rectangles)
+/// with the planar kernels: the same picture as one plain draw.
+#[test]
+fn planar420_strips_cache_and_occlusion() {
+    let pool = super::pool::StripPool::new(3);
+    for format in [SrcFormat::Nv12, SrcFormat::I420] {
+        let src = OwnedSource::new(format, 1920, 1080, 9);
+        for (crop, pic) in [
+            ((0, 0, 1920, 1080), rect(100, 50, 1920, 1080)),
+            ((0, 0, 1920, 1080), rect(10, 6, 480, 270)),
+            ((0, 0, 1920, 1080), rect(10, 6, 240, 134)),
+        ] {
+            for canvas_format in [CanvasFormat::Nv12, CanvasFormat::I420] {
+                let (cw, ch) = (1280, 720);
+                let prepared =
+                    Prepared::new(key_for(&src, &fresh(canvas_format, cw, ch), crop, pic));
+                assert_ne!(prepared.path(), "general");
+                let mut one = fresh(canvas_format, cw, ch);
+                draw_one(&src, &mut one, &prepared, 200, None);
+                // A covered middle: the visible rectangles around it.
+                let whole = pic.clip(cw as u32, ch as u32);
+                let hole = rect(
+                    whole.x + 40,
+                    whole.y + 20,
+                    (whole.width / 2) & !1,
+                    (whole.height / 2) & !1,
+                );
+                let visible = whole.subtract(&hole);
+                assert!(visible.len() > 1);
+                let mut cache = PixelCache::new(&prepared, cw, ch);
+                let view = super::render::cache_view(&mut cache);
+                for mode in 0..3 {
+                    let mut out = fresh(canvas_format, cw, ch);
+                    let plan = Plan {
+                        background: Vec::new(),
+                        items: vec![Item::Layer {
+                            index: 0,
+                            picture: pic,
+                            visible: visible.clone(),
+                            opacity: 200,
+                        }],
+                    };
+                    let c = out.canvas();
+                    let frame = Frame {
+                        canvas: &c,
+                        plan: &plan,
+                        layers: vec![Some(LayerInput {
+                            source: src.frame(),
+                            prepared: &prepared,
+                            cache: match mode {
+                                0 => CacheMode::Off,
+                                1 => CacheMode::Build(&view),
+                                _ => CacheMode::Use(&view),
+                            },
+                        })],
+                        background: None,
+                    };
+                    render(&frame, Some(&pool));
+                    drop(frame);
+                    // Outside the hole as drawn whole; the hole untouched.
+                    let mut want = fresh(canvas_format, cw, ch);
+                    let hy = hole.y as usize..(hole.y + hole.height) as usize;
+                    let hx = hole.x as usize..(hole.x + hole.width) as usize;
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let i = y * want.strides[0] + x;
+                            if !(hy.contains(&y) && hx.contains(&x)) {
+                                want.planes[0][i] = one.planes[0][i];
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        out.planes[0], want.planes[0],
+                        "{format:?} on {canvas_format:?} -> {pic:?} mode {mode}: luma"
+                    );
+                    // Chroma: the same outside the hole's 2×2 blocks.
+                    for p in 1..3 {
+                        if out.planes[p].is_empty() {
+                            continue;
+                        }
+                        let stride = out.strides[p];
+                        let per = if canvas_format == CanvasFormat::Nv12 {
+                            2
+                        } else {
+                            1
+                        };
+                        for cy in 0..ch / 2 {
+                            for b in 0..stride {
+                                let cx = b / per;
+                                let inside = hy.contains(&(2 * cy)) && hx.contains(&(2 * cx));
+                                let i = cy * stride + b;
+                                let expect = if inside { 128 } else { one.planes[p][i] };
+                                if b < cw / 2 * per {
+                                    assert_eq!(
+                                        out.planes[p][i], expect,
+                                        "{format:?} on {canvas_format:?} -> {pic:?} mode {mode}: plane {p} ({b},{cy})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Planar 4:2:0 sources at the sizes compositions draw them (full screen,
+/// halves, quarters, thirds, multiview thumbnails) take a dedicated kernel
+/// on both 4:2:0 canvases; packed and RGB sources keep theirs.
+#[test]
+fn planar_sources_take_dedicated_kernels() {
+    for (sw, sh) in [(1920, 1080), (1280, 720)] {
+        for format in [SrcFormat::Nv12, SrcFormat::I420] {
+            let src = OwnedSource::new(format, sw, sh, 1);
+            for cf in [CanvasFormat::Nv12, CanvasFormat::I420] {
+                let canvas = OwnedCanvas::new(cf, 1920, 1080);
+                // (A third of 1280 isn't whole: 720p has no thirds.)
+                let thirds = if sw == 1920 { &[(640, 360)][..] } else { &[] };
+                let sizes = [(1920, 1080), (960, 540), (480, 270), (240, 134), (240, 136)];
+                for &(w, h) in sizes.iter().chain(thirds) {
+                    let (w, h) = (w * sw / 1920, (h * sh / 1080) & !1);
+                    let p = Prepared::new(key_for(
+                        &src,
+                        &canvas,
+                        (0, 0, sw as u32, sh as u32),
+                        rect(0, 0, w as i32, h as i32),
+                    ));
+                    assert_ne!(
+                        p.path(),
+                        "general",
+                        "{format:?} {sw}x{sh} -> {w}x{h} on {cf:?}"
+                    );
+                }
+            }
+        }
+    }
+    let uyvy = OwnedSource::new(SrcFormat::Uyvy, 1920, 1080, 1);
+    let canvas = OwnedCanvas::new(CanvasFormat::Nv12, 1920, 1080);
+    let p = Prepared::new(key_for(
+        &uyvy,
+        &canvas,
+        (0, 0, 1920, 1080),
+        rect(0, 0, 480, 270),
+    ));
+    assert_eq!(p.path(), "packed422");
+}
+

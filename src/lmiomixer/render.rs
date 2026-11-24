@@ -229,6 +229,57 @@ enum Fast {
         div: u32,
         alpha: bool,
     },
+    /// Same-size planar 4:2:0 (NV12, I420; `nv12`: chroma interleaved)
+    /// without conversion on a 4:2:0 canvas: rows copied or blended
+    /// straight from the source planes.
+    Planar420Same {
+        nv12: bool,
+    },
+    /// Planar 4:2:0 without conversion on a 4:2:0 canvas, scaled
+    /// horizontally by a whole number: per group (luma, chroma) the
+    /// vertical sums (any filter table, over every `vstep`-th source row
+    /// for strong downscales), then a box of `k` samples straight to bytes.
+    Planar420 {
+        nv12: bool,
+        luma: Planar,
+        chroma: Planar,
+    },
+}
+
+/// One group of [`Fast::Planar420`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Planar {
+    /// Source samples per output (horizontal box)
+    k: usize,
+    /// Read every `vstep`-th source row (the vertical table is over those)
+    vstep: usize,
+    /// Of each block of `vstep` rows, the one read (its middle)
+    phase: usize,
+    /// The horizontal kernel's scaling (vertical sums to bytes)
+    hbox: kernels::HBox,
+}
+
+/// Whether strong vertical downscales of planar sources read only some of
+/// their rows ([`Fast::Planar420`]); `LMIO_MIXER_DECIMATE=0` turns it off
+/// (for comparisons).
+fn decimate() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LMIO_MIXER_DECIMATE").as_deref() != Ok("0"))
+}
+
+/// Rows read per output row from a vertical downscale of `ratio` (source
+/// rows per output row): from 7.5:1 down, every `vstep`-th row, keeping
+/// about four rows per output. Fewer rows read is what makes multiview
+/// thumbnails (1080 → 134 lines, 8:1) cheap: sources come from DRAM and
+/// their reads are most of a thumbnail's cost. An area filter over every
+/// other row still averages four rows per output.
+pub fn vertical_step(ratio: f64) -> usize {
+    if ratio >= 7.5 {
+        ((ratio + 0.5) / 4.0).floor() as usize
+    } else {
+        1
+    }
 }
 
 /// Tables for drawing one layer; rebuilt when its [`LayerKey`] changes.
@@ -243,6 +294,20 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(key: LayerKey) -> Prepared {
+        Self::with_options(key, true, decimate())
+    }
+
+    /// Tables for the general steps only, never a dedicated kernel (tests
+    /// and benchmarks compare the kernels with it).
+    #[doc(hidden)]
+    pub fn general(key: LayerKey) -> Prepared {
+        Self::with_options(key, false, false)
+    }
+
+    /// With or without the dedicated `kernels`, and with or without
+    /// [`Fast::Planar420`]'s `decimate` (tests).
+    #[doc(hidden)]
+    pub fn with_options(key: LayerKey, kernels: bool, decimate: bool) -> Prepared {
         let spec = key.format.spec();
         let transform = Transform::new(key.model, key.canvas_model);
         let has_alpha = spec.alpha.is_some();
@@ -349,7 +414,13 @@ impl Prepared {
                 groups[gi].scale[c] = q6_scale(vt.total as u64 * ht.total as u64 * mult);
             }
         }
-        let fast = Self::fast(&spec, &transform, &groups);
+        let fast = if !kernels {
+            Fast::None
+        } else if let Some(fast) = Self::planar420(&key, &spec, &transform, &mut groups, decimate) {
+            fast
+        } else {
+            Self::fast(&spec, &transform, &groups)
+        };
         Prepared {
             key,
             spec,
@@ -357,6 +428,84 @@ impl Prepared {
             groups,
             fast,
         }
+    }
+
+    /// [`Fast::Planar420Same`] or [`Fast::Planar420`] if they draw this
+    /// layer. For the latter, a strong vertical downscale gets vertical
+    /// tables over every `vstep`-th source row ([`vertical_step`]).
+    fn planar420(
+        key: &LayerKey,
+        spec: &FormatSpec,
+        transform: &Transform,
+        groups: &mut [Group],
+        decimate: bool,
+    ) -> Option<Fast> {
+        let planar = spec.loader == Loader::Direct
+            && !spec.rgb
+            && spec.alpha.is_none()
+            && spec.planes >= 2
+            && spec.vsub[1] == 2
+            && transform.identity
+            && groups.len() == 2;
+        if !planar {
+            return None;
+        }
+        let nv12 = spec.planes == 2;
+        if groups[0].direct && groups[1].direct {
+            return Some(Fast::Planar420Same { nv12 });
+        }
+        let (_, cy0, _, cy1) = key.crop;
+        let mut planars: [Option<(Planar, Table)>; 2] = [None, None];
+        for gi in 0..2 {
+            let g = &groups[gi];
+            let channels: &[usize] = if gi == 0 { &[0] } else { &[1, 2] };
+            let k = g.htab[channels[0]].as_ref()?.box_k? as usize;
+            if channels
+                .iter()
+                .any(|&c| g.htab[c].as_ref().and_then(|t| t.box_k) != Some(k as u32))
+            {
+                return None;
+            }
+            // Rows of the planes this group reads (chroma: half the luma's).
+            let vs = if gi == 0 { 1 } else { 2 };
+            let (a, b) = (cy0 as f64 / vs as f64, cy1 as f64 / vs as f64);
+            let limit = key.height.div_ceil(vs);
+            let vstep = if decimate && g.h > 0 {
+                vertical_step((b - a) / g.h as f64)
+            } else {
+                1
+            };
+            let table = if vstep > 1 {
+                Table::new(
+                    a / vstep as f64,
+                    b / vstep as f64,
+                    g.h,
+                    limit.div_ceil(vstep),
+                )
+            } else {
+                g.vtab[spec.chans[channels[0]].plane].clone()?
+            };
+            if k > 64 {
+                return None;
+            }
+            planars[gi] = Some((
+                Planar {
+                    k,
+                    vstep,
+                    phase: (vstep - 1) / 2,
+                    hbox: kernels::HBox::new(k, table.total),
+                },
+                table,
+            ));
+        }
+        let [Some((luma, lt)), Some((chroma, ct))] = planars else {
+            return None;
+        };
+        groups[0].vtab[0] = Some(lt);
+        for p in 1..spec.planes {
+            groups[1].vtab[p] = Some(ct.clone());
+        }
+        Some(Fast::Planar420 { nv12, luma, chroma })
     }
 
     /// Whether a dedicated kernel draws this layer.
@@ -507,6 +656,8 @@ impl Prepared {
             Fast::Bgra { .. } => "bgra",
             Fast::RgbBox420 { .. } => "rgb-box420",
             Fast::BgraBox { .. } => "bgra-box",
+            Fast::Planar420Same { .. } => "planar420-same",
+            Fast::Planar420 { .. } => "planar420",
         }
     }
 
@@ -948,7 +1099,7 @@ fn vertical(
     let acc = &mut acc[..n];
     let live = end.saturating_sub(b0);
     let start = vt.start[gy] as usize;
-    // Rows read as they are: one pass over all of them.
+    // Rows read as they are, straight from the frame.
     if spec.loader == Loader::Direct && mask.is_none() && vt.taps <= 16 {
         let mut rows: [&[u8]; 16] = [&[]; 16];
         let mut weights = [0u16; 16];
@@ -1072,6 +1223,23 @@ fn draw_rect(job: &Job, s: &mut Scratch, r: &PixelRect, y0: usize, y1: usize, si
             None => draw_rgb420(job, s, (ra, rb), (gx0, gx1), (cx0, cx1), sink, [y, u, v]),
             Some(a) => draw_rgba420(job, s, (ra, rb), (gx0, gx1), (cx0, cx1), sink, [y, u, v], a),
         }
+        return;
+    }
+    if let Fast::Planar420Same { nv12 } = prep.fast {
+        draw_planar420_same(job, s, (ra, rb), (gx0, gx1), (cx0, cx1), sink, nv12);
+        return;
+    }
+    if let Fast::Planar420 { nv12, luma, chroma } = prep.fast {
+        draw_planar420(
+            job,
+            s,
+            (ra, rb),
+            (gx0, gx1),
+            (cx0, cx1),
+            sink,
+            nv12,
+            [luma, chroma],
+        );
         return;
     }
 
@@ -1554,6 +1722,180 @@ fn visible_runs(
     }
 }
 
+/// [`Fast::Planar420Same`]: rows `ra..rb`, luma columns `gx0..gx1` and
+/// chroma columns `cx0..cx1` of the picture, straight from the source
+/// planes (NV12 chroma onto the NV12 canvas as it is, interleaved).
+fn draw_planar420_same(
+    job: &Job,
+    s: &mut Scratch,
+    (ra, rb): (usize, usize),
+    (gx0, gx1): (usize, usize),
+    (cx0, cx1): (usize, usize),
+    sink: Sink,
+    nv12: bool,
+) {
+    let prep = job.prep;
+    let pic = job.pic;
+    let (luma, chroma) = (&prep.groups[0], &prep.groups[1]);
+    let n = gx1 - gx0;
+    let sx = luma.htab[0].as_ref().unwrap().start[gx0] as usize;
+    let lv = luma.vtab[0].as_ref().unwrap();
+    let cv = chroma.vtab[1].as_ref().unwrap();
+    let csx = chroma.htab[1].as_ref().unwrap().start[cx0.min(chroma.w.saturating_sub(1))] as usize;
+    let cn = cx1.saturating_sub(cx0);
+    let mut y = ra;
+    while y < rb {
+        let gy = (y as i32 - pic.y) as usize;
+        for k in 0..2.min(rb - y) {
+            if gy + k >= luma.h {
+                break;
+            }
+            let row = &job.src.row(0, lv.start[gy + k] as usize)[sx..sx + n];
+            emit_rows(job, 0, luma, gy + k, gx0, &[row], sink);
+        }
+        let cy = gy / 2;
+        if cy < chroma.h && cn > 0 {
+            let r = cv.start[cy] as usize;
+            if nv12 {
+                let row = &job.src.row(1, r)[2 * csx..2 * (csx + cn)];
+                if let (Sink::Canvas, CanvasFormat::Nv12) = (sink, job.canvas.format) {
+                    // Interleaved as on the canvas: one write per row.
+                    let x = (pic.x / 2) as usize + cx0;
+                    // SAFETY: chroma row of this strip.
+                    let dst = &mut unsafe { job.canvas.row(1, (pic.y / 2) as usize + cy) }
+                        [2 * x..2 * (x + cn)];
+                    kernels::write_plane(dst, row, None, job.opacity);
+                } else {
+                    let [u, v, ..] = &mut s.out;
+                    grow(u, cn);
+                    grow(v, cn);
+                    kernels::gather8(&mut u[..cn], row, 2);
+                    kernels::gather8(&mut v[..cn], &row[1..], 2);
+                    emit_rows(job, 1, chroma, cy, cx0, &[&u[..cn], &v[..cn]], sink);
+                }
+            } else {
+                let u = &job.src.row(1, r)[csx..csx + cn];
+                let v = &job.src.row(2, r)[csx..csx + cn];
+                emit_rows(job, 1, chroma, cy, cx0, &[u, v], sink);
+            }
+        }
+        y += 2;
+    }
+}
+
+/// Vertical sums of plane `p` for group row `gy` of [`Fast::Planar420`]:
+/// table `vt` over every `vstep`-th row, bytes `b0..b1`, into `acc`.
+#[allow(clippy::too_many_arguments)]
+fn planar_vsum(
+    src: &SourceFrame,
+    p: usize,
+    vt: &Table,
+    gy: usize,
+    planar: &Planar,
+    rows_in_plane: usize,
+    (b0, b1): (usize, usize),
+    acc: &mut Vec<u16>,
+) {
+    grow(acc, b1 - b0);
+    let acc = &mut acc[..b1 - b0];
+    let row_of = |i: usize| (i * planar.vstep + planar.phase).min(rows_in_plane - 1);
+    let start = vt.start[gy] as usize;
+    let weights = vt.weights(gy);
+    let last = weights.iter().rposition(|&w| w != 0);
+    let mut first = true;
+    for (t, &w) in weights.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        // The row after this one, while this one is summed: rows are short
+        // (a thumbnail's 1920 bytes) and, with `vstep`, not next to each
+        // other, so the hardware prefetchers ramp up too late.
+        let next = if Some(t) == last {
+            (gy + 1 < vt.len).then(|| vt.start[gy + 1] as usize)
+        } else {
+            Some(start + t + 1)
+        };
+        if let Some(next) = next {
+            kernels::prefetch(&src.row(p, row_of(next))[b0..b1]);
+        }
+        let row = &src.row(p, row_of(start + t))[b0..b1];
+        if first {
+            kernels::vacc_first(acc, row, w);
+            first = false;
+        } else {
+            kernels::vacc_add(acc, row, w);
+        }
+    }
+    if first {
+        acc.fill(0);
+    }
+}
+
+/// [`Fast::Planar420`]: rows `ra..rb`, luma columns `gx0..gx1` and chroma
+/// columns `cx0..cx1` of the picture.
+#[allow(clippy::too_many_arguments)]
+fn draw_planar420(
+    job: &Job,
+    s: &mut Scratch,
+    (ra, rb): (usize, usize),
+    (gx0, gx1): (usize, usize),
+    (cx0, cx1): (usize, usize),
+    sink: Sink,
+    nv12: bool,
+    [pl, pc]: [Planar; 2],
+) {
+    let prep = job.prep;
+    let pic = job.pic;
+    let src = job.src;
+    let (luma, chroma) = (&prep.groups[0], &prep.groups[1]);
+    let n = gx1 - gx0;
+    let cn = cx1.saturating_sub(cx0);
+    let lv = luma.vtab[0].as_ref().unwrap();
+    let cv = chroma.vtab[1].as_ref().unwrap();
+    // Source bytes of the span: whole boxes, inside the source (box tables
+    // are).
+    let sx = luma.htab[0].as_ref().unwrap().start[gx0] as usize;
+    let luma_bytes = (sx, sx + n * pl.k);
+    let csx = if cn > 0 {
+        chroma.htab[1].as_ref().unwrap().start[cx0] as usize
+    } else {
+        0
+    };
+    let (lh, ch) = (src.height, src.height.div_ceil(2));
+    for o in &mut s.out[..2] {
+        grow(o, n.max(cn));
+    }
+    let mut y = ra;
+    while y < rb {
+        let gy = (y as i32 - pic.y) as usize;
+        for k in 0..2.min(rb - y) {
+            if gy + k >= luma.h {
+                break;
+            }
+            planar_vsum(src, 0, lv, gy + k, &pl, lh, luma_bytes, &mut s.acc[0][0]);
+            kernels::hbox(&mut s.out[0][..n], &s.acc[0][0], pl.k, pl.hbox);
+            emit(job, s, 0, luma, gy + k, gx0, n, sink);
+        }
+        let cy = gy / 2;
+        if cy < chroma.h && cn > 0 {
+            let [u, v, ..] = &mut s.out;
+            if nv12 {
+                let bytes = (2 * csx, 2 * (csx + cn * pc.k));
+                planar_vsum(src, 1, cv, cy, &pc, ch, bytes, &mut s.acc[1][0]);
+                kernels::hbox_pairs(&mut u[..cn], &mut v[..cn], &s.acc[1][0], pc.k, pc.hbox);
+            } else {
+                let bytes = (csx, csx + cn * pc.k);
+                planar_vsum(src, 1, cv, cy, &pc, ch, bytes, &mut s.acc[1][0]);
+                planar_vsum(src, 2, cv, cy, &pc, ch, bytes, &mut s.acc[2][0]);
+                kernels::hbox(&mut u[..cn], &s.acc[1][0], pc.k, pc.hbox);
+                kernels::hbox(&mut v[..cn], &s.acc[2][0], pc.k, pc.hbox);
+            }
+            emit(job, s, 1, chroma, cy, cx0, cn, sink);
+        }
+        y += 2;
+    }
+}
+
 /// Filter luma (or RGB) row `k` of the summed rows, columns `j0..j0 + n`,
 /// into `s.out`.
 fn luma_row(job: &Job, s: &mut Scratch, g: &Group, k: usize, j0: usize, n: usize) {
@@ -1658,7 +2000,12 @@ fn finish(job: &Job, s: &mut Scratch, _gi: usize, g: &Group, n: usize) {
 fn emit(job: &Job, s: &Scratch, gi: usize, g: &Group, gy: usize, j0: usize, n: usize, sink: Sink) {
     let count = g.outputs.len() + g.needed[3] as usize;
     let outs: [&[u8]; 4] = std::array::from_fn(|i| &s.out[i][..n]);
-    let outs = &outs[..count];
+    emit_rows(job, gi, g, gy, j0, &outs[..count], sink);
+}
+
+/// [`emit`] of given rows (one per output channel, then alpha).
+fn emit_rows(job: &Job, gi: usize, g: &Group, gy: usize, j0: usize, outs: &[&[u8]], sink: Sink) {
+    let n = outs[0].len();
     match sink {
         Sink::Canvas => write_canvas(job, gi, g, gy, j0, outs),
         Sink::Cache(cache) => {

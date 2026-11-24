@@ -797,3 +797,203 @@ pub fn bench_scene(
         ghz_after: ghz_a / n,
     }
 }
+
+/// Result of [`bench_compositions`] for one composition (ms per frame).
+#[derive(Debug, Clone)]
+pub struct CompositionResult {
+    pub name: String,
+    pub avg: f64,
+    pub p90: f64,
+    /// Layers per kernel ([`Prepared::path`]), e.g. `[("general", 16)]`
+    pub paths: Vec<(&'static str, usize)>,
+    /// Picture sizes drawn, with how many layers have each
+    pub sizes: Vec<((i32, i32), usize)>,
+}
+
+/// A composition for [`bench_compositions`]: a name and its layers, as
+/// (index into the sources, layer box as fractions).
+pub type BenchComposition<'a> = (&'a str, Vec<(usize, [f64; 4])>);
+
+/// CPU time of the whole process so far, in ms (all threads; Linux only,
+/// 0 elsewhere).
+pub fn process_cpu_ms() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        // utime and stime, fields 14 and 15, in clock ticks (100 per
+        // second on every Linux we run on).
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let after = stat.rsplit(')').next().unwrap_or("");
+        let f: Vec<f64> = after
+            .split_whitespace()
+            .map(|v| v.parse().unwrap_or(0.0))
+            .collect();
+        if f.len() > 13 {
+            return (f[11] + f[12]) * 10.0;
+        }
+        0.0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0.0
+    }
+}
+
+/// Several compositions drawn one after the other per output frame, like
+/// the app does (each its own canvas), from live inputs: `sources` (all
+/// distinct frames, the same size and format) rotated through copies of
+/// more than 64 MB in total, so every frame reads its sources from DRAM
+/// like the app's live sources at many inputs. Layers are (index into
+/// `sources`, layer box as fractions) with the app's default fit,
+/// letterbox, on a 1080p canvas with a black background. On `pool`
+/// (strips) if given, else on one thread. Returns the ms per frame of
+/// each composition and the process CPU time per frame (ms).
+pub fn bench_compositions(
+    sources: &[OwnedSource],
+    comps: &[BenchComposition],
+    canvas_format: CanvasFormat,
+    frames: usize,
+    pool: Option<&StripPool>,
+) -> (Vec<CompositionResult>, f64) {
+    use super::config::{CompositionBackground, CompositionLayer, LayerFit};
+    use super::layout::{MixerLayer, MixerLayout, SourceGeom, plan};
+
+    let (cw, ch) = (1920usize, 1080usize);
+    let mut canvases: Vec<OwnedCanvas> = comps
+        .iter()
+        .map(|_| OwnedCanvas::new(canvas_format, cw, ch))
+        .collect();
+    let scenes: Vec<(Plan, Vec<Option<Prepared>>)> = comps
+        .iter()
+        .zip(&canvases)
+        .map(|((_, layers), canvas)| {
+            let layout = MixerLayout {
+                layers: layers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, b))| MixerLayer {
+                        pad: format!("sink_{i}"),
+                        shown: true,
+                        layer: CompositionLayer {
+                            id: format!("l{i}"),
+                            x: b[0],
+                            y: b[1],
+                            w: b[2],
+                            h: b[3],
+                            fit: LayerFit::Letterbox,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
+                background: CompositionBackground::Black,
+            };
+            let geoms: Vec<Option<SourceGeom>> = layers
+                .iter()
+                .map(|(s, _)| {
+                    let s = &sources[*s];
+                    Some(SourceGeom {
+                        width: s.width as u32,
+                        height: s.height as u32,
+                        par: 1.0,
+                        has_alpha: s.format.has_alpha(),
+                    })
+                })
+                .collect();
+            let p = plan(
+                &layout,
+                &geoms,
+                cw as u32,
+                ch as u32,
+                canvas_format.is_420(),
+            );
+            let prepared = (0..layers.len())
+                .map(|i| {
+                    p.items.iter().find_map(|item| match item {
+                        Item::Layer { index, picture, .. } if *index == i => {
+                            let s = &sources[layers[i].0];
+                            Some(Prepared::new(key_for(
+                                s,
+                                canvas,
+                                (0, 0, s.width as u32, s.height as u32),
+                                *picture,
+                            )))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
+            (p, prepared)
+        })
+        .collect();
+    let set_bytes: usize = sources
+        .iter()
+        .map(|s| s.planes.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    let copies = (64 << 20) / set_bytes.max(1) + 2;
+    let sets: Vec<Vec<OwnedSource>> = (0..copies)
+        .map(|_| sources.iter().map(OwnedSource::copy_frame).collect())
+        .collect();
+    let mut times: Vec<Vec<f64>> = vec![Vec::with_capacity(frames); comps.len()];
+    let mut cpu0 = 0.0;
+    for f in 0..frames + 2 {
+        if f == 2 {
+            cpu0 = process_cpu_ms();
+        }
+        let set = &sets[f % copies];
+        for (ci, ((p, prepared), canvas)) in scenes.iter().zip(canvases.iter_mut()).enumerate() {
+            let c = canvas.canvas();
+            let frame = Frame {
+                canvas: &c,
+                plan: p,
+                layers: prepared
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pr)| {
+                        pr.as_ref().map(|pr| LayerInput {
+                            source: set[comps[ci].1[i].0].frame(),
+                            prepared: pr,
+                            cache: CacheMode::Off,
+                        })
+                    })
+                    .collect(),
+                background: Some(argb_to(c.model, 0xFF00_0000)),
+            };
+            let t = Instant::now();
+            render(&frame, pool);
+            if f >= 2 {
+                times[ci].push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    let cpu = (process_cpu_ms() - cpu0) / frames as f64;
+    let results = comps
+        .iter()
+        .zip(&scenes)
+        .zip(times)
+        .map(|(((name, _), (_, prepared)), mut t)| {
+            let avg = t.iter().sum::<f64>() / t.len() as f64;
+            t.sort_by(|a, b| a.total_cmp(b));
+            let mut paths: Vec<(&'static str, usize)> = Vec::new();
+            let mut sizes: Vec<((i32, i32), usize)> = Vec::new();
+            for pr in prepared.iter().flatten() {
+                match paths.iter_mut().find(|(p, _)| *p == pr.path()) {
+                    Some((_, n)) => *n += 1,
+                    None => paths.push((pr.path(), 1)),
+                }
+                let size = (pr.key.picture.width, pr.key.picture.height);
+                match sizes.iter_mut().find(|(s, _)| *s == size) {
+                    Some((_, n)) => *n += 1,
+                    None => sizes.push((size, 1)),
+                }
+            }
+            CompositionResult {
+                name: name.to_string(),
+                avg,
+                p90: t[t.len() * 9 / 10],
+                paths,
+                sizes,
+            }
+        })
+        .collect();
+    (results, cpu)
+}

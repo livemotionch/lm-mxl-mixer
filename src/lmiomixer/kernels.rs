@@ -138,50 +138,22 @@ multiversion! {
     }
 }
 
-multiversion! {
-    /// `acc = Σ rows[t] · weights[t]` in one pass (the sum stays in
-    /// registers instead of going through `acc` once per row).
-    pub fn vacc_rows(acc: &mut [u16], rows: &[&[u8]], weights: &[u16]) {
-        const C: usize = 32;
-        let n = rows.iter().fold(acc.len(), |n, r| n.min(r.len()));
-        // Boxes: plain sums.
-        if weights.iter().all(|&w| w == 1) {
-            let mut i = 0;
-            while i + C <= n {
-                let mut t = [0u16; C];
-                for r in rows {
-                    let r: &[u8; C] = r[i..i + C].try_into().unwrap();
-                    for k in 0..C {
-                        t[k] = t[k].wrapping_add(r[k] as u16);
-                    }
-                }
-                acc[i..i + C].copy_from_slice(&t);
-                i += C;
-            }
-            for k in i..n {
-                acc[k] = rows.iter().fold(0u16, |t, r| t.wrapping_add(r[k] as u16));
-            }
-            return;
-        }
-        let mut i = 0;
-        while i + C <= n {
-            let mut t = [0u16; C];
-            for (r, &w) in rows.iter().zip(weights) {
-                let r: &[u8; C] = r[i..i + C].try_into().unwrap();
-                for k in 0..C {
-                    t[k] = t[k].wrapping_add(r[k] as u16 * w);
-                }
-            }
-            acc[i..i + C].copy_from_slice(&t);
-            i += C;
-        }
-        for k in i..n {
-            let mut t = 0u16;
-            for (r, &w) in rows.iter().zip(weights) {
-                t = t.wrapping_add(r[k] as u16 * w);
-            }
-            acc[k] = t;
-        }
+/// `acc = Σ rows[t] · weights[t]`, one row after the other: `acc` (a row
+/// of u16, a few KB) stays in L1 while each source row is read straight
+/// through, which the hardware prefetchers follow. Reading all rows in one
+/// pass, 32 bytes of each in turn, was 1.6× slower for sources in DRAM
+/// (multiview thumbnails of live 1080p sources), even with software
+/// prefetching. Weights add up to at most 256: the u16 sums can't overflow.
+pub fn vacc_rows(acc: &mut [u16], rows: &[&[u8]], weights: &[u16]) {
+    let n = rows.iter().fold(acc.len(), |n, r| n.min(r.len()));
+    let acc = &mut acc[..n];
+    let mut pairs = rows.iter().zip(weights);
+    match pairs.next() {
+        Some((r, &w)) => vacc_first(acc, r, w),
+        None => acc.fill(0),
+    }
+    for (r, &w) in pairs {
+        vacc_add(acc, r, w);
     }
 }
 
@@ -863,12 +835,344 @@ pub fn box_reduce4(out: &mut [u8], acc: &[u16], k: usize, div: u32) {
     }
 }
 
+/// Scaling of [`hbox`] and [`hbox_pairs`], for `k` vertical sums per
+/// output whose weights add up to `vtotal` (a box of rows: their number;
+/// an area filter: 256):
+///
+/// - each sum is shifted right by `shift` with rounding, the least that
+///   keeps `k` of them below 2^15 (box sums of few rows: none; an area
+///   filter's: to Q4 for k = 8);
+/// - the `k` are added and divided by `div = k · vtotal / 2^shift`, as
+///   `(s · m + 2^14) >> 15` (`_mm_mulhrs_epi16`) with `m = 2^(15 + e) / div`,
+///   then shifted right by `e` with rounding. Areas that are powers of two
+///   have `e = 0` and are exact; for the others `e` keeps 15 bits in `m`,
+///   which puts the result within `0.5 + 2^-(e + 1) + 0.01` of the exact
+///   quotient (`e` ≥ 5 for every area above 48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HBox {
+    pub shift: u32,
+    m: i16,
+    e: u32,
+    /// `div` is 1: no scaling
+    identity: bool,
+}
+
+impl HBox {
+    pub fn new(k: usize, vtotal: u32) -> HBox {
+        let k = k.max(1) as u64;
+        let max = 255 * vtotal as u64;
+        let mut shift = 0;
+        while k * ((max >> shift) + 1) > i16::MAX as u64 {
+            shift += 1;
+        }
+        let div = (k * vtotal as u64) as f64 / (1u64 << shift) as f64;
+        let pow2 = div.fract() == 0.0 && (div as u64).is_power_of_two();
+        let e = if pow2 {
+            0
+        } else {
+            // The most bits that keep m and the result in i16.
+            ((i16::MAX as f64 * div / 32768.0).log2().floor() as u32).min(7)
+        };
+        let m = ((1u64 << (15 + e)) as f64 / div)
+            .round()
+            .min(i16::MAX as f64) as i16;
+        HBox {
+            shift,
+            m,
+            e,
+            identity: div == 1.0,
+        }
+    }
+
+    /// The divisor (tests).
+    #[doc(hidden)]
+    pub fn div(self) -> f64 {
+        if self.identity {
+            1.0
+        } else {
+            (1u64 << (15 + self.e)) as f64 / self.m as f64
+        }
+    }
+
+    /// The `e` above (tests).
+    #[doc(hidden)]
+    pub fn extra_bits(self) -> u32 {
+        self.e
+    }
+
+    #[inline(always)]
+    fn pre(self, v: u16) -> u32 {
+        if self.shift == 0 {
+            v as u32
+        } else {
+            (v as u32 + (1 << (self.shift - 1))) >> self.shift
+        }
+    }
+
+    #[inline(always)]
+    fn scale(self, s: u32) -> u8 {
+        if self.identity {
+            return s.min(255) as u8;
+        }
+        let x = (s * self.m as u32 + (1 << 14)) >> 15;
+        let x = if self.e == 0 {
+            x
+        } else {
+            (x + (1 << (self.e - 1))) >> self.e
+        };
+        x.min(255) as u8
+    }
+}
+
+/// Horizontal box of one channel's vertical sums, to bytes: `out[j]` from
+/// `acc[j·k .. (j + 1)·k]` ([`HBox`]). Planar luma and I420 chroma.
+pub fn hbox(out: &mut [u8], acc: &[u16], k: usize, hb: HBox) {
+    let n = out.len().min(acc.len() / k.max(1));
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the CPU has the feature (checked at run time); reads stay
+    // within `acc[..k n]`.
+    let done = unsafe {
+        match level() {
+            2 => simd::hbox_avx2(&mut out[..n], &acc[..k * n], k, hb),
+            1 => simd::hbox_sse41(&mut out[..n], &acc[..k * n], k, hb),
+            _ => 0,
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for j in done..n {
+        let s: u32 = acc[j * k..(j + 1) * k].iter().map(|&v| hb.pre(v)).sum();
+        out[j] = hb.scale(s);
+    }
+}
+
+/// [`hbox`] of interleaved pairs (NV12 chroma: `acc` is `[Cb Cr Cb Cr ...]`)
+/// into separate `u` and `v` rows.
+pub fn hbox_pairs(u: &mut [u8], v: &mut [u8], acc: &[u16], k: usize, hb: HBox) {
+    let n = u.len().min(v.len()).min(acc.len() / (2 * k.max(1)));
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as in `hbox`; reads stay within `acc[..2 k n]`.
+    let done = unsafe {
+        let (u, v, acc) = (&mut u[..n], &mut v[..n], &acc[..2 * k * n]);
+        match level() {
+            2 => simd::hbox_pairs_avx2(u, v, acc, k, hb),
+            1 => simd::hbox_pairs_sse41(u, v, acc, k, hb),
+            _ => 0,
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for j in done..n {
+        let (mut a, mut b) = (0u32, 0u32);
+        for t in 0..k {
+            a += hb.pre(acc[2 * (j * k + t)]);
+            b += hb.pre(acc[2 * (j * k + t) + 1]);
+        }
+        u[j] = hb.scale(a);
+        v[j] = hb.scale(b);
+    }
+}
+
+/// Ask for `bytes` to be loaded into the caches (a row read next), one
+/// prefetch per cache line; nothing off x86_64.
+#[inline]
+pub fn prefetch(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let p = bytes.as_ptr();
+        let mut i = 0;
+        while i < bytes.len() {
+            // SAFETY: prefetching never faults; the address is in `bytes`.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(p.add(i) as *const i8) };
+            i += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
+}
+
 /// Hand-written kernels. Each handles a multiple of its block size and
 /// returns how many outputs it wrote; the caller does the rest.
 #[cfg(target_arch = "x86_64")]
 mod simd {
     use super::PixelMap;
     use std::arch::x86_64::*;
+
+    /// [`super::HBox`]'s shift of 8 vertical sums.
+    #[inline(always)]
+    unsafe fn hbox_pre(x: __m128i, hb: super::HBox) -> __m128i {
+        if hb.shift == 0 {
+            x
+        } else {
+            let r = _mm_set1_epi16(1 << (hb.shift - 1));
+            _mm_srl_epi16(_mm_add_epi16(x, r), _mm_cvtsi32_si128(hb.shift as i32))
+        }
+    }
+
+    /// [`super::HBox`]'s division of 8 sums (i16).
+    #[inline(always)]
+    unsafe fn hbox_scale(x: __m128i, hb: super::HBox) -> __m128i {
+        if hb.identity {
+            return x;
+        }
+        let x = _mm_mulhrs_epi16(x, _mm_set1_epi16(hb.m));
+        if hb.e == 0 {
+            x
+        } else {
+            let r = _mm_set1_epi16(1 << (hb.e - 1));
+            _mm_srl_epi16(_mm_add_epi16(x, r), _mm_cvtsi32_si128(hb.e as i32))
+        }
+    }
+
+    /// 8 outputs of [`super::hbox`] (`K` samples each) at `p`, as i16 sums.
+    #[inline(always)]
+    unsafe fn hbox8<const K: usize>(p: *const u16, hb: super::HBox) -> __m128i {
+        let ld = |i: usize| hbox_pre(_mm_loadu_si128(p.add(8 * i) as *const __m128i), hb);
+        match K {
+            1 => ld(0),
+            2 => _mm_hadd_epi16(ld(0), ld(1)),
+            4 => _mm_hadd_epi16(_mm_hadd_epi16(ld(0), ld(1)), _mm_hadd_epi16(ld(2), ld(3))),
+            _ => {
+                let a = _mm_hadd_epi16(_mm_hadd_epi16(ld(0), ld(1)), _mm_hadd_epi16(ld(2), ld(3)));
+                let b = _mm_hadd_epi16(_mm_hadd_epi16(ld(4), ld(5)), _mm_hadd_epi16(ld(6), ld(7)));
+                _mm_hadd_epi16(a, b)
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn hbox_k<const K: usize>(out: &mut [u8], acc: &[u16], hb: super::HBox) -> usize {
+        let n = out.len().min(acc.len() / K) / 8 * 8;
+        let (p, o) = (acc.as_ptr(), out.as_mut_ptr());
+        let mut j = 0;
+        while j + 16 <= n {
+            let a = hbox_scale(hbox8::<K>(p.add(K * j), hb), hb);
+            let b = hbox_scale(hbox8::<K>(p.add(K * (j + 8)), hb), hb);
+            _mm_storeu_si128(o.add(j) as *mut __m128i, _mm_packus_epi16(a, b));
+            j += 16;
+        }
+        if j < n {
+            let a = hbox_scale(hbox8::<K>(p.add(K * j), hb), hb);
+            _mm_storel_epi64(o.add(j) as *mut __m128i, _mm_packus_epi16(a, a));
+            j += 8;
+        }
+        j
+    }
+
+    #[inline(always)]
+    unsafe fn hbox_x86(out: &mut [u8], acc: &[u16], k: usize, hb: super::HBox) -> usize {
+        match k {
+            1 => hbox_k::<1>(out, acc, hb),
+            2 => hbox_k::<2>(out, acc, hb),
+            4 => hbox_k::<4>(out, acc, hb),
+            8 => hbox_k::<8>(out, acc, hb),
+            _ => 0,
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn hbox_sse41(out: &mut [u8], acc: &[u16], k: usize, hb: super::HBox) -> usize {
+        hbox_x86(out, acc, k, hb)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn hbox_avx2(out: &mut [u8], acc: &[u16], k: usize, hb: super::HBox) -> usize {
+        hbox_x86(out, acc, k, hb)
+    }
+
+    /// Pairs `[x0 y0 x1 y1 ...]` of `a` and `b` (4 each) added in twos:
+    /// `[x0+x1, y0+y1, x2+x3, y2+y3]` of `a`, then of `b`.
+    #[inline(always)]
+    unsafe fn fold_pairs(a: __m128i, b: __m128i) -> __m128i {
+        let (a, b) = (_mm_castsi128_ps(a), _mm_castsi128_ps(b));
+        _mm_add_epi16(
+            _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(a, b)),
+            _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(a, b)),
+        )
+    }
+
+    /// 4 output pairs of [`super::hbox_pairs`] (`K` pairs each) at `p`, as
+    /// i16 sums `[u0 v0 u1 v1 u2 v2 u3 v3]`.
+    #[inline(always)]
+    unsafe fn hbox_pairs4<const K: usize>(p: *const u16, hb: super::HBox) -> __m128i {
+        let ld = |i: usize| hbox_pre(_mm_loadu_si128(p.add(8 * i) as *const __m128i), hb);
+        match K {
+            1 => ld(0),
+            2 => fold_pairs(ld(0), ld(1)),
+            4 => fold_pairs(fold_pairs(ld(0), ld(1)), fold_pairs(ld(2), ld(3))),
+            _ => {
+                let a = fold_pairs(fold_pairs(ld(0), ld(1)), fold_pairs(ld(2), ld(3)));
+                let b = fold_pairs(fold_pairs(ld(4), ld(5)), fold_pairs(ld(6), ld(7)));
+                fold_pairs(a, b)
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn hbox_pairs_k<const K: usize>(
+        u: &mut [u8],
+        v: &mut [u8],
+        acc: &[u16],
+        hb: super::HBox,
+    ) -> usize {
+        let n = u.len().min(v.len()).min(acc.len() / (2 * K)) / 8 * 8;
+        let p = acc.as_ptr();
+        // [u0 v0 u1 v1 ...] → [u0 u1 ... u7 v0 v1 ... v7]
+        let split = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let mut j = 0;
+        while j < n {
+            let a = hbox_scale(hbox_pairs4::<K>(p.add(2 * K * j), hb), hb);
+            let b = hbox_scale(hbox_pairs4::<K>(p.add(2 * K * (j + 4)), hb), hb);
+            let w = _mm_shuffle_epi8(_mm_packus_epi16(a, b), split);
+            _mm_storel_epi64(u.as_mut_ptr().add(j) as *mut __m128i, w);
+            _mm_storel_epi64(
+                v.as_mut_ptr().add(j) as *mut __m128i,
+                _mm_unpackhi_epi64(w, w),
+            );
+            j += 8;
+        }
+        n
+    }
+
+    #[inline(always)]
+    unsafe fn hbox_pairs_x86(
+        u: &mut [u8],
+        v: &mut [u8],
+        acc: &[u16],
+        k: usize,
+        hb: super::HBox,
+    ) -> usize {
+        match k {
+            1 => hbox_pairs_k::<1>(u, v, acc, hb),
+            2 => hbox_pairs_k::<2>(u, v, acc, hb),
+            4 => hbox_pairs_k::<4>(u, v, acc, hb),
+            8 => hbox_pairs_k::<8>(u, v, acc, hb),
+            _ => 0,
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn hbox_pairs_sse41(
+        u: &mut [u8],
+        v: &mut [u8],
+        acc: &[u16],
+        k: usize,
+        hb: super::HBox,
+    ) -> usize {
+        hbox_pairs_x86(u, v, acc, k, hb)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn hbox_pairs_avx2(
+        u: &mut [u8],
+        v: &mut [u8],
+        acc: &[u16],
+        k: usize,
+        hb: super::HBox,
+    ) -> usize {
+        hbox_pairs_x86(u, v, acc, k, hb)
+    }
 
     /// [`super::box_reduce4`]: 4 outputs (16 bytes) per step; returns
     /// outputs done. `k` of 2 or 4 with whole-register loads, any other `k`
@@ -1722,6 +2026,118 @@ mod tests {
         vacc_first(&mut acc, &row, 3);
         vacc_add(&mut acc, &row, 1);
         assert!(acc.iter().zip(&row).all(|(&a, &r)| a == r as u16 * 4));
+    }
+
+    /// The horizontal boxes of the planar kernels against exact quotients
+    /// (within [`HBox`]'s bound; exact for areas that are powers of two):
+    /// widths 1 to 9 and some wide ones (SIMD for 1, 2, 4, 8), box and area
+    /// filter sums, lengths with tails.
+    #[test]
+    fn hbox_kernels_match_plain_sums() {
+        let mut seed = 3u32;
+        let mut rnd = |m: u32| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 8) % m
+        };
+        for k in (1..=9usize).chain([12, 16, 24, 32]) {
+            // Box sums of 1, 2, 3, 5, 16 rows; area filters (weights adding
+            // up to 256).
+            for vtotal in [1u32, 2, 3, 5, 16, 256] {
+                let hb = HBox::new(k, vtotal);
+                let pre = |v: u16| -> u32 {
+                    if hb.shift == 0 {
+                        v as u32
+                    } else {
+                        (v as u32 + (1 << (hb.shift - 1))) >> hb.shift
+                    }
+                };
+                let div = (k as u32 * vtotal) as f64 / (1u32 << hb.shift) as f64;
+                assert!(
+                    (hb.div() - div).abs() / div < 1e-4,
+                    "k {k} v {vtotal}: div {}",
+                    hb.div()
+                );
+                let bound = 0.5 + 0.5 / (1u32 << hb.extra_bits()) as f64 + 0.01;
+                for n in (0..40).chain([67, 129]) {
+                    let acc: Vec<u16> = (0..2 * k * n + 5)
+                        .map(|_| rnd(255 * vtotal + 1) as u16)
+                        .collect();
+                    let check = |got: u8, s: u32, what: &str| {
+                        let exact = (s as f64 / div).min(255.0);
+                        assert!(
+                            (got as f64 - exact).abs() <= bound,
+                            "{what} k {k} v {vtotal} n {n}: {got} vs {exact}"
+                        );
+                        if hb.extra_bits() == 0 {
+                            // Powers of two: exact (halves round up).
+                            assert_eq!(got as f64, (exact + 0.5).floor().min(255.0), "{what}");
+                        }
+                    };
+                    let mut out = vec![0u8; n];
+                    hbox(&mut out, &acc, k, hb);
+                    for j in 0..n {
+                        check(out[j], (0..k).map(|t| pre(acc[j * k + t])).sum(), "hbox");
+                        // SIMD lanes and the plain tail agree.
+                        let mut one = [0u8; 1];
+                        hbox(&mut one, &acc[j * k..(j + 1) * k], k, hb);
+                        assert_eq!(out[j], one[0], "hbox lane k {k} j {j}");
+                    }
+                    let (mut u, mut v) = (vec![0u8; n], vec![0u8; n]);
+                    hbox_pairs(&mut u, &mut v, &acc, k, hb);
+                    for j in 0..n {
+                        let (mut one, mut other) = ([0u8; 1], [0u8; 1]);
+                        hbox_pairs(
+                            &mut one,
+                            &mut other,
+                            &acc[2 * j * k..2 * (j + 1) * k],
+                            k,
+                            hb,
+                        );
+                        for (got, c, lane) in [(u[j], 0, one[0]), (v[j], 1, other[0])] {
+                            let s = (0..k).map(|t| pre(acc[2 * (j * k + t) + c])).sum();
+                            check(got, s, "pairs");
+                            assert_eq!(got, lane, "pairs lane k {k} j {j} c {c}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The vertical sums against a plain sum: boxes and weights adding up
+    /// to 256, 1 to 17 rows, every length up to a few blocks, rows longer
+    /// than `acc` and the other way round.
+    #[test]
+    fn vacc_rows_match_plain_sums() {
+        let mut seed = 7u32;
+        let mut rnd = |m: u32| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 8) % m
+        };
+        for count in 1..=17usize {
+            let data: Vec<Vec<u8>> = (0..count)
+                .map(|_| (0..140).map(|_| rnd(256) as u8).collect())
+                .collect();
+            let boxed = vec![1u16; count];
+            // Weights adding up to 256, like an area filter's.
+            let mut weighted: Vec<u16> =
+                (0..count).map(|_| rnd(256 / count as u32) as u16).collect();
+            weighted[0] += 256 - weighted.iter().sum::<u16>();
+            for weights in [&boxed, &weighted] {
+                for n in (0..100).chain([129, 140]) {
+                    let rows: Vec<&[u8]> = data.iter().map(|r| &r[..n.min(r.len())]).collect();
+                    let mut acc = vec![0xAAAAu16; n + 3];
+                    vacc_rows(&mut acc[..n], &rows, weights);
+                    for k in 0..n {
+                        let want: u32 = (0..count)
+                            .map(|t| rows[t][k] as u32 * weights[t] as u32)
+                            .sum();
+                        assert_eq!(acc[k] as u32, want, "count {count} n {n} k {k}");
+                    }
+                    assert!(acc[n..].iter().all(|&a| a == 0xAAAA), "wrote past n");
+                }
+            }
+        }
     }
 
     #[test]
