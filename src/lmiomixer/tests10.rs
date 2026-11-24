@@ -325,7 +325,7 @@ fn render(layers: &[(Layer10, Option<&Frame>)], width: usize, height: usize, poo
     let list: Vec<Layer10> = layers.iter().map(|(l, _)| l.clone()).collect();
     let mut mixer = Mixer10::new();
     mixer.force_parallel = Some(pool.is_some());
-    mixer.draw(&mut out, width, height, &list, BLACK10, pool, 0.02);
+    mixer.draw(&mut out, width, height, &list, Some(BLACK10), pool, 0.02);
     out
 }
 

@@ -25,7 +25,6 @@ use crate::lmiomixer::pool::StripPool;
 use crate::lmiomixer::render10::Source10;
 use crate::lmiomixer::v210;
 use crate::mxlio::{self, Api, Clock};
-use crate::vision::transition::SceneLayer;
 use inputs::{InputCounters, InputFrame, InputState, Instances, Route, VideoInput};
 use outputs::{OutputKind, Outputs};
 
@@ -149,9 +148,6 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
     let mut me_buf: Vec<Vec<u8>> = (0..mes).map(|m| if m == 0 { Vec::new() } else { vec![0u8; frame_bytes] }).collect();
     let mut mixers: Vec<Mixer10> = (0..outputs.list.len()).map(|_| Mixer10::new()).collect();
     let mut me_mixers: Vec<Mixer10> = (0..mes).map(|_| Mixer10::new()).collect();
-    for m in mixers.iter_mut().chain(me_mixers.iter_mut()) {
-        m.force_parallel = config.parallel;
-    }
     let hold_max_ns = config.hold_max.as_nanos() as u64;
     let wait_ns = if config.read_offset == 0 { config.input_wait_ns } else { 0 };
     {
@@ -171,8 +167,11 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
             })
             .collect();
     }
-    // Budget per drawing: the outputs share the frame.
-    let drawings = (outputs.list.len() + mes.saturating_sub(1)).max(1) as f64;
+    // One decision for the whole frame (lmiomixer's rule, on the time of
+    // all drawings together): one thread while that takes under 70% of the
+    // frame interval, parallel strips only to keep up.
+    let mut threading = crate::lmiomixer::mixer10::Threading::default();
+    let drawings = 1.0;
     let mut n = clock.index_now(&rate) + 1;
     tracing::info!(
         "engine: {} on {} threads ({}), {} outputs",
@@ -194,6 +193,10 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
         }
         let started = Instant::now();
         let now = clock.now();
+        let parallel = config.parallel.unwrap_or_else(|| threading.parallel());
+        for m in mixers.iter_mut().chain(me_mixers.iter_mut()) {
+            m.force_parallel = Some(parallel);
+        }
 
         // Routes from IS-05.
         {
@@ -253,29 +256,51 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
             if m > 0 {
                 // An ME's programme: into its buffer (re-entry), then its output.
                 let buf = &mut lower[m];
-                let s = me_mixers[m].draw(buf, width, height, &pgm_layers, BLACK10, Some(&pool), budget);
+                let s = me_mixers[m].draw(buf, width, height, &pgm_layers, Some(BLACK10), Some(&pool), budget);
                 if let Some(idx) = outputs.find(m, OutputKind::Program) {
                     let ok = outputs.list[idx].writer.write_grain(n, |p| copy_frame(p, buf)).is_ok();
                     out_stats.push((idx, s.seconds, s.parallel, ok));
                 }
             } else {
                 // ME 1: programme and clean feed straight into the grains.
+                // The programme is the clean feed plus DSKs and FTB on top:
+                // the clean feed is drawn first, and the programme is a copy
+                // of it with only those layers drawn over it.
                 let clean_idx = outputs.find(0, OutputKind::Clean);
                 let pgm_idx = outputs.find(0, OutputKind::Program);
-                let clean_same = same_scene(&o.frame.program, &o.frame.clean);
-                let clean_layers = if clean_idx.is_some() && !clean_same {
-                    Some(scene::layers(&o.frame.clean, &src, &o.keyers, &o.dsks, f.width, f.height))
-                } else {
-                    None
-                };
-                // The programme grain stays readable after its commit (our
-                // own ring; it is overwritten a history later).
-                let mut pgm: Option<(*const u8, usize)> = None;
+                let prog = &o.frame.program;
+                let clean = &o.frame.clean;
+                let on_top = clean_idx.is_some() && prog.len() >= clean.len() && prog[..clean.len()] == clean[..];
+                let mut clean_grain: Option<(*const u8, usize)> = None;
+                if let Some(ci) = clean_idx {
+                    let layers = scene::layers(clean, &src, &o.keyers, &o.dsks, f.width, f.height);
+                    let mixer = &mut mixers[ci];
+                    let r = outputs.list[ci].writer.write_grain(n, |c| {
+                        let s = mixer.draw(c, width, height, &layers, Some(BLACK10), Some(&pool), budget);
+                        clean_grain = Some((c.as_ptr(), c.len()));
+                        s
+                    });
+                    match r {
+                        Ok(s) => out_stats.push((ci, s.seconds, s.parallel, true)),
+                        Err(_) => out_stats.push((ci, 0.0, false, false)),
+                    }
+                }
                 if let Some(pi) = pgm_idx {
                     let mixer = &mut mixers[pi];
                     let r = outputs.list[pi].writer.write_grain(n, |p| {
-                        let s = mixer.draw(p, width, height, &pgm_layers, BLACK10, Some(&pool), budget);
-                        pgm = Some((p.as_ptr(), p.len()));
+                        let s = match clean_grain.filter(|_| on_top) {
+                            Some((ptr, len)) => {
+                                let t = Instant::now();
+                                // SAFETY: the clean grain was just committed to
+                                // our own ring; it is overwritten a history later.
+                                copy_frame(p, unsafe { std::slice::from_raw_parts(ptr, len) });
+                                let top = scene::layers(&prog[clean.len()..], &src, &o.keyers, &o.dsks, f.width, f.height);
+                                let mut s = mixer.draw(p, width, height, &top, None, Some(&pool), budget);
+                                s.seconds = t.elapsed().as_secs_f64();
+                                s
+                            }
+                            None => mixer.draw(p, width, height, &pgm_layers, Some(BLACK10), Some(&pool), budget),
+                        };
                         if let Some(tap) = lock(&shared.preview).as_mut() {
                             tap.offer_program(p);
                         }
@@ -289,35 +314,12 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
                         }
                     }
                 }
-                if let Some(ci) = clean_idx {
-                    let mixer = &mut mixers[ci];
-                    let r = outputs.list[ci].writer.write_grain(n, |c| match (&clean_layers, pgm) {
-                        (None, Some((ptr, len))) => {
-                            let t = Instant::now();
-                            // SAFETY: the programme grain just committed, see above.
-                            copy_frame(c, unsafe { std::slice::from_raw_parts(ptr, len) });
-                            (t.elapsed().as_secs_f64(), false)
-                        }
-                        (Some(cl), _) => {
-                            let s = mixer.draw(c, width, height, cl, BLACK10, Some(&pool), budget);
-                            (s.seconds, s.parallel)
-                        }
-                        (None, None) => {
-                            let s = mixer.draw(c, width, height, &pgm_layers, BLACK10, Some(&pool), budget);
-                            (s.seconds, s.parallel)
-                        }
-                    });
-                    match r {
-                        Ok((secs, par)) => out_stats.push((ci, secs, par, true)),
-                        Err(_) => out_stats.push((ci, 0.0, false, false)),
-                    }
-                }
             }
             if let Some(vi) = outputs.find(m, OutputKind::Preview) {
                 let pvw_layers = scene::layers(&o.frame.preview, &src, &o.keyers, &o.dsks, f.width, f.height);
                 let mixer = &mut mixers[vi];
                 let r = outputs.list[vi].writer.write_grain(n, |p| {
-                    let s = mixer.draw(p, width, height, &pvw_layers, BLACK10, Some(&pool), budget);
+                    let s = mixer.draw(p, width, height, &pvw_layers, Some(BLACK10), Some(&pool), budget);
                     if m == 0 {
                         if let Some(tap) = lock(&shared.preview).as_mut() {
                             tap.offer_preview(p);
@@ -356,6 +358,9 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs) 
         }
 
         let secs = started.elapsed().as_secs_f64();
+        if config.parallel.is_none() {
+            threading.took(parallel, secs, interval);
+        }
         let mut st = lock(&shared.stats);
         st.frames += 1;
         st.index = n;
@@ -388,8 +393,3 @@ fn copy_frame(dst: &mut [u8], src: &[u8]) {
     dst[..n].copy_from_slice(&src[..n]);
 }
 
-/// Whether two scenes draw the same (the clean feed is the programme when
-/// no DSK and no FTB is up).
-fn same_scene(a: &[SceneLayer], b: &[SceneLayer]) -> bool {
-    a == b
-}

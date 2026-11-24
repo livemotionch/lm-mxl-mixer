@@ -170,8 +170,8 @@ impl Mixer10 {
     }
 
     /// Draw `layers` into `out` (a v210 frame of `width × height`) on
-    /// `background`. `interval`: the frame interval in seconds, for the
-    /// threading decision.
+    /// `background` (`None`: over what `out` holds). `interval`: the frame
+    /// interval in seconds, for the threading decision.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -179,7 +179,7 @@ impl Mixer10 {
         width: usize,
         height: usize,
         layers: &[Layer10],
-        background: [u16; 3],
+        background: Option<[u16; 3]>,
         pool: Option<&StripPool>,
         interval: f64,
     ) -> DrawStats {

@@ -422,8 +422,9 @@ pub struct Frame10<'a> {
     pub plan: &'a Plan,
     /// By layout index
     pub layers: Vec<Option<LayerInput10<'a>>>,
-    /// Background colour `[Y, Cb, Cr]`
-    pub background: [u16; 3],
+    /// Background colour `[Y, Cb, Cr]`; `None`: draw over what the canvas
+    /// holds
+    pub background: Option<[u16; 3]>,
 }
 
 /// Draw `frame`, on `pool` in strips if given.
@@ -505,9 +506,11 @@ pub fn render_strip(frame: &Frame10, y0: usize, y1: usize) {
         for y in y0..y1 {
             // SAFETY: rows of this strip only.
             let row = unsafe { canvas.row(y) };
-            for r in &frame.plan.background {
-                if let Some((x0, x1)) = span(r, y, width) {
-                    v210::fill(row, 2 * x0, 2 * x1, frame.background);
+            if let Some(bg) = frame.background {
+                for r in &frame.plan.background {
+                    if let Some((x0, x1)) = span(r, y, width) {
+                        v210::fill(row, 2 * x0, 2 * x1, bg);
+                    }
                 }
             }
             for item in &frame.plan.items {

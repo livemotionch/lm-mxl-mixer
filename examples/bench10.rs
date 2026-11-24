@@ -181,7 +181,7 @@ fn main() {
         }
         mixer.force_parallel = Some(parallel);
         let t = time(frames, || {
-            mixer.draw(&mut out, W, H, layers, BLACK10, Some(&pool), 0.02);
+            mixer.draw(&mut out, W, H, layers, Some(BLACK10), Some(&pool), 0.02);
         });
         let suffix = if parallel { " (4 threads)" } else { "" };
         print(&format!("scene: {name}{suffix}"), t);
