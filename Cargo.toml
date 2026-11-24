@@ -1,0 +1,29 @@
+[package]
+name = "lm-mxl-mixer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+license = "MIT"
+description = "CPU vision mixer for MXL, built on Livemotion's lmiomixer"
+publish = false
+
+[lib]
+name = "lm_mxl_mixer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lm-mxl-mixer"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 2

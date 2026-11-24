@@ -1,0 +1,38 @@
+//! `lmiomixer`: Livemotion's CPU mixer, vendored from lm-io-server
+//! (`src/processors/compositor/mixer/`, branch `t3/production-mixer`,
+//! commit 684415c). See the README's "Origin" section for what was copied
+//! as is and what is new here.
+//!
+//! The 8-bit engine (from lm-io-server) reads each source in its own format
+//! (UYVY, YUY2, v210, NV12, I420, P010, BGRA, BGRx, RGBA, RGBx, AYUV),
+//! crops, scales (area filter down, bilinear up), converts and blends
+//! directly into the output frame (NV12 or I420; premultiplied BGRA for a
+//! transparent canvas), and only for the pixels that are seen. The canvas is
+//! drawn in horizontal strips on a small thread pool. Here it draws the
+//! preview mosaic.
+//!
+//! The 10-bit engine ([`v210`], [`render10`], [`kernels10`]) is new in this
+//! repository: the same plan (layers, visibility, occlusion, clips, fills),
+//! filter tables and strip pool, drawn into a v210 canvas at 10 bits, which
+//! is what MXL carries.
+//!
+//! - [`layout`]: the layout value and what to draw in a frame (visibility)
+//! - [`render`]: drawing an 8-bit frame
+//! - [`formats`], [`scale`], [`color`], [`kernels`]: the pieces
+//! - [`config`]: rectangles, layers, crop, borders (from lm-io-server's config)
+
+pub mod color;
+pub mod config;
+pub mod formats;
+pub mod kernels;
+pub mod layout;
+pub mod pool;
+pub mod render;
+pub mod scale;
+#[doc(hidden)]
+pub mod testing;
+
+#[cfg(test)]
+mod tests;
+
+pub use layout::{MixerLayer, MixerLayout};
