@@ -45,7 +45,6 @@ ENV MIXER_STATE_DIR=/config
 EXPOSE 8180 3332
 LABEL org.opencontainers.image.title="lm-mxl-mixer" \
       org.opencontainers.image.description="CPU vision mixer for MXL (Livemotion)" \
-      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}" \
       io.dmf.mxl.revision="${MXL_REF}"
 ENTRYPOINT ["/usr/local/bin/lm-mxl-mixer"]

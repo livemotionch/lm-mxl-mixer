@@ -3,7 +3,6 @@ name = "lm-mxl-mixer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.97"
-license = "MIT"
 description = "CPU vision mixer for MXL, built on Livemotion's lmiomixer"
 publish = false
 
