@@ -14,6 +14,7 @@ pub const ONE: u32 = 32768;
 
 /// `dst = dst + (src − dst) · a / 32768`, one level for all samples.
 pub fn mix16(dst: &mut [u16], src: &[u16], a: u32) {
+    #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {
@@ -38,6 +39,7 @@ pub fn mix16_scalar(dst: &mut [u16], src: &[u16], a: u32) {
 
 /// `dst = dst + (src − dst) · alpha / 32768`, a level per sample.
 pub fn blend16(dst: &mut [u16], src: &[u16], alpha: &[u16]) {
+    #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {

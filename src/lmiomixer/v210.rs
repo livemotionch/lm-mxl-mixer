@@ -215,6 +215,7 @@ pub fn lerp(d: u16, s: u16, a: u32) -> u16 {
 
 /// Unpack whole words: 3 samples per word.
 pub fn unpack_words(src: &[u8], out: &mut [u16]) {
+    #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {
@@ -239,6 +240,7 @@ pub fn unpack_words_scalar(src: &[u8], out: &mut [u16]) {
 
 /// Pack whole words: 3 samples per word (samples are masked to 10 bits).
 pub fn pack_words(inp: &[u16], dst: &mut [u8]) {
+    #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {
@@ -261,6 +263,7 @@ pub fn pack_words_scalar(inp: &[u16], dst: &mut [u8]) {
 
 /// Mix whole words with one level `a` (`0..32768`).
 pub fn mix_words(dst: &mut [u8], src: &[u8], a: u32) {
+    #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {

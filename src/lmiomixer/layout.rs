@@ -90,6 +90,7 @@ pub struct Plan {
     pub items: Vec<Item>,
 }
 
+#[allow(dead_code)]
 fn snap_even(rect: PixelRect) -> PixelRect {
     snap_axes(rect, true, true)
 }

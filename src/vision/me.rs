@@ -18,8 +18,6 @@
 //! Sources are indices (the engine's source list: inputs, key inputs, other
 //! MEs); `None` is black.
 
-use serde::Serialize;
-
 use super::transition::{self, Direction, SceneLayer, TransitionKind, WipeParams};
 
 /// Transition settings: kind, length and the kind's parameters.
