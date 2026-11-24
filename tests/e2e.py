@@ -146,7 +146,7 @@ def main():
     def level():
         out_ = subprocess.run([f"{BIN}/mxl-grab", mixer_dir, out["audio"], "--audio", "20"], capture_output=True,
                               text=True, timeout=10).stdout.split()
-        return [float(v) for v in out_[out_.index("mean") + 1:]] if "mean" in out_ else None
+        return [float(v) for v in out_[out_.index("mean") + 1:out_.index("rms_dbfs")]] if "mean" in out_ else None
 
     check("PGM shows input 1", near(pgm(c)[0], C[0]), f"{pgm(c)} vs {C[0]}")
     lv = level()

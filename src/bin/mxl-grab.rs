@@ -5,7 +5,7 @@
 //! mxl-grab <domain dir> <flow id> x,y [x,y ...]   # prints "x,y Y Cb Cr" per pixel (10-bit)
 //! mxl-grab <domain dir> <flow id> --ppm out.ppm [--scale 2]
 //! mxl-grab <domain dir> <flow id> --watch 5        # grains per second and gaps over 5 s
-//! mxl-grab <domain dir> <flow id> --audio [ms]     # an audio flow: mean level per channel
+//! mxl-grab <domain dir> <flow id> --audio [ms]     # an audio flow: mean and RMS per channel
 //!                                                  # over the newest ms (default 20)
 //! ```
 
@@ -35,7 +35,14 @@ fn main() {
                 .iter()
                 .map(|c| format!("{:.4}", c.iter().map(|v| *v as f64).sum::<f64>() / c.len().max(1) as f64))
                 .collect();
-            println!("head {head} channels {} mean {}", r.channels, means.join(" "));
+            let rms: Vec<String> = buf
+                .iter()
+                .map(|c| {
+                    let p = c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / c.len().max(1) as f64;
+                    format!("{:.1}", 10.0 * p.max(1e-12).log10())
+                })
+                .collect();
+            println!("head {head} channels {} mean {} rms_dbfs {}", r.channels, means.join(" "), rms.join(" "));
         } else {
             println!("head {head}: no samples");
         }
