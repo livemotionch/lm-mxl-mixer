@@ -1,6 +1,7 @@
 //! `lmiomixer`: Livemotion's CPU mixer, vendored from lm-io-server
-//! (`src/processors/compositor/mixer/`, branch `t3/production-mixer`,
-//! commit 684415c). See the README's "Origin" section for what was copied
+//! (`src/processors/compositor/mixer/`, branch `tmp/production-nv12`,
+//! commit 45c287d: `t3/production-mixer` 684415c merged with
+//! `t3/lmiomixer-nv12-fast-path` 33e0360). See the README's "Origin" section for what was copied
 //! as is and what is new here.
 //!
 //! The 8-bit engine (from lm-io-server) reads each source in its own format

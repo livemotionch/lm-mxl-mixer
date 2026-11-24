@@ -123,7 +123,10 @@ lmiomixer's 10-bit renderer (`src/lmiomixer/render10.rs`):
 - Layers are placed on even pixels horizontally (4:2:2 chroma lines up).
 - Scaling: lmiomixer's tables (area filter for 2:1 and more, bilinear above),
   fractional weights in 1/1024, vertical then horizontal, chroma at chroma
-  resolution, exact boxes for whole-number ratios.
+  resolution, exact boxes for whole-number ratios. Vertical downscales of
+  7.5:1 or more read every n-th source row (n = ⌊(ratio + 0.5) / 4⌋, the
+  middle row of each block), as lmiomixer's decimation;
+  `LMIO_MIXER_DECIMATE=0` reads every row.
 - Blends: `d + (s − d)·a` per sample in Q15, rounded; within ±1 of a float
   reference for unscaled layers, ±2 scaled (tests `tests10.rs`).
 - Fills (background, dips, borders, FTB) are BT.709 video-range colours.

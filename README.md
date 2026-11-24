@@ -123,6 +123,8 @@ The mixer's:
 | `PREVIEW_FPS`, `PREVIEW_KBPS` | `25`, `1500` | Preview mosaic |
 | `TSL_TARGETS` | unset | TSL UMD 5.0 receivers, `host:port,...` (also `PUT /api/v1/tally/receivers`) |
 | `TSL_SCREEN` | `0` | TSL screen index |
+| `LMIO_MIXER_DECIMATE` | on | `0`: strong downscales (7.5:1 and more) read every row (comparisons) |
+| `LMIO_MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
 
 ## API
 
@@ -170,8 +172,14 @@ time), `lm_mixer_frame_seconds` (histogram, all outputs of a frame),
 
 ### lmiomixer, reused and extended
 
-The mixer code of lm-io-server (`src/processors/compositor/mixer/`, branch
-`t3/production-mixer`, commit `684415c`) is in `src/lmiomixer/`:
+The mixer code of lm-io-server (`src/processors/compositor/mixer/`) is in
+`src/lmiomixer/`, from branch `tmp/production-nv12`, commit `45c287d`: the
+merge of `t3/production-mixer` (`684415c`: per-frame layouts, fill layers, clip
+rectangles, the productions) and `t3/lmiomixer-nv12-fast-path` (`33e0360`:
+`vacc_rows` summing one source row after the other into an L1-resident row of
+sums with prefetching, SSE4.1/AVX2 horizontal box kernels `hbox`/`hbox_pairs`,
+dedicated NV12/I420 kernels, decimation of 7.5:1 and stronger downscales,
+`LMIO_MIXER_DECIMATE`), with the merge's `MixerLayer` initialiser fix:
 
 - **as is** (its own tests run here): `layout.rs` (the layout as one value; the
   plan: which parts of which layer are visible, occlusion by opaque layers above,
@@ -184,17 +192,22 @@ The mixer code of lm-io-server (`src/processors/compositor/mixer/`, branch
   mixer); `layout.rs` can snap to even pixels per axis (`plan_snapped`: 4:2:2
   needs even x only); `scale.rs` can quantise weights to 1/1024
   (`Table::with_total`; 1/256 is too coarse at 10 bits); the 8-bit v210 reader
-  uses the new SIMD unpack (`formats.rs`, same results); the
+  goes straight from v210 words to bytes in SSSE3/AVX2 (`formats.rs`, same
+  results; it was a scalar loop); the
   `multiversion!` macro (plain Rust compiled for baseline, SSE4.1 and AVX2,
   picked at run time) is exported and used by the new kernels;
 - **new, in lmiomixer's design**: `render10.rs` and `mixer10.rs` (the 10-bit
   renderer: the same plan, tables, strips, per-row drawing of visible spans
   only, threading rule from the element: one thread while a frame takes under
   70% of the interval), `v210.rs`, `kernels10.rs`, `simd10.rs` (v210 kernels),
-  `tests10.rs` (against a float reference, like lmiomixer's `tests.rs`).
+  `scale10.rs` (10-bit scaling: the `vacc_rows` lesson applied to u16
+  samples, see below), `tests10.rs` (against a float reference, like
+  lmiomixer's `tests.rs`).
 
 The **8-bit engine** draws the preview mosaic: PVW, PGM and source tiles read
-straight from the v210 grains, area-filtered into I420.
+straight from the v210 grains, area-filtered into I420; thumbnails of 7.5:1 and
+more read every n-th row (a strided view of the grain, as upstream's
+decimation).
 
 The **production design** of the same branch (commits `556e00e`, `cf34ee7`,
 `684415c`) is reused for the mixer's control: `src/vision/transition.rs` is
@@ -204,8 +217,23 @@ whole frames from the frame's time, auto, T-bar with ping-pong, cut, FTB,
 keyer fades, tally, audio-follow-video weights) with its tests, extended with
 tied upstream keyers, DSKs, the clean feed and wipe patterns.
 
-`t3/lmiomixer-nv12-fast-path` adds kernels for NV12/I420 *sources*; MXL sources
-are always v210, so they aren't needed here.
+The NV12/I420 kernels came along with the port (and their tests run), but MXL
+sources are always v210, so the mixer doesn't use them.
+
+**The same lesson at 10 bits.** Upstream found that `vacc_rows` compiled to
+scalar code. perf on the test VM showed the same in the 10-bit renderer: its
+horizontal filter (inlined in `render_strip`) was scalar and 55% of a
+fractional-size PiP; the vertical sums were already vectorised. The scaled path
+(`scale10.rs`) now unpacks each source row straight into Y/Cb/Cr planes
+(SSSE3), sums the rows one after the other into rows that stay in L1 (next row
+prefetched), normalises to 16-bit Q5 (a second scalar loop perf found: Rust's
+saturating float-to-int cast), and filters horizontally 8 outputs at a time
+with a 32-bit gather and `pmaddwd` over pairs of taps. Whole-number boxes sum
+`u16` rows and fold with `phaddw`. Downscales of 7.5:1 or more read every n-th
+row. Before → after on one core: a fractional-size 1080p box 2.14 → 1.20 ms, a
+1:4 box 0.75 → 0.65 ms, a quad split 4.05 → 2.84 ms, eight different sources in
+boxes 12.5 → 8.0 ms, the preview mosaic frame 3.3 → 2.3 ms (1.9 ms with 16
+sources). Details in [docs/v210.md](docs/v210.md).
 
 ### 10 bits: native v210 kernels
 
@@ -222,17 +250,21 @@ outputs (PGM, PVW, clean, ME 2 PGM/PVW) and programme audio, preview mosaic at
 25 fps. `tests/measure.py` (CPU from `/proc`, counters from `/metrics`) over
 20 s per run, `tests/bench_live.py` for the scenes. % of one core:
 
+Before → after the scaling rework (the port of `t3/lmiomixer-nv12-fast-path`
+and its lesson applied to the 10-bit path):
+
 | Routed inputs | cut | show: a mix every 2 s, 2 PiPs (0.35), luma DSK | max: soft iris wipe every 2 s, 4 PiPs (0.35), luma DSK |
 | --- | --- | --- | --- |
-| 4 | 20.1 % | 65.4 % | 102.8 % |
-| 8 | 20.7 % | 60.4 % | 103.1 % |
-| 16 | 24.7 % | 70.2 % | 106.9 % |
+| 4 | 20.1 → 19.8 % | 65.4 → **45.4 %** | 102.8 → **77.1 %** |
+| 8 | 20.7 → 23.0 % | 60.4 → **48.5 %** | 103.1 → **79.5 %** |
+| 16 | 24.7 → 23.7 % | 70.2 → **46.8 %** | 106.9 → **74.5 %** |
 
 Every run: 50.0 fps, **0 output grains missed, 0 input grains late or
-missed**; a frame finished after the next frame's time at most once in 20 s.
+missed**; before the rework a frame finished after the next frame's time at
+most once in 20 s, after it none did.
 The ffmpeg preview encoder adds 7 %. The number of inputs hardly matters
 (inputs that no output shows aren't read); the cost is in what is visible:
-fractional-size PiPs (~2 ms each) and soft wipes. The demo scene left on the VM
+fractional-size PiPs (now ~1.2 ms each, ~2.1 before) and soft wipes. The demo scene left on the VM
 (PGM with a 1/3 PiP and a luma DSK, PVW, clean, ME 2, audio, preview) takes
 33.5 % plus 6.9 % for ffmpeg; 1500 of 1500 PGM grains in 30 s, complete 5.7 ms
 (median, p99 8.9 ms) after their TAI time.
@@ -242,7 +274,7 @@ Per-scene costs on one thread are in [docs/v210.md](docs/v210.md).
 ## Tests
 
 ```bash
-cargo test --release                       # 87 unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL
+cargo test --release                       # 101 unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL
 cargo run --release --example bench10      # renderer benchmarks (scenes, grids of 4/8/16 sources, preview mosaic)
 BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mxl/e2e
 ```
@@ -276,8 +308,9 @@ The UI is one file, `web/index.html`, embedded at build time (no Node build).
 ## Origin of the code
 
 - `src/lmiomixer/`: Livemotion's lmiomixer from lm-io-server, branch
-  `t3/production-mixer`, commit `684415c` (see above for what changed and what
-  is new).
+  `tmp/production-nv12`, commit `45c287d` (the merge of `t3/production-mixer`
+  `684415c` and `t3/lmiomixer-nv12-fast-path` `33e0360`; see above for what
+  changed and what is new).
 - `src/vision/transition.rs`, `src/vision/me.rs`: lm-io-server's
   `src/processors/production/transition.rs` and `vision.rs`, same branch and
   commit, extended.
@@ -296,9 +329,10 @@ The UI is one file, `web/index.html`, embedded at build time (no Node build).
 - Wipe patterns: 7 instead of SMPTE's 23; no wipe border.
 - Scaled linear keys are filtered straight, not premultiplied (fringes at box
   edges are possible).
-- Fractional DME sizes take the general filter (~2 ms per 1080p box);
-  whole-number sizes ~0.75 ms.
+- Fractional DME sizes take the filter with weights (~1.2 ms per 1080p box);
+  whole-number sizes the box path (~0.65 ms).
 - Interlaced formats.
-- The preview mosaic reads whole 1080p frames for each tile (~4 ms per preview
-  frame); decimating rows would make it cheaper.
+- The preview mosaic's PVW and PGM tiles (3:1) still read whole 1080p
+  frames (~2.3 ms per preview frame); only thumbnails of 7.5:1 and more are
+  decimated.
 - Keyers come back off air after a restart.
