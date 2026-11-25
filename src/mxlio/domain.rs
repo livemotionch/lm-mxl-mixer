@@ -1,7 +1,8 @@
 //! MXL domains: the domains visible below the scan path (mirrors
 //! included) and the mixer's own output domain.
 //!
-//! From LeeO86/mxl-audio-mixer `src/mxlio/domain.rs` (MIT), commit f575066;
+//! From LeeO86/mxl-audio-mixer `src/mxlio/domain.rs`, commit f575066,
+//! Copyright (c) 2026 Adrian Hilber, MIT licence;
 //! only the wording of the domain description differs.
 
 use std::path::{Path, PathBuf};

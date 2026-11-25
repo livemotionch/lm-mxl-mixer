@@ -262,10 +262,15 @@ LD_LIBRARY_PATH=/opt/mxl/lib target/release/lm-mxl-mixer
 
 The UI is one file, `web/index.html`, embedded at build time (no Node build).
 
+## Licence
+
+© 2026 Livemotion, released under the [MIT licence](LICENSE).
+
 ## Origin of the code
 
 - `src/mxlio/domain.rs` and `scripts/build-mxl.sh`: from
-  [LeeO86/mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer) (MIT),
+  [LeeO86/mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer) (MIT,
+  Copyright (c) 2026 Adrian Hilber),
   commit `f575066`.
 - Libraries: the MXL SDK's Rust bindings (`mxl`, `mxl-sys`, Apache-2.0) at the
   platform pin `218ddaa`, [mxl-nmos](https://github.com/LeeO86/mxl-nmos)

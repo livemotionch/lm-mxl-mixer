@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97"
 description = "CPU vision mixer for MXL"
+license = "MIT"
 publish = false
 
 [lib]
