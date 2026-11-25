@@ -617,6 +617,14 @@ async fn metrics(State(app): State<App>) -> Response {
                 "# HELP lm_mixer_audio_frames_total Programme audio frames written\n# TYPE lm_mixer_audio_frames_total counter\nlm_mixer_audio_frames_total {}\n# HELP lm_mixer_audio_input_gaps_total Input audio not there in time (silence instead)\n# TYPE lm_mixer_audio_input_gaps_total counter\nlm_mixer_audio_input_gaps_total {}",
                 a.frames, a.input_gaps
             );
+            let _ = writeln!(
+                m,
+                "# HELP lm_mixer_audio_input_gaps_by_input_total Input audio not there in time, per input\n# TYPE lm_mixer_audio_input_gaps_by_input_total counter"
+            );
+            for ((name, _, _), gaps) in a.inputs.iter().zip(&a.input_gaps_by_input) {
+                let input = name.trim_end_matches("-audio");
+                let _ = writeln!(m, "lm_mixer_audio_input_gaps_by_input_total{{input=\"{input}\"}} {gaps}");
+            }
         }
     }
     let _ = writeln!(

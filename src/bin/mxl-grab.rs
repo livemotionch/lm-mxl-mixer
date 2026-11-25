@@ -30,7 +30,7 @@ fn main() {
         let head = r.head().expect("head");
         let count = 48 * ms;
         let mut buf = vec![Vec::new(); r.channels];
-        if r.read(head, count, &mut buf).expect("read") {
+        if r.read(head, count, &mut buf, 0).expect("read") {
             let means: Vec<String> = buf
                 .iter()
                 .map(|c| format!("{:.4}", c.iter().map(|v| *v as f64).sum::<f64>() / c.len().max(1) as f64))

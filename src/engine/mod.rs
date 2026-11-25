@@ -360,7 +360,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 (c.audio_weights(t_n, config.inputs), c.audio_weights(t1, config.inputs))
             };
             let offset = config.read_offset * f.frame_ns();
-            a.frame(&api, &mut instances, &clock, t_n, t1, offset, &w0, &w1);
+            a.frame(&api, &mut instances, &clock, t_n, t1, offset, &w0, &w1, config.input_wait_ns);
             if a.stats.frames % 25 == 1 {
                 *lock(&shared.audio) = a.stats.clone();
             }

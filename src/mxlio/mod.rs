@@ -424,13 +424,20 @@ impl AudioReader {
     }
 
     /// Copy `count` samples ending at `index` of each channel into `out`
-    /// (`out[c]` gets `count` samples). `false`: not available.
-    pub fn read(&self, index: u64, count: usize, out: &mut [Vec<f32>]) -> Result<bool, MxlError> {
+    /// (`out[c]` gets `count` samples). Waits up to `timeout_ns` for samples
+    /// the writer hasn't committed yet (0: don't wait). `false`: not available.
+    pub fn read(&self, index: u64, count: usize, out: &mut [Vec<f32>], timeout_ns: u64) -> Result<bool, MxlError> {
         let mut buf: mxl_sys::WrappedMultiBufferSlice = unsafe { std::mem::zeroed() };
         let status = unsafe {
-            self.instance
-                .api
-                .flow_reader_get_samples_non_blocking(self.raw, index, count, &mut buf)
+            if timeout_ns > 0 {
+                self.instance
+                    .api
+                    .flow_reader_get_samples(self.raw, index, count, timeout_ns, &mut buf)
+            } else {
+                self.instance
+                    .api
+                    .flow_reader_get_samples_non_blocking(self.raw, index, count, &mut buf)
+            }
         };
         match check(status) {
             Ok(()) => {}

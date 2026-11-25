@@ -24,6 +24,8 @@ struct AudioIn {
     /// Samples read (per channel) for this frame
     buf: Vec<Vec<f32>>,
     ok: bool,
+    /// Frames this input's samples were not there in time
+    gaps: u64,
 }
 
 /// Counters for the API and metrics.
@@ -34,6 +36,8 @@ pub struct AudioStats {
     pub frames: u64,
     /// Input frames whose samples were not there (silence instead)
     pub input_gaps: u64,
+    /// `input_gaps` per input, in the order of `inputs`
+    pub input_gaps_by_input: Vec<u64>,
     pub errors: u64,
     pub inputs: Vec<(String, bool, Option<String>)>,
 }
@@ -95,6 +99,7 @@ impl AudioPath {
                     error: None,
                     buf: Vec::new(),
                     ok: false,
+                    gaps: 0,
                 })
                 .collect(),
             writer,
@@ -141,7 +146,9 @@ impl AudioPath {
 
     /// Write the samples of output frame `[t0, t1)`, read `offset_ns`
     /// earlier from the inputs. `weights(t)`: each input's level at TAI `t`
-    /// (afv; ignored for passthrough).
+    /// (afv; ignored for passthrough). The window ends about now, so inputs
+    /// get until `wait_ns` from now (all inputs together) to commit their
+    /// samples, like video inputs; after that the input is silent this frame.
     #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
@@ -153,6 +160,7 @@ impl AudioPath {
         offset_ns: u64,
         w0: &[f64],
         w1: &[f64],
+        wait_ns: u64,
     ) {
         let rate = mxlio::rational(RATE.0, RATE.1);
         let now = clock.now();
@@ -163,6 +171,7 @@ impl AudioPath {
             return;
         }
         let end = clock.time_to_index(&rate, t1.saturating_sub(offset_ns));
+        let deadline = now + wait_ns;
         for (i, a) in self.inputs.iter_mut().enumerate() {
             a.ok = false;
             let wanted = match self.mode {
@@ -176,9 +185,13 @@ impl AudioPath {
             if a.buf.len() < r.channels {
                 a.buf.resize(r.channels, Vec::new());
             }
-            match r.read(end, count, &mut a.buf) {
+            let timeout = deadline.saturating_sub(clock.now());
+            match r.read(end, count, &mut a.buf, timeout) {
                 Ok(true) => a.ok = a.buf.first().is_some_and(|b| b.len() == count),
-                Ok(false) => self.stats.input_gaps += 1,
+                Ok(false) => {
+                    self.stats.input_gaps += 1;
+                    a.gaps += 1;
+                }
                 Err(e) => {
                     a.error = Some(e.to_string());
                     a.reader = None;
@@ -237,6 +250,7 @@ impl AudioPath {
         }
         if self.stats.frames % 25 == 1 {
             self.stats.inputs = self.inputs.iter().map(|a| (a.name.clone(), a.reader.is_some(), a.error.clone())).collect();
+            self.stats.input_gaps_by_input = self.inputs.iter().map(|a| a.gaps).collect();
         }
     }
 }
