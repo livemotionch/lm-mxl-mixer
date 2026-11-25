@@ -9,8 +9,7 @@ with the MXL transport, a web UI, Prometheus metrics, WebRTC previews through
 MediaMTX, TSL tally), and is a drop-in alternative to
 [FlowXer](https://github.com/firesh0ot/FlowXer) on hosts without an NVIDIA GPU.
 
-Its pixel engine is **lmiomixer**, Livemotion's CPU mixer from lm-io-server,
-extended here with a 10-bit v210 renderer (see [How it works](#how-it-works)).
+It mixes at 10 bits straight in v210 (see [How it works](#how-it-works)).
 
 ![The mxl-stack multiviewer on the test VM: "VM PGM Video" (test player Out 1, Out 2 as a PiP, a luma-keyed DSK from the browser source) and "VM PVW Video" next to the stack's other flows](docs/images/multiviewer.png)
 
@@ -115,7 +114,7 @@ The mixer's:
 | `MIXER_AUDIO` | `afv` | `afv`, `passthrough` or `off` |
 | `MIXER_AUDIO_CHANNELS` | `2` | Programme audio channels |
 | `MIXER_READ_OFFSET_GRAINS` | `1` | Input grains drawn this many grains back (latency) |
-| `MIXER_INPUT_WAIT_US` | `5000` | With a read offset of 0: how long to wait for an input grain |
+| `MIXER_INPUT_WAIT_US` | `5000` | How long to wait for input audio samples, and (with a read offset of 0) for an input grain |
 | `MIXER_HOLD_MAX_S` | `10` | How long a late or gone input is held before black |
 | `MIXER_THREADS` | half the cores, at most 4 | Drawing threads (strips) |
 | `MIXER_PARALLEL` | `auto` | `auto` (strips only when a frame takes > 70% of the interval), `on`, `off` |
@@ -123,8 +122,8 @@ The mixer's:
 | `PREVIEW_FPS`, `PREVIEW_KBPS` | `25`, `1500` | Preview mosaic |
 | `TSL_TARGETS` | unset | TSL UMD 5.0 receivers, `host:port,...` (also `PUT /api/v1/tally/receivers`) |
 | `TSL_SCREEN` | `0` | TSL screen index |
-| `LMIO_MIXER_DECIMATE` | on | `0`: strong downscales (7.5:1 and more) read every row (comparisons) |
-| `LMIO_MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
+| `MIXER_DECIMATE` | on | `0`: strong downscales (7.5:1 and more) read every row (comparisons) |
+| `MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
 
 ## API
 
@@ -165,82 +164,45 @@ time), `lm_mixer_frame_seconds` (histogram, all outputs of a frame),
  REST/WS ──► control: per ME a state machine (buses, transition, T-bar, keyers, FTB) ──┐
                                                                                         ▼ once per output frame, at TAI t(N)
  engine thread: ME frame(t) → scenes (layers: sources in boxes, clips, masks, keys, fills)
-             → lmiomixer plan (visibility, occlusion, borders; even pixels horizontally)
-             → lmiomixer render10 into the MXL grains: ME n … ME 2 (re-entry), ME 1 clean, PGM = clean + DSK/FTB, PVW
-             → programme audio (AFV weights at both ends of the frame) → preview tap (lmiomixer 8-bit mosaic → ffmpeg → RTSP)
+             → compositor plan (visibility, occlusion, borders; even pixels horizontally)
+             → 10-bit renderer into the MXL grains: ME n … ME 2 (re-entry), ME 1 clean, PGM = clean + DSK/FTB, PVW
+             → programme audio (AFV weights at both ends of the frame) → preview tap (8-bit mosaic → ffmpeg → RTSP)
 ```
 
-### lmiomixer, reused and extended
+### The compositor
 
-The mixer code of lm-io-server (`src/processors/compositor/mixer/`) is in
-`src/lmiomixer/`, from branch `tmp/production-nv12`, commit `45c287d`: the
-merge of `t3/production-mixer` (`684415c`: per-frame layouts, fill layers, clip
-rectangles, the productions) and `t3/lmiomixer-nv12-fast-path` (`33e0360`:
-`vacc_rows` summing one source row after the other into an L1-resident row of
-sums with prefetching, SSE4.1/AVX2 horizontal box kernels `hbox`/`hbox_pairs`,
-dedicated NV12/I420 kernels, decimation of 7.5:1 and stronger downscales,
-`LMIO_MIXER_DECIMATE`), with the merge's `MixerLayer` initialiser fix:
+`src/compositor/` is the pixel engine. Per output frame it turns the scene's
+layers into a plan (which parts of which layer are visible, occlusion by opaque
+layers above, borders in the z-order, clip rectangles, fills), builds the
+scaling tables (area filter down, bilinear up, exact boxes for whole-number
+ratios, weights in 1/1024) and draws the visible spans row by row, on one
+thread while a frame takes under 70% of the frame interval and in parallel
+strips only to keep up.
 
-- **as is** (its own tests run here): `layout.rs` (the layout as one value; the
-  plan: which parts of which layer are visible, occlusion by opaque layers above,
-  background rectangles, borders in the z-order, clip rectangles, fill layers),
-  `scale.rs` (filter tables: area filter down, bilinear up, exact boxes),
-  `pool.rs` (the strip pool with sleeping workers), `render.rs`, `kernels.rs`,
-  `formats.rs`, `color.rs` (the 8-bit engine), `testing.rs`; the config types it
-  needs from `compositor/config.rs` and `pipeline.rs` in `config.rs`;
-- **changed**: the GStreamer element is left out (the engine here drives the
-  mixer); `layout.rs` can snap to even pixels per axis (`plan_snapped`: 4:2:2
-  needs even x only); `scale.rs` can quantise weights to 1/1024
-  (`Table::with_total`; 1/256 is too coarse at 10 bits); the 8-bit v210 reader
-  goes straight from v210 words to bytes in SSSE3/AVX2 (`formats.rs`, same
-  results; it was a scalar loop); the
-  `multiversion!` macro (plain Rust compiled for baseline, SSE4.1 and AVX2,
-  picked at run time) is exported and used by the new kernels;
-- **new, in lmiomixer's design**: `render10.rs` and `mixer10.rs` (the 10-bit
-  renderer: the same plan, tables, strips, per-row drawing of visible spans
-  only, threading rule from the element: one thread while a frame takes under
-  70% of the interval), `v210.rs`, `kernels10.rs`, `simd10.rs` (v210 kernels),
-  `scale10.rs` (10-bit scaling: the `vacc_rows` lesson applied to u16
-  samples, see below), `tests10.rs` (against a float reference, like
-  lmiomixer's `tests.rs`).
+- **10-bit renderer** (`render10.rs`, `mixer10.rs`, `v210.rs`, `kernels10.rs`,
+  `simd10.rs`, `scale10.rs`): draws straight into the v210 output grains.
+  Scaled layers unpack their source rows into Y, Cb and Cr planes (SSSE3), sum
+  rows one after the other into rows that stay in L1, and filter horizontally 8
+  outputs at a time (AVX2 gather and `pmaddwd`); whole-number boxes use `u16`
+  row sums folded with `phaddw`. Downscales of 7.5:1 or more read every n-th
+  row. Tested against a floating-point reference (`tests10.rs`).
+- **8-bit engine** (`render.rs`, `kernels.rs`, `formats.rs`, `color.rs`,
+  `scale.rs`): draws the preview mosaic (PVW, PGM and source tiles, read
+  straight from the v210 grains into I420; thumbnails of 7.5:1 and more read
+  every n-th row).
+- SIMD kernels are compiled for baseline, SSE4.1 and AVX2 and picked at run
+  time (`MIXER_SIMD` caps them).
 
-The **8-bit engine** draws the preview mosaic: PVW, PGM and source tiles read
-straight from the v210 grains, area-filtered into I420; thumbnails of 7.5:1 and
-more read every n-th row (a strided view of the grain, as upstream's
-decimation).
-
-The **production design** of the same branch (commits `556e00e`, `cf34ee7`,
-`684415c`) is reused for the mixer's control: `src/vision/transition.rs` is
-lm-io-server's transition maths (transitions as layer lists per progress;
-audio weights), `src/vision/me.rs` its vision mixer state machine (ramps over
-whole frames from the frame's time, auto, T-bar with ping-pong, cut, FTB,
-keyer fades, tally, audio-follow-video weights) with its tests, extended with
-tied upstream keyers, DSKs, the clean feed and wipe patterns.
-
-The NV12/I420 kernels came along with the port (and their tests run), but MXL
-sources are always v210, so the mixer doesn't use them.
-
-**The same lesson at 10 bits.** Upstream found that `vacc_rows` compiled to
-scalar code. perf on the test VM showed the same in the 10-bit renderer: its
-horizontal filter (inlined in `render_strip`) was scalar and 55% of a
-fractional-size PiP; the vertical sums were already vectorised. The scaled path
-(`scale10.rs`) now unpacks each source row straight into Y/Cb/Cr planes
-(SSSE3), sums the rows one after the other into rows that stay in L1 (next row
-prefetched), normalises to 16-bit Q5 (a second scalar loop perf found: Rust's
-saturating float-to-int cast), and filters horizontally 8 outputs at a time
-with a 32-bit gather and `pmaddwd` over pairs of taps. Whole-number boxes sum
-`u16` rows and fold with `phaddw`. Downscales of 7.5:1 or more read every n-th
-row. Before → after on one core: a fractional-size 1080p box 2.14 → 1.20 ms, a
-1:4 box 0.75 → 0.65 ms, a quad split 4.05 → 2.84 ms, eight different sources in
-boxes 12.5 → 8.0 ms, the preview mosaic frame 3.3 → 2.3 ms (1.9 ms with 16
-sources). Details in [docs/v210.md](docs/v210.md).
+The control side (`src/vision/`) has the transition maths (transitions as layer
+lists per progress, wipe patterns, audio weights) and the ME state machine
+(ramps over whole frames, auto, T-bar, cut, FTB, keyer fades, tied keyers,
+DSKs, clean feed, tally).
 
 ### 10 bits: native v210 kernels
 
-Measured against a 16-bit working format, native v210 kernels win (a mix 1.8×
-faster, a cut a `memcpy`); keys, soft wipes and scaled boxes go through 16-bit
-samples per span. See [docs/v210.md](docs/v210.md) for the measurements and
-where the time goes per scene.
+Cuts, mixes, fills and hard wipes run on the v210 words without unpacking them;
+keys, soft wipes and scaled boxes go through 16-bit samples, per span. See
+[docs/v210.md](docs/v210.md) for how and where the time goes per scene.
 
 ## Measurements
 
@@ -250,22 +212,17 @@ outputs (PGM, PVW, clean, ME 2 PGM/PVW) and programme audio, preview mosaic at
 25 fps. `tests/measure.py` (CPU from `/proc`, counters from `/metrics`) over
 20 s per run, `tests/bench_live.py` for the scenes. % of one core:
 
-Before → after the scaling rework (the port of `t3/lmiomixer-nv12-fast-path`
-and its lesson applied to the 10-bit path):
-
 | Routed inputs | cut | show: a mix every 2 s, 2 PiPs (0.35), luma DSK | max: soft iris wipe every 2 s, 4 PiPs (0.35), luma DSK |
 | --- | --- | --- | --- |
-| 4 | 20.1 → 19.8 % | 65.4 → **45.4 %** | 102.8 → **77.1 %** |
-| 8 | 20.7 → 23.0 % | 60.4 → **48.5 %** | 103.1 → **79.5 %** |
-| 16 | 24.7 → 23.7 % | 70.2 → **46.8 %** | 106.9 → **74.5 %** |
+| 4 | 19.8 % | 45.4 % | 77.1 % |
+| 8 | 23.0 % | 48.5 % | 79.5 % |
+| 16 | 23.7 % | 46.8 % | 74.5 % |
 
-Every run: 50.0 fps, **0 output grains missed, 0 input grains late or
-missed**; before the rework a frame finished after the next frame's time at
-most once in 20 s, after it none did.
+Every run: 50.0 fps, 0 output grains missed, 0 input grains late or missed.
 The ffmpeg preview encoder adds 7 %. The number of inputs hardly matters
 (inputs that no output shows aren't read); the cost is in what is visible:
-fractional-size PiPs (now ~1.2 ms each, ~2.1 before) and soft wipes. The demo scene left on the VM
-(PGM with a 1/3 PiP and a luma DSK, PVW, clean, ME 2, audio, preview) takes
+fractional-size PiPs (~1.2 ms each) and soft wipes. The demo scene left on the
+VM (PGM with a 1/3 PiP and a luma DSK, PVW, clean, ME 2, audio, preview) takes
 33.5 % plus 6.9 % for ffmpeg; 1500 of 1500 PGM grains in 30 s, complete 5.7 ms
 (median, p99 8.9 ms) after their TAI time.
 
@@ -281,8 +238,8 @@ BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mx
 
 - **Unit**: the 10-bit renderer against a floating-point reference over random
   layouts (`tests10.rs`), the v210 and SIMD kernels against scalar twins,
-  lmiomixer's own 8-bit tests, the transition maths and the ME state machine
-  (lm-io-server's tests plus ties, DSKs, clean feed), control (re-entry tally,
+  the 8-bit engine's tests, the transition maths and the ME state machine
+  (ties, DSKs, clean feed), control (re-entry tally,
   audio weights, saved state), TSL packets, flow definitions.
 - **End to end** (`tests/e2e.py`): `mxl-pattern` sources (v210, v210a, audio)
   and the mixer on a tmpfs; routing over the mixer's IS-05 API; pixel and level
@@ -307,13 +264,6 @@ The UI is one file, `web/index.html`, embedded at build time (no Node build).
 
 ## Origin of the code
 
-- `src/lmiomixer/`: Livemotion's lmiomixer from lm-io-server, branch
-  `tmp/production-nv12`, commit `45c287d` (the merge of `t3/production-mixer`
-  `684415c` and `t3/lmiomixer-nv12-fast-path` `33e0360`; see above for what
-  changed and what is new).
-- `src/vision/transition.rs`, `src/vision/me.rs`: lm-io-server's
-  `src/processors/production/transition.rs` and `vision.rs`, same branch and
-  commit, extended.
 - `src/mxlio/domain.rs` and `scripts/build-mxl.sh`: from
   [LeeO86/mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer) (MIT),
   commit `f575066`.

@@ -23,7 +23,7 @@
 //!   aren't fully transparent are unpacked from the canvas, blended and
 //!   packed again; fully opaque runs are just packed.
 //!
-//! Scaling uses lmiomixer's filter tables ([`Table`]: area filter down,
+//! Scaling uses the filter tables ([`Table`]: area filter down,
 //! bilinear up), vertical first (the source rows of an output row summed
 //! with the vertical weights), then horizontal per channel.
 
@@ -379,12 +379,12 @@ pub struct Prepared10 {
     boxed: Option<(usize, usize)>,
 }
 
-/// Whether strong vertical downscales read only some rows (as lmiomixer's
-/// `LMIO_MIXER_DECIMATE`; `0` turns it off).
+/// Whether strong vertical downscales read only some rows
+/// (`MIXER_DECIMATE`; `0` turns it off).
 pub fn decimate() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LMIO_MIXER_DECIMATE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("MIXER_DECIMATE").as_deref() != Ok("0"))
 }
 
 impl Prepared10 {

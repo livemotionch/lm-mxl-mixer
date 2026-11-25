@@ -1,12 +1,12 @@
 //! Keyer settings and the step from an ME's scene ([`SceneLayer`]s) to
-//! lmiomixer's layers ([`Layer10`]) for one output frame.
+//! the compositor's layers ([`Layer10`]) for one output frame.
 
 use serde::{Deserialize, Serialize};
 
-use crate::lmiomixer::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit, PixelRect};
-use crate::lmiomixer::kernels10::KeyShape;
-use crate::lmiomixer::mixer10::Layer10;
-use crate::lmiomixer::render10::{Keying, Source10};
+use crate::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit, PixelRect};
+use crate::compositor::kernels10::KeyShape;
+use crate::compositor::mixer10::Layer10;
+use crate::compositor::render10::{Keying, Source10};
 use crate::vision::transition::SceneLayer;
 
 /// How a keyer cuts its source out.
@@ -174,7 +174,7 @@ impl KeyerConfig {
 /// The frame of each source this output frame (by source index).
 pub type Frames<'a> = dyn Fn(usize) -> Option<Source10<'a>> + 'a;
 
-/// lmiomixer layers for a scene. `keyers`/`dsks`: the ME's keyer settings
+/// Compositor layers for a scene. `keyers`/`dsks`: the ME's keyer settings
 /// and each one's source index.
 pub fn layers<'a>(
     scene: &[SceneLayer],

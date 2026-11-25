@@ -4,7 +4,7 @@ pub mod api;
 pub mod config;
 pub mod control;
 pub mod engine;
-pub mod lmiomixer;
+pub mod compositor;
 pub mod mxlio;
 pub mod nmos;
 pub mod preview;

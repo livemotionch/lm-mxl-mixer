@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use lm_mxl_mixer::lmiomixer::kernels10::argb_to_ycbcr10;
-use lm_mxl_mixer::lmiomixer::v210;
+use lm_mxl_mixer::compositor::kernels10::argb_to_ycbcr10;
+use lm_mxl_mixer::compositor::v210;
 use lm_mxl_mixer::mxlio::{self, domain, flowdef, Clock, Instance};
 
 /// The colour of flow `i` (distinct hues).

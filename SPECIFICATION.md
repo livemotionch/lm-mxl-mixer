@@ -118,15 +118,15 @@ chroma sample takes the mean level of its two pixels.
 
 ### 2.4 Pixels
 
-lmiomixer's 10-bit renderer (`src/lmiomixer/render10.rs`):
+The 10-bit renderer (`src/compositor/render10.rs`):
 
 - Layers are placed on even pixels horizontally (4:2:2 chroma lines up).
-- Scaling: lmiomixer's tables (area filter for 2:1 and more, bilinear above),
+- Scaling: tables (area filter for 2:1 and more, bilinear above),
   fractional weights in 1/1024, vertical then horizontal, chroma at chroma
   resolution, exact boxes for whole-number ratios. Vertical downscales of
   7.5:1 or more read every n-th source row (n = ⌊(ratio + 0.5) / 4⌋, the
-  middle row of each block), as lmiomixer's decimation;
-  `LMIO_MIXER_DECIMATE=0` reads every row.
+  middle row of each block);
+  `MIXER_DECIMATE=0` reads every row.
 - Blends: `d + (s − d)·a` per sample in Q15, rounded; within ±1 of a float
   reference for unscaled layers, ±2 scaled (tests `tests10.rs`).
 - Fills (background, dips, borders, FTB) are BT.709 video-range colours.
@@ -145,8 +145,7 @@ second.
 ### 2.6 Audio
 
 `MIXER_AUDIO=afv`: each input's audio weighted by how much of it the programme
-of ME 1 carries (1 on air, the equal-power curves of lm-io-server's
-`audio_weights` through transitions, a dip through silence, × (1 − FTB),
+of ME 1 carries (1 on air, equal-power curves through transitions, a dip through silence, × (1 − FTB),
 through re-entered MEs), the weights computed at both ends of each frame and
 ramped over its samples. `passthrough`: the one audio input copied untouched.
 Channel `c` of the output is channel `c` of each input; missing channels are

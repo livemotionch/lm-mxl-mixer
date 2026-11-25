@@ -207,8 +207,7 @@ pub fn load(loader: Loader, src: &[u8], b0: usize, b1: usize, out: &mut [u8]) {
         }
         Loader::V210 => {
             // 12 UYVY bytes (6 pixels) per 16 v210 bytes, each sample
-            // rounded to 8 bits. (In lm-io-server this is a scalar loop; the
-            // results are the same.)
+            // rounded to 8 bits.
             let g0 = b0 / 12;
             let groups = (b1 - b0) / 12;
             let src = &src[g0 * 16..g0 * 16 + groups * 16];

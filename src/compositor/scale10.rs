@@ -2,15 +2,14 @@
 //!
 //! The first version (render10's `filter_span`) summed interleaved UYVY
 //! rows and filtered horizontally per output with the table's weights in a
-//! plain loop. perf on the test VM showed what lm-io-server's
-//! `t3/lmiomixer-nv12-fast-path` had found for the 8-bit engine: the inner
+//! plain loop. perf on the test VM showed that the inner
 //! loop compiles to scalar code (indexed loads of the taps), and it was 55%
 //! of a fractional-size PiP. Now:
 //!
 //! 1. **Rows to planes**: each source row's span is unpacked (SIMD v210
 //!    unpack) and split into Y, Cb, Cr rows ([`deinterleave`]).
 //! 2. **Vertical, one row after the other** into rows of `u32` sums that stay
-//!    in L1 (`acc_rows`, vectorised), as `vacc_rows` does upstream.
+//!    in L1 (`acc_rows`, vectorised).
 //! 3. **Normalised** to 16-bit Q5 (sample × 32): [`normalize`].
 //! 4. **Horizontal with SIMD** ([`hfilter`]): 8 outputs at a time, two taps
 //!    per step: a 32-bit gather fetches the two neighbouring Q5 samples of
@@ -19,8 +18,8 @@
 //!    in floating point. Boxes are tables with weights of 1.
 //! 5. **Interleaved** back to UYVY ([`interleave`]).
 //!
-//! Strong vertical downscales (7.5:1 or more) read only every n-th row, as
-//! upstream's decimation does (`render::vertical_step`).
+//! Strong vertical downscales (7.5:1 or more) read only every n-th row
+//! (`render::vertical_step`).
 
 use super::kernels::{level, multiversion};
 use super::scale::Table;
@@ -188,7 +187,7 @@ fn hfilter_scalar_div(out: &mut [u16], q: &[u16], tab: &HTab, j0: usize, base: u
 
 /// Box sums of one plane: `out[j] = round(Σ sums[j·k .. (j+1)·k] / div)`,
 /// `sums` vertical box sums (`u16`, each ≤ 32 767 / k). SSSE3 `phaddw`
-/// folds for k = 1, 2, 4, 8 (as lmiomixer's `hbox`), the rest plain.
+/// folds for k = 1, 2, 4, 8 the rest plain.
 pub fn hbox(out: &mut [u16], sums: &[u16], k: usize, div: u32) {
     let n = out.len().min(sums.len() / k.max(1));
     #[allow(unused_assignments, unused_mut)]

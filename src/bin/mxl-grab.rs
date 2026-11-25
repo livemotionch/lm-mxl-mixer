@@ -12,7 +12,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use lm_mxl_mixer::lmiomixer::v210;
+use lm_mxl_mixer::compositor::v210;
 use lm_mxl_mixer::mxlio::{self, flowdef::InputFlow, Clock, Instance};
 
 fn main() {

@@ -16,7 +16,7 @@ use super::formats::div255;
 use super::scale::Table;
 
 /// SIMD level of the kernels: 2 = AVX2, 1 = SSE4.1, 0 = baseline. Checked
-/// once; `LMIO_MIXER_SIMD=avx2|sse41|none` lowers it (for comparisons).
+/// once; `MIXER_SIMD=avx2|sse41|none` lowers it (for comparisons).
 #[inline]
 pub fn level() -> u8 {
     #[cfg(target_arch = "x86_64")]
@@ -31,7 +31,7 @@ pub fn level() -> u8 {
             } else {
                 0
             };
-            let cap = match std::env::var("LMIO_MIXER_SIMD").as_deref() {
+            let cap = match std::env::var("MIXER_SIMD").as_deref() {
                 Ok("none") => 0,
                 Ok("sse41") => 1,
                 _ => 2,
@@ -69,7 +69,7 @@ macro_rules! multiversion {
                 #[target_feature(enable = "sse4.1")]
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn sse$(<$($g: $bound),*>)?($($arg: $ty),*) $(-> $ret)? { imp($($arg),*) }
-                match $crate::lmiomixer::kernels::level() {
+                match $crate::compositor::kernels::level() {
                     // SAFETY: the CPU has the feature (checked at run time).
                     2 => return unsafe { avx($($arg),*) },
                     1 => return unsafe { sse($($arg),*) },

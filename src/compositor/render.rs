@@ -260,12 +260,12 @@ pub struct Planar {
 }
 
 /// Whether strong vertical downscales of planar sources read only some of
-/// their rows ([`Fast::Planar420`]); `LMIO_MIXER_DECIMATE=0` turns it off
+/// their rows ([`Fast::Planar420`]); `MIXER_DECIMATE=0` turns it off
 /// (for comparisons).
 fn decimate() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LMIO_MIXER_DECIMATE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("MIXER_DECIMATE").as_deref() != Ok("0"))
 }
 
 /// Rows read per output row from a vertical downscale of `ratio` (source

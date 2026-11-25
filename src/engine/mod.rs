@@ -3,7 +3,7 @@
 //!
 //! Per frame: the MEs' state machines give the scenes ([`Control::frame`]);
 //! only the inputs some output shows are read ([`inputs`]); each ME is drawn
-//! by lmiomixer's 10-bit renderer straight into its output grains (the
+//! by the compositor's 10-bit renderer straight into its output grains (the
 //! highest ME first, so that lower MEs can take its programme the same
 //! frame). A frame that can't be drawn in time is skipped, never waited for.
 
@@ -20,11 +20,11 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::control::{Control, SourceKind};
-use crate::lmiomixer::kernels10::BLACK10;
-use crate::lmiomixer::mixer10::Mixer10;
-use crate::lmiomixer::pool::StripPool;
-use crate::lmiomixer::render10::Source10;
-use crate::lmiomixer::v210;
+use crate::compositor::kernels10::BLACK10;
+use crate::compositor::mixer10::Mixer10;
+use crate::compositor::pool::StripPool;
+use crate::compositor::render10::Source10;
+use crate::compositor::v210;
 use crate::mxlio::{self, Api, Clock};
 use inputs::{InputCounters, InputFrame, InputState, Instances, Route, VideoInput};
 use outputs::{OutputKind, Outputs};
@@ -161,7 +161,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         st.running = true;
         st.format = f.name();
         st.threads = config.threads;
-        st.simd = crate::lmiomixer::kernels::simd_level();
+        st.simd = crate::compositor::kernels::simd_level();
         st.outputs = outputs
             .list
             .iter()
@@ -173,17 +173,17 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             })
             .collect();
     }
-    // One decision for the whole frame (lmiomixer's rule, on the time of
+    // One decision for the whole frame (on the time of
     // all drawings together): one thread while that takes under 70% of the
     // frame interval, parallel strips only to keep up.
-    let mut threading = crate::lmiomixer::mixer10::Threading::default();
+    let mut threading = crate::compositor::mixer10::Threading::default();
     let drawings = 1.0;
     let mut n = clock.index_now(&rate) + 1;
     tracing::info!(
         "engine: {} on {} threads ({}), {} outputs",
         f.name(),
         config.threads,
-        crate::lmiomixer::kernels::simd_level(),
+        crate::compositor::kernels::simd_level(),
         outputs.list.len()
     );
     while !shared.stop.load(Ordering::Relaxed) {

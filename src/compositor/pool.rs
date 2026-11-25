@@ -63,7 +63,7 @@ impl StripPool {
         for i in 0..workers {
             let shared = shared.clone();
             std::thread::Builder::new()
-                .name(format!("lmiomixer-{i}"))
+                .name(format!("compositor-{i}"))
                 .spawn(move || worker(&shared))
                 .expect("mixer thread");
         }
@@ -120,7 +120,7 @@ impl StripPool {
         drop(wait);
         let panicked = std::mem::take(&mut lock(&self.shared.state).panicked);
         if panicked {
-            panic!("lmiomixer: a strip panicked");
+            panic!("compositor: a strip panicked");
         }
     }
 }
@@ -176,7 +176,7 @@ fn worker(shared: &Shared) {
                 take_tasks(shared, tasks, job)
             }));
             if result.is_err() {
-                tracing::error!("lmiomixer: a strip panicked");
+                tracing::error!("compositor: a strip panicked");
                 lock(&shared.state).panicked = true;
             }
         }
@@ -224,7 +224,7 @@ mod tests {
                 pool.run(64, &|_| {
                     let worker = std::thread::current()
                         .name()
-                        .is_some_and(|n| n.starts_with("lmiomixer-"));
+                        .is_some_and(|n| n.starts_with("compositor-"));
                     if worker == panic_on_worker {
                         panic!("strip");
                     }

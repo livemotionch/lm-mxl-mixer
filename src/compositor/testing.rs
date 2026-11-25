@@ -386,7 +386,7 @@ pub fn draw_one(
 
 /// Milliseconds per layer, single-threaded, for each source format:
 /// `source` → `target` on a 1080p NV12 canvas (BGRA with
-/// `LMIO_BENCH_CANVAS=bgra`). Prints a table.
+/// `MIXER_BENCH_CANVAS=bgra`). Prints a table.
 pub fn bench(
     source: (usize, usize),
     target: (usize, usize),
@@ -399,8 +399,8 @@ pub fn bench(
             continue;
         }
         let src = OwnedSource::new(format, source.0, source.1, 1);
-        // LMIO_BENCH_CANVAS=bgra: the transparent canvas.
-        let canvas_format = if std::env::var("LMIO_BENCH_CANVAS").as_deref() == Ok("bgra") {
+        // MIXER_BENCH_CANVAS=bgra: the transparent canvas.
+        let canvas_format = if std::env::var("MIXER_BENCH_CANVAS").as_deref() == Ok("bgra") {
             CanvasFormat::Bgra
         } else {
             CanvasFormat::Nv12

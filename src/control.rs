@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::engine::scene::{self, KeyerConfig};
-use crate::lmiomixer::config::parse_color;
+use crate::compositor::config::parse_color;
 use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
 use crate::vision::transition::{Direction, TransitionKind, WipeParams};
 

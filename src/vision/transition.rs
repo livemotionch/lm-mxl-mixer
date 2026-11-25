@@ -1,7 +1,6 @@
 //! Transition maths: what the programme shows at a given progress.
 //!
-//! From lm-io-server `src/processors/production/transition.rs` (branch
-//! `t3/production-mixer`, 684415c). Here wipes have patterns, a soft edge
+//! Wipes have patterns, a soft edge
 //! and a direction ([`WipeParams`]): hard wipes of a rectangular pattern are
 //! clip rectangles (copies only), the others a mask per pixel.
 //!
@@ -16,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::lmiomixer::render10::{WipeMask, WipePattern};
+use crate::compositor::render10::{WipeMask, WipePattern};
 
 /// How the programme changes from one input to the next.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

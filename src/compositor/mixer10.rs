@@ -1,12 +1,11 @@
-//! The 10-bit mixer: a list of layers in, a v210 frame out. What
-//! lmiomixer's GStreamer element does per output frame (layout → plan →
-//! tables → draw), without GStreamer: the caller hands the current frame of
+//! The 10-bit mixer: a list of layers in, a v210 frame out. Per output
+//! frame: layout → plan → tables → draw; the caller hands the current frame of
 //! each layer's source.
 //!
 //! Tables are kept per layer slot and reused while the source size, crop
 //! and picture size stay (a box being moved keeps them). Drawing is on one
 //! thread while that takes under 70% of the frame interval, in parallel
-//! strips only to keep up ([`Threading`], as in lmiomixer).
+//! strips only to keep up ([`Threading`]).
 
 use std::time::Instant;
 
@@ -22,8 +21,7 @@ use super::render10::{
 pub struct Layer10<'a> {
     /// The source's current frame; `None` with `fill`, or nothing to show
     pub source: Option<Source10<'a>>,
-    /// Box, crop, fit, opacity and border (canvas fractions, like
-    /// lmiomixer's composition layers)
+    /// Box, crop, fit, opacity and border (canvas fractions)
     pub layer: CompositionLayer,
     /// A solid colour (ARGB) over the box instead of a source
     pub fill: Option<u32>,
@@ -75,7 +73,7 @@ impl<'a> Layer10<'a> {
     }
 }
 
-/// When to draw in parallel strips (lmiomixer's `element.rs`): on one
+/// When to draw in parallel strips: on one
 /// thread while a frame takes under 70% of the interval; in parallel after
 /// 3 slower frames in a row; back to one thread when a probe frame (every
 /// 250th) takes under 50%.
@@ -131,7 +129,7 @@ pub struct Mixer10 {
     pub threading: Threading,
     /// Always draw on one thread (`Some(false)`) or in strips (`Some(true)`)
     pub force_parallel: Option<bool>,
-    /// Decimate strong vertical downscales (`None`: `LMIO_MIXER_DECIMATE`,
+    /// Decimate strong vertical downscales (`None`: `MIXER_DECIMATE`,
     /// on by default)
     pub decimate: Option<bool>,
 }

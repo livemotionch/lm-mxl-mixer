@@ -855,8 +855,7 @@ fn colours_are_exact() {
 
 
 
-/// `src`'s planes and strides as they are. (In lm-io-server this repacks
-/// with GStreamer's plane layout; this repository has no GStreamer.)
+/// `src`'s planes and strides as they are.
 fn tight(src: &OwnedSource) -> (Vec<Vec<u8>>, [usize; 3]) {
     let mut planes: Vec<Vec<u8>> = src.planes.iter().cloned().collect();
     planes.resize(3, Vec::new());

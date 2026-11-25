@@ -2,12 +2,10 @@
 //! (T-bar) transitions, upstream keyers that a transition can take along
 //! (ties), downstream keyers and fade to black.
 //!
-//! The core (ramps over whole frames, fades, auto, T-bar, cut, FTB) is
-//! lm-io-server's vision mixer (`src/processors/production/vision.rs`,
-//! branch `t3/production-mixer`, 684415c) with its tests. New here: the
-//! next transition's elements (background and tied upstream keyers, as on
-//! a broadcast switcher), downstream keyers apart from upstream ones, the
-//! clean feed (the programme without DSKs and FTB), wipe patterns.
+//! Ramps run over whole frames (fades, auto, T-bar, cut, FTB). The next
+//! transition's elements are chosen as on a broadcast switcher (background
+//! and tied upstream keyers); downstream keyers are separate from upstream
+//! ones; the clean feed is the programme without DSKs and FTB.
 //!
 //! Time is the output frame's TAI time in nanoseconds: the engine calls
 //! [`Me::frame`] once per output frame, and everything that moves is a

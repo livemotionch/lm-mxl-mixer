@@ -90,7 +90,7 @@ fn read_canvas(bytes: &[u8], width: usize, height: usize) -> Vec<Vec<u16>> {
 }
 
 /// Float weights of output `j` of `[a, b)` → `n` (the tables' definition,
-/// without quantization; from lmiomixer's tests).
+/// without quantization).
 fn ref_weights(a: f64, b: f64, n: usize, limit: usize, j: usize) -> Vec<(usize, f64)> {
     let s = (b - a) / n as f64;
     let last = limit as i64 - 1;
@@ -285,7 +285,7 @@ fn reference(
             }
             (picture, fitted)
         };
-        // Border, as lmiomixer draws it (around the snapped picture).
+        // Border, as the renderer draws it (around the snapped picture).
         if !l.layer.border.is_none() {
             let argb = l.layer.border.argb();
             let c = argb_to_ycbcr10(argb);
@@ -544,8 +544,7 @@ fn box_downscales_match_the_reference() {
 }
 
 /// Decimated downscales (7.5:1 and more): the same picture as the reference
-/// drawn from the rows read (every n-th, from the middle of each block), as
-/// lmiomixer's planar test does.
+/// drawn from the rows read (every n-th, from the middle of each block).
 #[test]
 fn decimated_downscales_read_every_nth_row() {
     use super::render::vertical_step;

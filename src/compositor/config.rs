@@ -1,7 +1,4 @@
-//! The parts of lm-io-server's composition config (`src/processors/compositor/
-//! config.rs` and `pipeline.rs`, branch `t3/production-mixer`) that the mixer
-//! uses: rectangles, layers, crop, borders, fit. Copied without the
-//! composition config itself and the legacy pixel layout.
+//! Layout types the compositor uses: rectangles, layers, crop, borders, fit.
 
 use serde::{Deserialize, Serialize};
 

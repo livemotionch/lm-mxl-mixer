@@ -1,8 +1,7 @@
 //! Browser previews: one low-rate H.264 mosaic over RTSP to MediaMTX,
 //! played in the UI over WebRTC (WHEP), as the other mxl-stack functions do.
 //!
-//! The mosaic is drawn by lmiomixer's 8-bit engine (the one lm-io-server
-//! uses for its compositions): PVW and PGM side by side on top, the sources
+//! The mosaic is drawn by the compositor's 8-bit engine: PVW and PGM side by side on top, the sources
 //! in tiles below, read straight from the v210 grains of the frame (area
 //! filter, into I420). The UI crops each picture out of the one stream. An
 //! `ffmpeg` child encodes it (x264, ultrafast, zerolatency) and publishes it
@@ -21,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::lmiomixer::color::{argb_to, Model, BT709};
-use crate::lmiomixer::config::PixelRect;
-use crate::lmiomixer::formats::SrcFormat;
-use crate::lmiomixer::layout::{Item, Plan};
-use crate::lmiomixer::render::{render, CacheMode, Canvas, CanvasFormat, Frame, LayerInput, LayerKey, Prepared, SourceFrame};
-use crate::lmiomixer::v210;
+use crate::compositor::color::{argb_to, Model, BT709};
+use crate::compositor::config::PixelRect;
+use crate::compositor::formats::SrcFormat;
+use crate::compositor::layout::{Item, Plan};
+use crate::compositor::render::{render, CacheMode, Canvas, CanvasFormat, Frame, LayerInput, LayerKey, Prepared, SourceFrame};
+use crate::compositor::v210;
 
 /// Where each picture is in the mosaic (pixels), for the UI.
 #[derive(Debug, Clone, Serialize)]
@@ -129,11 +128,11 @@ impl Tap {
         if data.len() < stride * height {
             return;
         }
-        // Thumbnails of 7.5:1 and more read every n-th row (lmiomixer's
-        // decimation): a view of the frame with a longer stride, starting
+        // Thumbnails of 7.5:1 and more read every n-th row
+        // (decimation): a view of the frame with a longer stride, starting
         // in the middle of the first block of rows.
-        let vstep = if crate::lmiomixer::render10::decimate() {
-            crate::lmiomixer::render::vertical_step(height as f64 / t.h.max(1) as f64)
+        let vstep = if crate::compositor::render10::decimate() {
+            crate::compositor::render::vertical_step(height as f64 / t.h.max(1) as f64)
         } else {
             1
         };

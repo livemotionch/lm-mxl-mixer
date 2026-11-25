@@ -4,7 +4,7 @@
 //! ```sh
 //! cargo run --release --example bench10            # all scenarios
 //! cargo run --release --example bench10 -- 500 mix # 500 frames, only "mix"
-//! LMIO_MIXER_SIMD=none cargo run --release --example bench10   # no AVX2
+//! MIXER_SIMD=none cargo run --release --example bench10   # no AVX2
 //! ```
 //!
 //! "native vs unpacked": a mix of two frames done on the v210 words in
@@ -14,12 +14,12 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use lm_mxl_mixer::lmiomixer::config::{BorderPosition, CompositionLayer, LayerBorder, LayerFit};
-use lm_mxl_mixer::lmiomixer::kernels10::{self, KeyShape, BLACK10};
-use lm_mxl_mixer::lmiomixer::mixer10::{Layer10, Mixer10};
-use lm_mxl_mixer::lmiomixer::pool::StripPool;
-use lm_mxl_mixer::lmiomixer::render10::{Keying, Source10, WipeMask, WipePattern};
-use lm_mxl_mixer::lmiomixer::{kernels, v210};
+use lm_mxl_mixer::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerFit};
+use lm_mxl_mixer::compositor::kernels10::{self, KeyShape, BLACK10};
+use lm_mxl_mixer::compositor::mixer10::{Layer10, Mixer10};
+use lm_mxl_mixer::compositor::pool::StripPool;
+use lm_mxl_mixer::compositor::render10::{Keying, Source10, WipeMask, WipePattern};
+use lm_mxl_mixer::compositor::{kernels, v210};
 
 const W: usize = 1920;
 const H: usize = 1080;
@@ -194,7 +194,7 @@ fn main() {
     scene("mix", &[full_a.clone(), full_b.clone().opacity(0.5)], false);
     scene("dip", &[full_a.clone(), Layer10::color(0xFF00_0000, 0.4)], false);
     let mut wipe = full_b.clone();
-    wipe.clip = Some(lm_mxl_mixer::lmiomixer::config::PixelRect { x: 0, y: 0, width: 701, height: H as i32 });
+    wipe.clip = Some(lm_mxl_mixer::compositor::config::PixelRect { x: 0, y: 0, width: 701, height: H as i32 });
     scene("wipe hard (clip)", &[full_a.clone(), wipe], false);
     let mut iris = full_b.clone();
     iris.mask = Some(WipeMask {
@@ -259,7 +259,7 @@ fn main() {
         .collect();
     scene("quad split (4 × 1:2)", &quad, false);
     scene("quad split (4 × 1:2)", &quad, true);
-    // The preview mosaic (lmiomixer's 8-bit engine): PVW, PGM and two source
+    // The preview mosaic (the 8-bit engine): PVW, PGM and two source
     // tiles from 1080p v210 into the 1280×720 I420 mosaic, per preview frame.
     if want("preview") {
         for n in [8usize, 16] {

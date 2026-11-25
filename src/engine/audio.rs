@@ -1,5 +1,5 @@
 //! Programme audio: audio follows video (the audio of each source, weighted
-//! by how much of it the programme shows, with lm-io-server's equal-power
+//! by how much of it the programme shows, with equal-power
 //! curves through transitions and a dip through silence), or one input
 //! passed through untouched. A full audio mixer is mxl-audio-mixer's job.
 //!
