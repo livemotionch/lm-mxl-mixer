@@ -582,6 +582,7 @@ impl Control {
                     "transition_progress": me.transition_progress(),
                     "auto_running": me.auto_running(),
                     "tbar": me.tbar_position(),
+                    "tbar_rest": me.tbar_rest_position(),
                     "background": me.next_background,
                     "ties": me.ties,
                     "ftb": {"on": me.ftb_on(), "level": me.ftb_level(), "rate_ms": me.ftb_ms},

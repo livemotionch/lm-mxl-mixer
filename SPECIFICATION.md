@@ -164,7 +164,7 @@ during a transition).
 
 | Method, path | Body | What |
 | --- | --- | --- |
-| `GET /state` (`/console`) | | Sources with tally, MEs (buses, transition, T-bar, keyers, DSKs, FTB), engine numbers, inputs, preview, audio |
+| `GET /state` (`/console`) | | Sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), engine numbers, inputs, preview, audio |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
 | `POST /mixer/preview` | `{me, source}` | Preview bus (`source`: an id or `black`) |
 | `POST /mixer/program` | `{me, source}` | Programme bus (a cut from the programme bus) |

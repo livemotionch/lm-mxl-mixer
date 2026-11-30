@@ -298,6 +298,13 @@ impl Me {
         self.tbar_position
     }
 
+    /// Where the T-bar lever rests: 1 (the far end) after a transition the
+    /// lever completed, else 0. A held transition's progress is measured from
+    /// there.
+    pub fn tbar_rest_position(&self) -> f64 {
+        self.tbar_rest()
+    }
+
     pub fn ftb_on(&self) -> bool {
         self.ftb.on
     }
@@ -806,6 +813,7 @@ mod tests {
         m.set_tbar(1.0).unwrap();
         assert_eq!((m.program(), m.preview()), (Some(1), Some(0)));
         assert_eq!(m.transition_progress(), None);
+        assert_eq!(m.tbar_rest_position(), 1.0);
         m.set_tbar(0.75).unwrap();
         let f = m.frame(Some(0));
         assert_eq!(inputs(&f.program), vec![(1, 1.0), (0, 0.25)]);
@@ -814,6 +822,7 @@ mod tests {
         m.set_tbar(0.0).unwrap();
         assert_eq!((m.program(), m.preview()), (Some(0), Some(1)));
         assert_eq!(m.tbar_position(), 0.0);
+        assert_eq!(m.tbar_rest_position(), 0.0);
     }
 
     #[test]
