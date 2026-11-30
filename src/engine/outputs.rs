@@ -80,7 +80,7 @@ impl Outputs {
         let mut list = Vec::new();
         for (key, me, kind, label, description) in plan(config) {
             let id = flow_id(&config.seed, &key);
-            let def = flowdef::video(id, &label, &description, &config.nmos_label, &config.format, false);
+            let def = flowdef::video(id, &label, &description, flowdef::group_role(&label).0, &config.format, false);
             let (writer, created) = instance
                 .writer(&def)
                 .map_err(|e| format!("output flow {key} ({id}): {e}"))?;

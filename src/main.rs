@@ -133,7 +133,7 @@ async fn run(config: Config) -> ExitCode {
         config.inputs,
         &config.seed,
         &format!("{} PGM Audio", config.label),
-        &config.nmos_label,
+        &format!("{} PGM", config.label),
     ) {
         Ok(a) => a,
         Err(e) => return abort(&config, EX_CONFIG, format!("MXL audio output: {e}")),

@@ -62,6 +62,19 @@ impl VideoFormat {
     }
 }
 
+/// Group and role of a label: "VM PGM Video" → ("VM PGM", "Video"), the same
+/// for " Audio" and " Data"; another label is its own group, role "Main".
+pub fn group_role(label: &str) -> (&str, &str) {
+    for role in ["Video", "Audio", "Data"] {
+        if let Some(g) = label.strip_suffix(role).and_then(|g| g.strip_suffix(' ')) {
+            if !g.is_empty() {
+                return (g, role);
+            }
+        }
+    }
+    (label, "Main")
+}
+
 /// The grouphint tag value of a flow of this instance.
 pub fn grouphint(group: &str, role: &str) -> Value {
     json!({ "urn:x-nmos:tag:grouphint/v1.0": [format!("{group}:{role}")] })
@@ -178,6 +191,14 @@ mod tests {
         assert_eq!(f.name(), "720p59.94");
         assert!(VideoFormat::parse("1080i50").is_err());
         assert!(VideoFormat::parse("576p25").is_err());
+    }
+
+    #[test]
+    fn group_roles() {
+        assert_eq!(group_role("VM PGM Video"), ("VM PGM", "Video"));
+        assert_eq!(group_role("VM In 3 Audio"), ("VM In 3", "Audio"));
+        assert_eq!(group_role("Video"), ("Video", "Main"));
+        assert_eq!(group_role("VM Key 1"), ("VM Key 1", "Main"));
     }
 
     #[test]

@@ -198,7 +198,9 @@ keyer settings, the TSL receivers. Keyers come back off air.
 ### 3.3 NMOS
 
 mxl-nmos (IS-04 v1.3 Node API, IS-05 v1.2, BCP-007-03) on `NMOS_PORT`: one
-Device, the receivers of §1.3, a Source, Flow and Sender per output. Settings
+Device, the receivers of §1.3, a Source, Flow and Sender per output. BCP-002-01
+group hints from the labels: `VM PGM:Video` and `VM PGM:Audio`, `VM PVW:Video`,
+`VM In 1:Video` and `VM In 1:Audio`, … (one group per output and per input). Settings
 from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
 
 ## 4. Process

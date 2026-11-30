@@ -28,6 +28,16 @@ pub fn receiver_keys(config: &Config) -> Vec<String> {
         .collect()
 }
 
+
+/// BCP-002-01 group hint `<group>:<role>` from a label: "VM PGM Video" is
+/// role Video of group "VM PGM", so a video and its audio ("VM In 1 Video",
+/// "VM In 1 Audio") are one group and every output or input its own (the
+/// stacks group senders and receivers by it).
+fn hint(tags: &mut mxl_nmos::Tags, label: &str) {
+    let (group, role) = crate::mxlio::flowdef::group_role(label);
+    mxl_nmos::add_group_hint(tags, group, role);
+}
+
 fn receiver(config: &Config, key: &str, label: String, key_input: bool) -> Receiver {
     let types = vec![media_types::VIDEO_V210.to_string(), media_types::VIDEO_V210A.to_string()];
     let mut r = Receiver::mxl(key, DEVICE, Format::Video, types.clone());
@@ -46,7 +56,7 @@ fn receiver(config: &Config, key: &str, label: String, key_input: bool) -> Recei
         })],
         version: None,
     };
-    mxl_nmos::add_group_hint(&mut r.tags, &config.nmos_label, &label);
+    hint(&mut r.tags, &label);
     r
 }
 
@@ -136,7 +146,7 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
             })],
             version: None,
         };
-        mxl_nmos::add_group_hint(&mut r.tags, &config.nmos_label, &label);
+        hint(&mut r.tags, &label);
         node.insert_receiver(r).map_err(err)?;
     }
     if config.audio != crate::config::AudioMode::Off {
@@ -148,18 +158,18 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
             .collect();
         let mut source = Source::audio(key, DEVICE, channels);
         source.label = label.clone();
-        mxl_nmos::add_group_hint(&mut source.tags, &config.nmos_label, &label);
+        hint(&mut source.tags, &label);
         node.insert_source(source).map_err(err)?;
         let mut flow = Flow::audio(key, key, DEVICE, media_types::AUDIO_FLOAT32, Rational::new(48_000, 1), Some(32));
         flow.label = label.clone();
-        mxl_nmos::add_group_hint(&mut flow.tags, &config.nmos_label, &label);
+        hint(&mut flow.tags, &label);
         node.insert_flow(flow).map_err(err)?;
         let mut sender = Sender::mxl(key, key, DEVICE);
         sender.label = label.clone();
         sender.description = "Programme audio of ME 1 (audio follows video, or passed through)".into();
         sender.mxl_domain_id = Some(config.output_domain_id);
         sender.mxl_flow_id = Some(flow_id);
-        mxl_nmos::add_group_hint(&mut sender.tags, &config.nmos_label, &label);
+        hint(&mut sender.tags, &label);
         node.insert_sender(sender).map_err(err)?;
         node.set_staged(
             Role::Sender,
@@ -191,7 +201,7 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
         source.label = label.clone();
         source.description = description.clone();
         source.grain_rate = Some(Rational::new(f.rate_n, f.rate_d));
-        mxl_nmos::add_group_hint(&mut source.tags, &config.nmos_label, &label);
+        hint(&mut source.tags, &label);
         node.insert_source(source).map_err(err)?;
         let mut flow = Flow::video(
             &key,
@@ -205,14 +215,14 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
         );
         flow.label = label.clone();
         flow.description = description.clone();
-        mxl_nmos::add_group_hint(&mut flow.tags, &config.nmos_label, &label);
+        hint(&mut flow.tags, &label);
         node.insert_flow(flow).map_err(err)?;
         let mut sender = Sender::mxl(&key, &key, DEVICE);
         sender.label = label.clone();
         sender.description = description;
         sender.mxl_domain_id = Some(config.output_domain_id);
         sender.mxl_flow_id = Some(flow_id);
-        mxl_nmos::add_group_hint(&mut sender.tags, &config.nmos_label, &label);
+        hint(&mut sender.tags, &label);
         node.insert_sender(sender).map_err(err)?;
         // Senders are always active: the flow is written all the time.
         node.set_staged(
