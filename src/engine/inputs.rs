@@ -112,6 +112,18 @@ impl Instances {
         self.map.insert(domain.to_path_buf(), i.clone());
         Ok(i)
     }
+
+    /// Stop handing out `instance` for its domain: the next `get` makes a
+    /// new one. An MXL instance keeps one reader per flow id while anything
+    /// holds it (a held grain does), so a flow its writer re-created would
+    /// otherwise be opened again as the same invalid reader. Readers of the
+    /// old instance keep it alive until they are dropped.
+    pub fn evict(&mut self, instance: &Arc<Instance>) {
+        if self.map.get(&instance.domain).is_some_and(|i| Arc::ptr_eq(i, instance)) {
+            tracing::info!("MXL domain {}: a new instance for re-created flows", instance.domain.display());
+            self.map.remove(&instance.domain);
+        }
+    }
 }
 
 const RETRY_NS: u64 = 1_000_000_000;
@@ -235,7 +247,7 @@ impl VideoInput {
 
     /// Once a second: a flow re-created by its writer (new inode) is opened
     /// again.
-    fn check(&mut self, now: u64) {
+    fn check(&mut self, instances: &mut Instances, now: u64) {
         if now < self.checked_at + CHECK_NS {
             return;
         }
@@ -244,6 +256,7 @@ impl VideoInput {
             let inode = mxlio::flow_inode(&route.domain, route.flow);
             if inode != o.inode {
                 tracing::info!("{}: the flow was re-created; opening it again", self.name);
+                instances.evict(o.reader.instance());
                 self.retire();
                 self.retry_at = 0;
             }
@@ -265,7 +278,7 @@ impl VideoInput {
         hold_max_ns: u64,
     ) -> Option<InputFrame> {
         self.route.as_ref()?;
-        self.check(now);
+        self.check(instances, now);
         if self.open.is_none() {
             self.try_open(api, instances, now);
         }
@@ -303,10 +316,18 @@ impl VideoInput {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("{}: {e}; opening the flow again", self.name);
+                    // Opened again on a new instance (the old one would hand
+                    // back the same reader), at most once per RETRY_NS: a
+                    // reader that fails right after opening is not retried
+                    // every frame.
+                    if self.error.as_deref() != Some(e.to_string().as_str()) {
+                        tracing::warn!("{}: {e}; opening the flow again", self.name);
+                    }
+                    if e == MxlError::FlowInvalid {
+                        instances.evict(o.reader.instance());
+                    }
                     self.error = Some(e.to_string());
                     self.retire();
-                    self.retry_at = 0;
                 }
             }
         }
@@ -351,7 +372,7 @@ impl VideoInput {
         if self.route.is_none() || now < self.checked_at + CHECK_NS {
             return;
         }
-        self.check(now);
+        self.check(instances, now);
         if self.open.is_none() {
             self.try_open(api, instances, now);
         }

@@ -193,6 +193,9 @@ impl AudioPath {
                     a.gaps += 1;
                 }
                 Err(e) => {
+                    if e == mxlio::MxlError::FlowInvalid {
+                        instances.evict(r.instance());
+                    }
                     a.error = Some(e.to_string());
                     a.reader = None;
                 }

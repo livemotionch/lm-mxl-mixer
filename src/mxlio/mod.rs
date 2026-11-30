@@ -259,6 +259,13 @@ pub struct VideoReader {
 unsafe impl Send for VideoReader {}
 
 impl VideoReader {
+    /// The instance the reader came from.
+    pub fn instance(&self) -> &Arc<Instance> {
+        &self.instance
+    }
+}
+
+impl VideoReader {
     /// The head index (the newest grain written).
     pub fn head(&self) -> Result<u64, MxlError> {
         let mut info: FlowRuntimeInfo = unsafe { std::mem::zeroed() };
@@ -417,6 +424,11 @@ pub struct AudioReader {
 unsafe impl Send for AudioReader {}
 
 impl AudioReader {
+    /// The instance the reader came from.
+    pub fn instance(&self) -> &Arc<Instance> {
+        &self.instance
+    }
+
     pub fn head(&self) -> Result<u64, MxlError> {
         let mut info: FlowRuntimeInfo = unsafe { std::mem::zeroed() };
         check(unsafe { self.instance.api.flow_reader_get_runtime_info(self.raw, &mut info) })?;
