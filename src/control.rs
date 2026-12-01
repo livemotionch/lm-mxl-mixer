@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::engine::scene::{self, KeyerConfig};
+use crate::engine::supersource::{self, SsFrame, SsRuntime, SuperSourceConfig};
 use crate::compositor::config::parse_color;
 use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
 use crate::vision::transition::{Direction, TransitionKind, WipeParams};
@@ -24,6 +25,8 @@ pub enum SourceKind {
     Key(usize),
     /// The programme of ME `index` (0-based; ME 2 is 1)
     Me(usize),
+    /// SuperSource `index` (0-based)
+    SuperSource(usize),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +141,7 @@ pub struct MeSettings {
 pub struct Saved {
     pub labels: BTreeMap<String, String>,
     pub mes: Vec<MeSettings>,
+    pub super_sources: Vec<SuperSourceConfig>,
     pub tally_targets: Vec<String>,
 }
 
@@ -163,6 +167,8 @@ pub struct Control {
     pub settings: Vec<MeSettings>,
     pub tally: Vec<Tally>,
     pub tally_targets: Vec<String>,
+    pub super_sources: Vec<SuperSourceConfig>,
+    ss_runtime: Vec<SsRuntime>,
     /// Bumped on every change (the UI's WebSocket pushes then)
     pub revision: u64,
 }
@@ -189,6 +195,13 @@ impl Control {
                 id: format!("me-{}", m + 1),
                 label: format!("ME {}", m + 1),
                 kind: SourceKind::Me(m),
+            });
+        }
+        for j in 0..config.super_sources {
+            sources.push(SourceDef {
+                id: format!("ssrc-{}", j + 1),
+                label: if config.super_sources == 1 { "SuperSource".into() } else { format!("SuperSource {}", j + 1) },
+                kind: SourceKind::SuperSource(j),
             });
         }
         let n = sources.len();
@@ -225,6 +238,8 @@ impl Control {
             mes,
             settings,
             tally_targets: config.tsl_targets.clone(),
+            ss_runtime: (0..config.super_sources).map(|_| SsRuntime::new(&SuperSourceConfig::default())).collect(),
+            super_sources: (0..config.super_sources).map(|_| SuperSourceConfig::default()).collect(),
             revision: 1,
         }
     }
@@ -410,6 +425,67 @@ impl Control {
         Ok(())
     }
 
+    /// A SuperSource by id (`ssrc-<n>`) or 1-based number: its index.
+    pub fn super_source_index(&self, id: &str) -> Result<usize, CommandError> {
+        let n: Option<usize> = id.strip_prefix("ssrc-").unwrap_or(id).parse().ok();
+        match n {
+            Some(n) if n >= 1 && n <= self.super_sources.len() => Ok(n - 1),
+            _ => Err(CommandError::not_found(format!("no SuperSource {id:?}"))),
+        }
+    }
+
+    /// A source a SuperSource may show: an input or a key input.
+    fn ss_source(&self, field: &str, id: &Option<String>) -> CmdResult {
+        let Some(id) = id.as_deref() else { return Ok(()) };
+        let i = self
+            .source_index(id)
+            .ok_or_else(|| CommandError::not_found(format!("{field}: no source {id:?}")))?;
+        match self.sources[i].kind {
+            SourceKind::Input(_) | SourceKind::Key(_) => Ok(()),
+            _ => Err(CommandError::bad(format!("{field}: a SuperSource shows inputs and key inputs, not {id:?}"))),
+        }
+    }
+
+    /// Replace a SuperSource's settings (index 0-based). Its boxes move to
+    /// their new places over its rate.
+    pub fn set_super_source(&mut self, j: usize, mut cfg: SuperSourceConfig) -> CmdResult {
+        if j >= self.super_sources.len() {
+            return Err(CommandError::not_found(format!("no SuperSource {}", j + 1)));
+        }
+        if cfg.boxes.len() > supersource::BOXES {
+            return Err(CommandError::bad(format!("boxes: at most {}", supersource::BOXES)));
+        }
+        cfg.boxes.resize_with(supersource::BOXES, Default::default);
+        if parse_color(&cfg.background).is_none() {
+            return Err(CommandError::bad("background: expected #RRGGBB"));
+        }
+        if cfg.rate_ms > 10_000 {
+            return Err(CommandError::bad("rate_ms: at most 10000"));
+        }
+        self.ss_source("art.source", &cfg.art.source)?;
+        for (i, b) in cfg.boxes.iter().enumerate() {
+            let n = i + 1;
+            self.ss_source(&format!("boxes[{n}].source"), &b.source)?;
+            if parse_color(&b.border.color).is_none() {
+                return Err(CommandError::bad(format!("box {n} border.color: expected #RRGGBB")));
+            }
+            if b.border.width > 64 {
+                return Err(CommandError::bad(format!("box {n} border.width: at most 64")));
+            }
+            let c = &b.crop;
+            if c.left + c.right >= 1.0 || c.top + c.bottom >= 1.0 || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0) {
+                return Err(CommandError::bad(format!("box {n} crop: fractions, left + right and top + bottom below 1")));
+            }
+            if ![b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()) || b.w <= 0.0 || b.h <= 0.0 || b.w > 2.0 || b.h > 2.0 {
+                return Err(CommandError::bad(format!("box {n}: x, y, w, h are canvas fractions, w and h 0–2")));
+            }
+        }
+        self.ss_runtime[j].changed(&cfg);
+        self.super_sources[j] = cfg;
+        self.changed();
+        Ok(())
+    }
+
     pub fn set_label(&mut self, source: &str, label: &str) -> CmdResult {
         let i = self
             .source_index(source)
@@ -427,6 +503,28 @@ impl Control {
     /// programme another ME takes come first in the result's order (the
     /// last ME first); tally is updated.
     pub fn frame(&mut self, time: u64) -> Vec<MeOut> {
+        self.frame_all(time).0
+    }
+
+    /// [`Control::frame`] and the SuperSources of the frame.
+    pub fn frame_all(&mut self, time: u64) -> (Vec<MeOut>, Vec<SsFrame>) {
+        let mut ss = Vec::with_capacity(self.super_sources.len());
+        let mut moved = false;
+        for (j, cfg) in self.super_sources.iter().enumerate() {
+            let was = self.ss_runtime[j].moving.is_some();
+            let moving = self.ss_runtime[j].advance(cfg, time);
+            moved |= was != moving;
+            let idx = |s: &Option<String>| s.as_deref().and_then(|s| self.source_index(s));
+            ss.push(SsFrame {
+                config: cfg.clone(),
+                geometry: self.ss_runtime[j].drawn.clone(),
+                art: idx(&cfg.art.source),
+                boxes: cfg.boxes.iter().map(|b| idx(&b.source)).collect(),
+            });
+        }
+        if moved {
+            self.changed();
+        }
         let mut outs = Vec::with_capacity(self.mes.len());
         let mut changed = false;
         for m in 0..self.mes.len() {
@@ -460,9 +558,19 @@ impl Control {
             let o = &outs[m];
             let mut s = Vec::new();
             scene::sources_of(&o.frame.program, &o.keyers, &o.dsks, &mut s);
-            for i in s {
-                if let SourceKind::Me(j) = self.sources[i].kind {
-                    todo.push(j);
+            let mut k = 0;
+            while k < s.len() {
+                let i = s[k];
+                k += 1;
+                match self.sources[i].kind {
+                    SourceKind::Me(j) => todo.push(j),
+                    // What a SuperSource on air shows is on air too.
+                    SourceKind::SuperSource(j) => {
+                        if let Some(f) = ss.get(j) {
+                            f.sources(&mut s);
+                        }
+                    }
+                    _ => {}
                 }
                 if !program.contains(&i) {
                     program.push(i);
@@ -480,7 +588,7 @@ impl Control {
             self.tally = tally;
             self.changed();
         }
-        outs
+        (outs, ss)
     }
 
     /// Audio follows video: each video input's level in the programme of
@@ -523,6 +631,7 @@ impl Control {
         Saved {
             labels: self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect(),
             mes: self.settings.clone(),
+            super_sources: self.super_sources.clone(),
             tally_targets: self.tally_targets.clone(),
         }
     }
@@ -558,6 +667,13 @@ impl Control {
             self.settings[m].ftb_ms = self.mes[m].ftb_ms;
             warn("program", self.program(me, s.program.as_deref()));
             warn("preview", self.preview(me, s.preview.as_deref()));
+        }
+        for (j, cfg) in saved.super_sources.iter().enumerate().take(self.super_sources.len()) {
+            if let Err(e) = self.set_super_source(j, SuperSourceConfig { rate_ms: 0, ..cfg.clone() }) {
+                warnings.push(format!("SuperSource {}: {}", j + 1, e.message));
+            } else {
+                self.super_sources[j].rate_ms = cfg.rate_ms;
+            }
         }
         self.tally_targets = saved.tally_targets.clone();
         self.changed();
@@ -603,6 +719,11 @@ impl Control {
                 "id": s.id, "label": s.label, "kind": s.kind, "tally": t,
             })).collect::<Vec<_>>(),
             "mes": mes,
+            "super_sources": self.super_sources.iter().enumerate().map(|(j, c)| json!({
+                "id": format!("ssrc-{}", j + 1),
+                "config": c,
+                "moving": self.ss_runtime[j].moving.is_some(),
+            })).collect::<Vec<_>>(),
             "tally_targets": self.tally_targets,
         })
     }
@@ -648,7 +769,7 @@ mod tests {
     fn sources_and_buses() {
         let mut c = Control::new(&config());
         let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2"]);
+        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2", "ssrc-1"]);
         c.preview(1, Some("in-3")).unwrap();
         c.cut(1).unwrap();
         assert_eq!(c.settings[0].program.as_deref(), Some("in-3"));
@@ -669,7 +790,7 @@ mod tests {
         c.preview(1, Some("in-2")).unwrap();
         c.frame(0);
         let t: Vec<(bool, bool)> = c.tally.iter().map(|t| (t.program, t.preview)).collect();
-        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (false, false), (true, false)]);
+        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (false, false), (true, false), (false, false)]);
     }
 
     #[test]
@@ -716,5 +837,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.set_transition(1, bad).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn super_source() {
+        let mut c = Control::new(&config());
+        let mut cfg = c.super_sources[0].clone();
+        cfg.boxes[0].source = Some("in-2".into());
+        cfg.boxes[1].source = Some("in-3".into());
+        cfg.boxes[2].source = Some("in-4".into()); // disabled: not on air
+        cfg.art.source = Some("key-1".into());
+        c.set_super_source(0, cfg.clone()).unwrap();
+        // A SuperSource shows inputs and key inputs only.
+        let mut bad = cfg.clone();
+        bad.boxes[3].source = Some("me-2".into());
+        assert_eq!(c.set_super_source(0, bad).unwrap_err().status, 400);
+        let mut bad = cfg.clone();
+        bad.boxes[0].crop.left = 0.6;
+        bad.boxes[0].crop.right = 0.5;
+        assert_eq!(c.set_super_source(0, bad).unwrap_err().status, 400);
+        assert_eq!(c.super_source_index("ssrc-2").unwrap_err().status, 404);
+        // On air: its boxes and art are on air too.
+        c.program(1, Some("ssrc-1")).unwrap();
+        c.frame(0);
+        let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
+        assert_eq!(on, vec!["in-2", "in-3", "key-1", "ssrc-1"]);
+        // Saved and restored.
+        let saved = c.saved();
+        let mut d = Control::new(&config());
+        assert!(d.apply(&saved).is_empty());
+        assert_eq!(d.super_sources[0], cfg);
     }
 }

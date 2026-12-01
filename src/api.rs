@@ -204,6 +204,9 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/keyers/{id}", patch(keyer_patch))
         .route("/api/v1/keyers/{id}/auto", post(keyer_auto))
         .route("/api/v1/keyers/{id}/cut", post(keyer_cut))
+        .route("/api/v1/supersources", get(super_sources))
+        .route("/api/v1/supersources/{id}", patch(super_source_patch))
+        .route("/api/v1/supersources/{id}/boxes/{n}", patch(super_source_box))
         .route("/api/v1/tally", get(tally))
         .route("/api/v1/tally/receivers", put(tally_receivers))
         .route("/api/v1/config", get(config))
@@ -475,6 +478,37 @@ async fn keyer_cut(State(app): State<App>, Path(id): Path<String>, b: Option<Jso
     command(&app, |c| c.key_onair(me, k, dsk, on, true))
 }
 
+async fn super_sources(State(app): State<App>) -> Json<Value> {
+    Json(app.shared.control().snapshot()["super_sources"].clone())
+}
+
+/// Patch a SuperSource (`ssrc-<n>`): the fields given are merged in;
+/// `boxes`, when given, is the whole list (patch one box with
+/// `/boxes/{n}`).
+async fn super_source_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+    let (j, current) = {
+        let c = app.shared.control();
+        let j = c.super_source_index(&id)?;
+        (j, c.super_sources[j].clone())
+    };
+    let cfg = merge(&current, patch)?;
+    command(&app, |c| c.set_super_source(j, cfg))
+}
+
+/// Patch one box of a SuperSource (1-based).
+async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, usize)>, Json(patch): Json<Value>) -> ApiResult {
+    let (j, mut cfg) = {
+        let c = app.shared.control();
+        let j = c.super_source_index(&id)?;
+        (j, c.super_sources[j].clone())
+    };
+    if n == 0 || n > cfg.boxes.len() {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no box {n}")));
+    }
+    cfg.boxes[n - 1] = merge(&cfg.boxes[n - 1], patch)?;
+    command(&app, |c| c.set_super_source(j, cfg))
+}
+
 async fn tally(State(app): State<App>) -> Json<Value> {
     let c = app.shared.control();
     Json(json!(c
@@ -514,7 +548,7 @@ async fn config(State(app): State<App>) -> Json<Value> {
         "version": VERSION,
         "format": c.format, "format_name": c.format.name(),
         "inputs": c.inputs, "key_inputs": c.key_inputs, "mes": c.mes,
-        "keyers_per_me": c.keyers_per_me, "dsks": c.dsks,
+        "keyers_per_me": c.keyers_per_me, "dsks": c.dsks, "super_sources": c.super_sources,
         "clean_feed": c.clean_feed, "me_outputs": c.me_outputs,
         "audio": c.audio, "threads": c.threads,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),

@@ -29,6 +29,8 @@ pub struct Config {
     pub mes: usize,
     pub keyers_per_me: usize,
     pub dsks: usize,
+    /// SuperSources (`ssrc-<n>`)
+    pub super_sources: usize,
     pub clean_feed: bool,
     pub me_outputs: bool,
     /// Prefix of every NMOS label of this instance
@@ -125,6 +127,7 @@ impl Config {
             mes: ranged("MIXER_MES", 1, 1, 4)?,
             keyers_per_me: ranged("MIXER_KEYERS_PER_ME", 2, 0, 4)?,
             dsks: ranged("MIXER_DSKS", 2, 0, 4)?,
+            super_sources: ranged("MIXER_SUPERSOURCES", 1, 0, 2)?,
             clean_feed: boolean("MIXER_CLEAN_FEED", true)?,
             me_outputs: boolean("MIXER_ME_OUTPUTS", true)?,
             nmos_label: var("NMOS_LABEL").unwrap_or_else(|| "Vision mixer".into()),

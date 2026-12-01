@@ -116,6 +116,29 @@ background, under the DSKs. Downstream keyers (`MIXER_DSKS`, 0–4,
 Keys are straight (not premultiplied), as MXL's v210a defines them; a
 chroma sample takes the mean level of its two pixels.
 
+### 2.3a SuperSource
+
+`MIXER_SUPERSOURCES` (0–2, default 1) SuperSources, sources `ssrc-<n>` after the
+ME sources, labelled `SuperSource` (`SuperSource <n>` with two). Any ME bus and any
+keyer can take one. A SuperSource is drawn (into a frame of its own, before the
+MEs) only in the frames some output shows it. Bottom up:
+
+- `background`: a colour `#RRGGBB`;
+- `art` with `place` `background`: its `source` full frame, opaque;
+- `boxes` (4; box 1 on top): each `enabled`, a `source`, the box `x`, `y`, `w`,
+  `h` (canvas fractions, w and h up to 2), `crop` (source fractions), `fit`
+  (`letterbox`: the cropped picture keeps its shape inside the box, centred;
+  `stretch`: it fills the box) and an outside `border` (`width` px ≤ 64, `color`);
+- `art` with `place` `foreground`: its `source` keyed over the boxes, `key`
+  `luma` (`clip`, `soft`, `invert`) or `linear` (the key plane of a v210a
+  source; `clip`, `gain`, `invert`).
+
+Art and box sources are inputs and key inputs (not ME programmes, not
+SuperSources). A change of the boxes' geometry (`x`, `y`, `w`, `h`, `crop`) moves
+them there over `rate_ms` (0–10000, eased in and out; 0 jumps), measured from
+the first frame after the change. A SuperSource on the programme of ME 1 puts its
+art and enabled boxes' sources on air (tally).
+
 ### 2.4 Pixels
 
 The 10-bit renderer (`src/compositor/render10.rs`):
@@ -164,7 +187,7 @@ during a transition).
 
 | Method, path | Body | What |
 | --- | --- | --- |
-| `GET /state` (`/console`) | | Sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), engine numbers, inputs, preview, audio |
+| `GET /state` (`/console`) | | Sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
 | `POST /mixer/preview` | `{me, source}` | Preview bus (`source`: an id or `black`) |
 | `POST /mixer/program` | `{me, source}` | Programme bus (a cut from the programme bus) |
@@ -179,6 +202,9 @@ during a transition).
 | `PATCH /keyers/{id}` | partial keyer settings (§2.3), `enabled` (FlowXer: on/off) | Keyer settings |
 | `POST /keyers/{id}/auto`, `/keyers/{id}/cut` | `{on?}` | Fade or cut on/off (toggle without `on`) |
 | `PATCH /sources/{id}` | `{label}` | Button and TSL label |
+| `GET /supersources` | | SuperSources: `{id, config, moving}` |
+| `PATCH /supersources/{ssrc-n}` | partial SuperSource settings (§2.3a); `boxes` whole | SuperSource settings |
+| `PATCH /supersources/{ssrc-n}/boxes/{n}` | partial box (§2.3a) | One box (1-based) |
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters, output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
@@ -192,7 +218,7 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
 shutdown): source labels, per ME the buses, transition, ties, FTB time and the
-keyer settings, the TSL receivers. Keyers come back off air.
+keyer settings, the SuperSources, the TSL receivers. Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.
 
 ### 3.3 NMOS

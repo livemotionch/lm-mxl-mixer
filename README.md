@@ -108,6 +108,7 @@ The mixer's:
 | `MIXER_MES` | `1` | MEs (1–4) |
 | `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME (0–4) |
 | `MIXER_DSKS` | `2` | Downstream keyers per ME (0–4) |
+| `MIXER_SUPERSOURCES` | `1` | SuperSources (0–2), sources `ssrc-1`, `ssrc-2` |
 | `MIXER_CLEAN_FEED` | `true` | Clean feed output of ME 1 |
 | `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2–4 |
 | `MIXER_LABEL_PREFIX` | `VM` | Prefix of every receiver and sender label |
