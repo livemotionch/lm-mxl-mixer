@@ -482,21 +482,29 @@ async fn super_sources(State(app): State<App>) -> Json<Value> {
     Json(app.shared.control().snapshot()["super_sources"].clone())
 }
 
+/// `jump: true` in a patch: the boxes go there at once (a drag), not over
+/// the rate.
+fn take_jump(patch: &mut Value) -> bool {
+    patch.as_object_mut().and_then(|o| o.remove("jump")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 /// Patch a SuperSource (`ssrc-<n>`): the fields given are merged in;
 /// `boxes`, when given, is the whole list (patch one box with
 /// `/boxes/{n}`).
-async fn super_source_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+async fn super_source_patch(State(app): State<App>, Path(id): Path<String>, Json(mut patch): Json<Value>) -> ApiResult {
+    let jump = take_jump(&mut patch);
     let (j, current) = {
         let c = app.shared.control();
         let j = c.super_source_index(&id)?;
         (j, c.super_sources[j].clone())
     };
     let cfg = merge(&current, patch)?;
-    command(&app, |c| c.set_super_source(j, cfg))
+    command(&app, |c| c.set_super_source_with(j, cfg, !jump))
 }
 
 /// Patch one box of a SuperSource (1-based).
-async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, usize)>, Json(patch): Json<Value>) -> ApiResult {
+async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, usize)>, Json(mut patch): Json<Value>) -> ApiResult {
+    let jump = take_jump(&mut patch);
     let (j, mut cfg) = {
         let c = app.shared.control();
         let j = c.super_source_index(&id)?;
@@ -506,7 +514,7 @@ async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, u
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no box {n}")));
     }
     cfg.boxes[n - 1] = merge(&cfg.boxes[n - 1], patch)?;
-    command(&app, |c| c.set_super_source(j, cfg))
+    command(&app, |c| c.set_super_source_with(j, cfg, !jump))
 }
 
 async fn tally(State(app): State<App>) -> Json<Value> {

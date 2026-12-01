@@ -136,7 +136,8 @@ MEs) only in the frames some output shows it. Bottom up:
 Art and box sources are inputs and key inputs (not ME programmes, not
 SuperSources). A change of the boxes' geometry (`x`, `y`, `w`, `h`, `crop`) moves
 them there over `rate_ms` (0–10000, eased in and out; 0 jumps), measured from
-the first frame after the change. A SuperSource on the programme of ME 1 puts its
+the first frame after the change; `jump: true` in a patch puts them there at
+once (a box dragged by hand). A SuperSource on the programme of ME 1 puts its
 art and enabled boxes' sources on air (tally).
 
 ### 2.4 Pixels

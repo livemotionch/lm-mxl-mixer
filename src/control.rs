@@ -448,7 +448,13 @@ impl Control {
 
     /// Replace a SuperSource's settings (index 0-based). Its boxes move to
     /// their new places over its rate.
-    pub fn set_super_source(&mut self, j: usize, mut cfg: SuperSourceConfig) -> CmdResult {
+    pub fn set_super_source(&mut self, j: usize, cfg: SuperSourceConfig) -> CmdResult {
+        self.set_super_source_with(j, cfg, true)
+    }
+
+    /// As [`Control::set_super_source`]; `animate` false: the boxes jump
+    /// (a box dragged by hand).
+    pub fn set_super_source_with(&mut self, j: usize, mut cfg: SuperSourceConfig, animate: bool) -> CmdResult {
         if j >= self.super_sources.len() {
             return Err(CommandError::not_found(format!("no SuperSource {}", j + 1)));
         }
@@ -480,7 +486,11 @@ impl Control {
                 return Err(CommandError::bad(format!("box {n}: x, y, w, h are canvas fractions, w and h 0–2")));
             }
         }
-        self.ss_runtime[j].changed(&cfg);
+        if animate {
+            self.ss_runtime[j].changed(&cfg);
+        } else {
+            self.ss_runtime[j].changed(&SuperSourceConfig { rate_ms: 0, ..cfg.clone() });
+        }
         self.super_sources[j] = cfg;
         self.changed();
         Ok(())
