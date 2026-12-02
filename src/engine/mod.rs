@@ -215,7 +215,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 input.set_route(routes.get(i).cloned().flatten());
             }
         }
-        let (me_outs, ss_frames) = lock(&shared.control).frame_all(t_n);
+        let (me_outs, ss_frames, mp_frames) = lock(&shared.control).frame_all(t_n);
 
         // The sources the outputs draw.
         let mut needed: Vec<usize> = Vec::new();
@@ -258,6 +258,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             }
             let frames_ref = &frames;
             let sources_ref = &sources;
+            let mp_ref = &mp_frames;
             let src = move |i: usize| -> Option<Source10<'_>> {
                 match sources_ref.get(i)? {
                     SourceKind::Input(_) | SourceKind::Key(_) => {
@@ -266,6 +267,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                         let data = unsafe { fr.grain.data() };
                         Source10::new(data, fr.width, fr.height, fr.has_key)
                     }
+                    SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
                     _ => None,
                 }
             };
@@ -279,6 +281,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             let (lower, higher) = me_buf.split_at_mut(m + 1);
             let higher: &[Vec<u8>] = higher;
             let ss_ref: &[Vec<u8>] = &ss_buf;
+            let mp_ref = &mp_frames;
             let frames_ref = &frames;
             let sources_ref = &sources;
             let src = move |i: usize| -> Option<Source10<'_>> {
@@ -294,6 +297,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                         Source10::new(buf, width, height, false)
                     }
                     SourceKind::SuperSource(j) => Source10::new(ss_ref.get(*j)?, width, height, false),
+                    SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
                 }
             };
             let pgm_layers = scene::layers(&o.frame.program, &src, &o.keyers, &o.dsks, f.width, f.height);

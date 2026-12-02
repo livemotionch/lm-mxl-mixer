@@ -12,6 +12,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
+use axum::extract::{DefaultBodyLimit, Query};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -207,6 +208,13 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/supersources", get(super_sources))
         .route("/api/v1/supersources/{id}", patch(super_source_patch))
         .route("/api/v1/supersources/{id}/boxes/{n}", patch(super_source_box))
+        .route("/api/v1/media", get(media))
+        .route(
+            "/api/v1/media/stills/{n}",
+            put(still_upload).patch(still_patch).delete(still_delete).layer(DefaultBodyLimit::max(crate::media::MAX_UPLOAD)),
+        )
+        .route("/api/v1/media/stills/{n}/thumb", get(still_thumb))
+        .route("/api/v1/media/players/{id}", patch(player_patch))
         .route("/api/v1/tally", get(tally))
         .route("/api/v1/tally/receivers", put(tally_receivers))
         .route("/api/v1/config", get(config))
@@ -517,6 +525,111 @@ async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, u
     command(&app, |c| c.set_super_source_with(j, cfg, !jump))
 }
 
+fn media_store(app: &App) -> crate::media::Store {
+    crate::media::Store {
+        dir: app.config.state_dir.join("media"),
+        ffmpeg: app.config.ffmpeg.clone(),
+        width: app.config.format.width as usize,
+        height: app.config.format.height as usize,
+    }
+}
+
+/// One upload at a time (each is decoded by an ffmpeg child).
+static UPLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn media(State(app): State<App>) -> Json<Value> {
+    Json(app.shared.control().media_json())
+}
+
+#[derive(Deserialize, Default)]
+struct UploadQuery {
+    name: Option<String>,
+}
+
+/// Upload a still into slot `n` (1-based): the request body is the picture
+/// (PNG, JPEG, TIFF, WebP, …), `?name=` its name. It replaces what was in
+/// the slot; a media player showing that slot shows the new still.
+async fn still_upload(
+    State(app): State<App>,
+    Path(n): Path<usize>,
+    Query(q): Query<UploadQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let slot = app.shared.control().still_index(n)?;
+    if body.is_empty() {
+        return Err(bad("the request body is the picture"));
+    }
+    let store = media_store(&app);
+    let name = q.name.unwrap_or_else(|| format!("Still {n}"));
+    let _one = UPLOADS.lock().await;
+    let still = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&store.dir).map_err(|e| format!("{}: {e}", store.dir.display()))?;
+        std::fs::write(store.upload_path(slot), &body).map_err(|e| format!("{}: {e}", store.upload_path(slot).display()))?;
+        store.import(slot, &name)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    tracing::info!("media: still {n} {:?} ({}×{})", still.info.name, still.info.width, still.info.height);
+    command(&app, |c| {
+        c.set_still(slot, Some(Arc::new(still)));
+        Ok(())
+    })
+}
+
+#[derive(Deserialize)]
+struct StillPatch {
+    name: String,
+}
+
+/// Rename a still.
+async fn still_patch(State(app): State<App>, Path(n): Path<usize>, Json(b): Json<StillPatch>) -> ApiResult {
+    let (slot, info) = {
+        let mut c = app.shared.control();
+        let slot = c.still_index(n)?;
+        (slot, c.rename_still(slot, &b.name)?)
+    };
+    media_store(&app).save_info(slot, &info).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(me_json(&app))
+}
+
+/// Empty a still slot.
+async fn still_delete(State(app): State<App>, Path(n): Path<usize>) -> ApiResult {
+    let slot = app.shared.control().still_index(n)?;
+    let _one = UPLOADS.lock().await;
+    let store = media_store(&app);
+    let _ = tokio::task::spawn_blocking(move || store.remove(slot)).await;
+    command(&app, |c| {
+        c.set_still(slot, None);
+        Ok(())
+    })
+}
+
+/// A still's thumbnail (PNG).
+async fn still_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Response, ApiError> {
+    let c = app.shared.control();
+    let slot = c.still_index(n)?;
+    let still = c.stills[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("still {n} is empty")))?;
+    drop(c);
+    Ok((
+        [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")],
+        still.thumb.to_vec(),
+    )
+        .into_response())
+}
+
+/// Set what a media player (`mp-<n>`) shows: `{"still": n}` (1-based) or
+/// `{"still": null}`.
+async fn player_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+    let (j, current) = {
+        let c = app.shared.control();
+        let j = c.player_index(&id)?;
+        (j, c.players[j].clone())
+    };
+    let cfg = merge(&current, patch)?;
+    command(&app, |c| c.set_player(j, cfg))
+}
+
 async fn tally(State(app): State<App>) -> Json<Value> {
     let c = app.shared.control();
     Json(json!(c
@@ -557,6 +670,7 @@ async fn config(State(app): State<App>) -> Json<Value> {
         "format": c.format, "format_name": c.format.name(),
         "inputs": c.inputs, "key_inputs": c.key_inputs, "mes": c.mes,
         "keyers_per_me": c.keyers_per_me, "dsks": c.dsks, "super_sources": c.super_sources,
+        "stills": c.stills, "media_players": c.media_players,
         "clean_feed": c.clean_feed, "me_outputs": c.me_outputs,
         "audio": c.audio, "threads": c.threads,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),

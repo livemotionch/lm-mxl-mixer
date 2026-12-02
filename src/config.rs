@@ -31,6 +31,10 @@ pub struct Config {
     pub dsks: usize,
     /// SuperSources (`ssrc-<n>`)
     pub super_sources: usize,
+    /// Still slots of the media pool
+    pub stills: usize,
+    /// Media players (`mp-<n>`)
+    pub media_players: usize,
     pub clean_feed: bool,
     pub me_outputs: bool,
     /// Prefix of every NMOS label of this instance
@@ -128,6 +132,8 @@ impl Config {
             keyers_per_me: ranged("MIXER_KEYERS_PER_ME", 2, 0, 4)?,
             dsks: ranged("MIXER_DSKS", 2, 0, 4)?,
             super_sources: ranged("MIXER_SUPERSOURCES", 1, 0, 2)?,
+            stills: ranged("MIXER_STILLS", 20, 0, 64)?,
+            media_players: ranged("MIXER_MEDIA_PLAYERS", 2, 0, 4)?,
             clean_feed: boolean("MIXER_CLEAN_FEED", true)?,
             me_outputs: boolean("MIXER_ME_OUTPUTS", true)?,
             nmos_label: var("NMOS_LABEL").unwrap_or_else(|| "Vision mixer".into()),

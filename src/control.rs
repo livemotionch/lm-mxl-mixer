@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::engine::scene::{self, KeyerConfig};
 use crate::engine::supersource::{self, SsFrame, SsRuntime, SuperSourceConfig};
 use crate::compositor::config::parse_color;
+use crate::media::{PlayerConfig, StillInfo, StillRef};
 use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
 use crate::vision::transition::{Direction, TransitionKind, WipeParams};
 
@@ -27,6 +28,9 @@ pub enum SourceKind {
     Me(usize),
     /// SuperSource `index` (0-based)
     SuperSource(usize),
+    /// Media player `index` (0-based): a still of the media pool, its
+    /// alpha as the key
+    MediaPlayer(usize),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +146,7 @@ pub struct Saved {
     pub labels: BTreeMap<String, String>,
     pub mes: Vec<MeSettings>,
     pub super_sources: Vec<SuperSourceConfig>,
+    pub media_players: Vec<PlayerConfig>,
     pub tally_targets: Vec<String>,
 }
 
@@ -169,6 +174,9 @@ pub struct Control {
     pub tally_targets: Vec<String>,
     pub super_sources: Vec<SuperSourceConfig>,
     ss_runtime: Vec<SsRuntime>,
+    /// The media pool's still slots
+    pub stills: Vec<Option<StillRef>>,
+    pub players: Vec<PlayerConfig>,
     /// Bumped on every change (the UI's WebSocket pushes then)
     pub revision: u64,
 }
@@ -202,6 +210,13 @@ impl Control {
                 id: format!("ssrc-{}", j + 1),
                 label: if config.super_sources == 1 { "SuperSource".into() } else { format!("SuperSource {}", j + 1) },
                 kind: SourceKind::SuperSource(j),
+            });
+        }
+        for j in 0..config.media_players {
+            sources.push(SourceDef {
+                id: format!("mp-{}", j + 1),
+                label: format!("MP {}", j + 1),
+                kind: SourceKind::MediaPlayer(j),
             });
         }
         let n = sources.len();
@@ -240,6 +255,8 @@ impl Control {
             tally_targets: config.tsl_targets.clone(),
             ss_runtime: (0..config.super_sources).map(|_| SsRuntime::new(&SuperSourceConfig::default())).collect(),
             super_sources: (0..config.super_sources).map(|_| SuperSourceConfig::default()).collect(),
+            stills: (0..config.stills).map(|_| None).collect(),
+            players: (0..config.media_players).map(|_| PlayerConfig::default()).collect(),
             revision: 1,
         }
     }
@@ -434,15 +451,16 @@ impl Control {
         }
     }
 
-    /// A source a SuperSource may show: an input or a key input.
+    /// A source a SuperSource may show: an input, a key input or a media
+    /// player.
     fn ss_source(&self, field: &str, id: &Option<String>) -> CmdResult {
         let Some(id) = id.as_deref() else { return Ok(()) };
         let i = self
             .source_index(id)
             .ok_or_else(|| CommandError::not_found(format!("{field}: no source {id:?}")))?;
         match self.sources[i].kind {
-            SourceKind::Input(_) | SourceKind::Key(_) => Ok(()),
-            _ => Err(CommandError::bad(format!("{field}: a SuperSource shows inputs and key inputs, not {id:?}"))),
+            SourceKind::Input(_) | SourceKind::Key(_) | SourceKind::MediaPlayer(_) => Ok(()),
+            _ => Err(CommandError::bad(format!("{field}: a SuperSource shows inputs, key inputs and media players, not {id:?}"))),
         }
     }
 
@@ -496,6 +514,85 @@ impl Control {
         Ok(())
     }
 
+    /// A media player by id (`mp-<n>`) or 1-based number: its index.
+    pub fn player_index(&self, id: &str) -> Result<usize, CommandError> {
+        let n: Option<usize> = id.strip_prefix("mp-").unwrap_or(id).parse().ok();
+        match n {
+            Some(n) if n >= 1 && n <= self.players.len() => Ok(n - 1),
+            _ => Err(CommandError::not_found(format!("no media player {id:?}"))),
+        }
+    }
+
+    /// A still slot (1-based): its index.
+    pub fn still_index(&self, n: usize) -> Result<usize, CommandError> {
+        if n >= 1 && n <= self.stills.len() {
+            Ok(n - 1)
+        } else {
+            Err(CommandError::not_found(format!("no still {n} (1–{})", self.stills.len())))
+        }
+    }
+
+    /// Set what a media player shows (an empty slot: nothing until a still
+    /// is put there).
+    pub fn set_player(&mut self, j: usize, cfg: PlayerConfig) -> CmdResult {
+        if j >= self.players.len() {
+            return Err(CommandError::not_found(format!("no media player {}", j + 1)));
+        }
+        if let Some(n) = cfg.still {
+            self.still_index(n)?;
+        }
+        self.players[j] = cfg;
+        self.changed();
+        Ok(())
+    }
+
+    /// Put a still into a slot (0-based) or empty it.
+    pub fn set_still(&mut self, slot: usize, still: Option<StillRef>) {
+        if let Some(s) = self.stills.get_mut(slot) {
+            *s = still;
+            self.changed();
+        }
+    }
+
+    /// Rename a still (0-based slot): its new info.
+    pub fn rename_still(&mut self, slot: usize, name: &str) -> Result<StillInfo, CommandError> {
+        let still = self
+            .stills
+            .get(slot)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| CommandError::not_found(format!("still {} is empty", slot + 1)))?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(CommandError::bad("name: 1–64 characters"));
+        }
+        let info = StillInfo {
+            name: name.to_string(),
+            ..still.info.clone()
+        };
+        self.stills[slot] = Some(std::sync::Arc::new(crate::media::Still {
+            info: info.clone(),
+            frame: still.frame.clone(),
+            thumb: still.thumb.clone(),
+        }));
+        self.changed();
+        Ok(info)
+    }
+
+    /// The media pool for the API and the UI.
+    pub fn media_json(&self) -> Value {
+        json!({
+            "stills": self.stills.iter().enumerate().map(|(i, s)| json!({
+                "index": i + 1,
+                "still": s.as_ref().map(|s| &s.info),
+            })).collect::<Vec<_>>(),
+            "players": self.players.iter().enumerate().map(|(j, p)| json!({
+                "id": format!("mp-{}", j + 1),
+                "config": p,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     pub fn set_label(&mut self, source: &str, label: &str) -> CmdResult {
         let i = self
             .source_index(source)
@@ -517,7 +614,7 @@ impl Control {
     }
 
     /// [`Control::frame`] and the SuperSources of the frame.
-    pub fn frame_all(&mut self, time: u64) -> (Vec<MeOut>, Vec<SsFrame>) {
+    pub fn frame_all(&mut self, time: u64) -> (Vec<MeOut>, Vec<SsFrame>, Vec<Option<StillRef>>) {
         let mut ss = Vec::with_capacity(self.super_sources.len());
         let mut moved = false;
         for (j, cfg) in self.super_sources.iter().enumerate() {
@@ -598,7 +695,12 @@ impl Control {
             self.tally = tally;
             self.changed();
         }
-        (outs, ss)
+        let players = self
+            .players
+            .iter()
+            .map(|p| p.still.and_then(|n| self.stills.get(n.checked_sub(1)?).cloned().flatten()))
+            .collect();
+        (outs, ss, players)
     }
 
     /// Audio follows video: each video input's level in the programme of
@@ -642,6 +744,7 @@ impl Control {
             labels: self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect(),
             mes: self.settings.clone(),
             super_sources: self.super_sources.clone(),
+            media_players: self.players.clone(),
             tally_targets: self.tally_targets.clone(),
         }
     }
@@ -683,6 +786,11 @@ impl Control {
                 warnings.push(format!("SuperSource {}: {}", j + 1, e.message));
             } else {
                 self.super_sources[j].rate_ms = cfg.rate_ms;
+            }
+        }
+        for (j, cfg) in saved.media_players.iter().enumerate().take(self.players.len()) {
+            if let Err(e) = self.set_player(j, cfg.clone()) {
+                warnings.push(format!("media player {}: {}", j + 1, e.message));
             }
         }
         self.tally_targets = saved.tally_targets.clone();
@@ -734,6 +842,7 @@ impl Control {
                 "config": c,
                 "moving": self.ss_runtime[j].moving.is_some(),
             })).collect::<Vec<_>>(),
+            "media": self.media_json(),
             "tally_targets": self.tally_targets,
         })
     }
@@ -772,6 +881,8 @@ mod tests {
         c.mes = 2;
         c.keyers_per_me = 2;
         c.dsks = 1;
+        c.stills = 3;
+        c.media_players = 1;
         c
     }
 
@@ -779,7 +890,7 @@ mod tests {
     fn sources_and_buses() {
         let mut c = Control::new(&config());
         let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2", "ssrc-1"]);
+        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2", "ssrc-1", "mp-1"]);
         c.preview(1, Some("in-3")).unwrap();
         c.cut(1).unwrap();
         assert_eq!(c.settings[0].program.as_deref(), Some("in-3"));
@@ -800,7 +911,7 @@ mod tests {
         c.preview(1, Some("in-2")).unwrap();
         c.frame(0);
         let t: Vec<(bool, bool)> = c.tally.iter().map(|t| (t.program, t.preview)).collect();
-        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (false, false), (true, false), (false, false)]);
+        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (false, false), (true, false), (false, false), (false, false)]);
     }
 
     #[test]
@@ -877,5 +988,31 @@ mod tests {
         let mut d = Control::new(&config());
         assert!(d.apply(&saved).is_empty());
         assert_eq!(d.super_sources[0], cfg);
+    }
+
+    #[test]
+    fn media_players() {
+        use crate::media::{Still, StillInfo};
+        let mut c = Control::new(&config());
+        assert_eq!(c.player_index("mp-2").unwrap_err().status, 404);
+        assert_eq!(c.set_player(0, PlayerConfig { still: Some(4) }).unwrap_err().status, 404);
+        // A slot that is still empty: nothing shown.
+        c.set_player(0, PlayerConfig { still: Some(2) }).unwrap();
+        assert!(c.frame_all(0).2[0].is_none());
+        let info = StillInfo { name: "Logo".into(), width: 4, height: 2, alpha: true, bytes: 9, uploaded: 1 };
+        c.set_still(1, Some(std::sync::Arc::new(Still { info: info.clone(), frame: vec![1u8; 8].into(), thumb: vec![].into() })));
+        assert_eq!(c.frame_all(0).2[0].as_ref().unwrap().info, info);
+        assert_eq!(c.rename_still(1, " Bug ").unwrap().name, "Bug");
+        assert_eq!(c.rename_still(0, "x").unwrap_err().status, 404);
+        assert_eq!(c.media_json()["stills"][1]["still"]["name"], "Bug");
+        // A media player is a source for keyers, the buses and SuperSources.
+        c.preview(1, Some("mp-1")).unwrap();
+        let mut ss = c.super_sources[0].clone();
+        ss.art.source = Some("mp-1".into());
+        c.set_super_source(0, ss).unwrap();
+        // Saved: what each player shows (the stills are kept on their own).
+        let mut d = Control::new(&config());
+        assert!(d.apply(&c.saved()).is_empty());
+        assert_eq!(d.players[0].still, Some(2));
     }
 }

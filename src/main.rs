@@ -121,6 +121,30 @@ async fn run(config: Config) -> ExitCode {
     }
     let shared = Shared::new(control, config.inputs + config.key_inputs);
 
+    // The media pool's stills, loaded in the background.
+    if config.stills > 0 {
+        let store = lm_mxl_mixer::media::Store {
+            dir: config.state_dir.join("media"),
+            ffmpeg: config.ffmpeg.clone(),
+            width: config.format.width as usize,
+            height: config.format.height as usize,
+        };
+        let (shared, slots) = (shared.clone(), config.stills);
+        std::thread::spawn(move || {
+            let stills = store.load(slots);
+            let n = stills.iter().filter(|s| s.is_some()).count();
+            let mut c = shared.control();
+            for (slot, s) in stills.into_iter().enumerate() {
+                if let Some(s) = s {
+                    c.set_still(slot, Some(std::sync::Arc::new(s)));
+                }
+            }
+            if n > 0 {
+                tracing::info!("media: {n} stills loaded");
+            }
+        });
+    }
+
     let outputs = match Outputs::new(&api, &config, &config.output_domain_dir) {
         Ok(o) => o,
         Err(e) => return abort(&config, EX_CONFIG, format!("MXL outputs: {e}")),

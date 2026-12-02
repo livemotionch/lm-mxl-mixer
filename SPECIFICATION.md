@@ -65,9 +65,10 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 ### 2.1 MEs, buses, sources
 
 `MIXER_MES` (1–4) MEs. Each has a programme and a preview bus. The sources are
-the inputs (`in-n`), the key inputs (`key-n`), `black`, and the programmes of
+the inputs (`in-n`), the key inputs (`key-n`), `black`, the programmes of
 higher MEs (`me-n`): ME m can take ME n for n > m (re-entry; drawn the same
-frame, the highest ME first).
+frame, the highest ME first), the SuperSources (`ssrc-n`, §2.3a) and the media
+players (`mp-n`, §2.3b).
 
 ### 2.2 Transitions
 
@@ -133,12 +134,37 @@ MEs) only in the frames some output shows it. Bottom up:
   `luma` (`clip`, `soft`, `invert`) or `linear` (the key plane of a v210a
   source; `clip`, `gain`, `invert`).
 
-Art and box sources are inputs and key inputs (not ME programmes, not
-SuperSources). A change of the boxes' geometry (`x`, `y`, `w`, `h`, `crop`) moves
+Art and box sources are inputs, key inputs and media players (not ME
+programmes, not SuperSources): an uploaded still on a media player is the
+usual background or foreground art. A change of the boxes' geometry (`x`, `y`, `w`, `h`, `crop`) moves
 them there over `rate_ms` (0–10000, eased in and out; 0 jumps), measured from
 the first frame after the change; `jump: true` in a patch puts them there at
 once (a box dragged by hand). A SuperSource on the programme of ME 1 puts its
 art and enabled boxes' sources on air (tally).
+
+### 2.3b Media pool and media players
+
+The media pool holds pictures uploaded to the mixer. `MIXER_STILLS` (0–64,
+default 20) still slots, numbered from 1. An upload (PNG, JPEG, TIFF, WebP,
+anything ffmpeg reads as a picture; at most 64 MB) is scaled to the house
+format keeping its shape (centred; transparent around it; Lanczos) and turned
+into a v210a frame: the fill in BT.709 video range (chroma averaged over each
+pixel pair, weighted by alpha) and the picture's alpha as the key plane (0 →
+64, 255 → 940). It replaces what was in the slot. The upload, its frame, a PNG
+thumbnail (at most 320 × 180) and `{name, width, height, alpha, bytes,
+uploaded}` are kept in `MIXER_STATE_DIR/media` (`still-<n>.*`) and loaded at
+start-up (a frame of another format is made again from the upload).
+
+`MIXER_MEDIA_PLAYERS` (0–4, default 2) media players, sources `mp-<n>` labelled
+`MP <n>`. Each shows one still slot (`still`, 1-based, or `null`); an empty slot
+shows nothing (no picture: a bus shows black, a keyer nothing). A media player
+is a v210a source: a linear keyer keys it with the still's alpha, a bus shows
+its fill. It can be on any bus, any keyer's source, and a SuperSource's art or
+box source. What each player shows is saved (§3.2); the stills are not part of
+the state or the config export.
+
+Next: clip slots (a sequence of frames with alpha, from a video file) played by
+a media player, and a stinger transition that runs a clip over the cut.
 
 ### 2.4 Pixels
 
@@ -206,6 +232,12 @@ during a transition).
 | `GET /supersources` | | SuperSources: `{id, config, moving}` |
 | `PATCH /supersources/{ssrc-n}` | partial SuperSource settings (§2.3a); `boxes` whole | SuperSource settings |
 | `PATCH /supersources/{ssrc-n}/boxes/{n}` | partial box (§2.3a) | One box (1-based) |
+| `GET /media` | | `{stills: [{index, still: {name, width, height, alpha, bytes, uploaded} \| null}], players: [{id, config: {still}}]}` |
+| `PUT /media/stills/{n}?name=` | the picture (any content type) | Upload a still into slot n (§2.3b); 422 if it isn't a picture |
+| `PATCH /media/stills/{n}` | `{name}` | Rename a still |
+| `DELETE /media/stills/{n}` | | Empty a slot |
+| `GET /media/stills/{n}/thumb` | | The still's thumbnail (PNG) |
+| `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters, output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
@@ -219,7 +251,8 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
 shutdown): source labels, per ME the buses, transition, ties, FTB time and the
-keyer settings, the SuperSources, the TSL receivers. Keyers come back off air.
+keyer settings, the SuperSources, what each media player shows, the TSL
+receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.
 
 ### 3.3 NMOS
