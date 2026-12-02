@@ -157,6 +157,10 @@ pub struct SuperSourceConfig {
     pub boxes: Vec<SsBox>,
     /// A geometry change moves the boxes over this time, ms (0: at once)
     pub rate_ms: u32,
+    /// The layout (§2.3a) last recalled onto the boxes or saved from them;
+    /// none: no layout. The boxes may have been changed since
+    /// ([`SsLayout::matches`]).
+    pub layout: Option<String>,
 }
 
 impl Default for SuperSourceConfig {
@@ -179,7 +183,168 @@ impl Default for SuperSourceConfig {
             art: Art::default(),
             boxes,
             rate_ms: 500,
+            layout: Some("side".into()),
         }
+    }
+}
+
+/// Most layouts the mixer keeps.
+pub const MAX_LAYOUTS: usize = 64;
+
+/// One box of a layout: everything of a box but its source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutBox {
+    pub enabled: bool,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub crop: Crop,
+    pub fit: LayerFit,
+    pub border: Border,
+}
+
+impl Default for LayoutBox {
+    fn default() -> Self {
+        Self::of(&SsBox::default())
+    }
+}
+
+impl LayoutBox {
+    /// A box's layout (its source left out).
+    pub fn of(b: &SsBox) -> Self {
+        Self {
+            enabled: b.enabled,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            crop: b.crop,
+            fit: b.fit,
+            border: b.border.clone(),
+        }
+    }
+
+    /// `b` in this layout: its source kept.
+    pub fn onto(&self, b: &SsBox) -> SsBox {
+        SsBox {
+            enabled: self.enabled,
+            source: b.source.clone(),
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            crop: self.crop,
+            fit: self.fit,
+            border: self.border.clone(),
+        }
+    }
+}
+
+/// A SuperSource layout: where the boxes are and which are on, kept by
+/// the mixer for every SuperSource. Not the boxes' sources: recalling a
+/// layout keeps what each box shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsLayout {
+    pub id: String,
+    pub name: String,
+    pub boxes: Vec<LayoutBox>,
+}
+
+impl Default for SsLayout {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            boxes: (0..BOXES).map(|_| LayoutBox::default()).collect(),
+        }
+    }
+}
+
+impl SsLayout {
+    /// The layout of a SuperSource's boxes now.
+    pub fn of(id: &str, name: &str, cfg: &SuperSourceConfig) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            boxes: cfg.boxes.iter().map(LayoutBox::of).collect(),
+        }
+    }
+
+    /// The boxes in this layout, each box's source kept.
+    pub fn apply(&self, boxes: &[SsBox]) -> Vec<SsBox> {
+        boxes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| match self.boxes.get(i) {
+                Some(l) => l.onto(b),
+                None => b.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether the boxes are in this layout (a box that is off: only that
+    /// it is off).
+    pub fn matches(&self, boxes: &[SsBox]) -> bool {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        boxes.iter().enumerate().all(|(i, b)| {
+            let l = self.boxes.get(i).cloned().unwrap_or_default();
+            if l.enabled != b.enabled {
+                return false;
+            }
+            if !l.enabled {
+                return true;
+            }
+            near(l.x, b.x)
+                && near(l.y, b.y)
+                && near(l.w, b.w)
+                && near(l.h, b.h)
+                && near(l.crop.left, b.crop.left)
+                && near(l.crop.right, b.crop.right)
+                && near(l.crop.top, b.crop.top)
+                && near(l.crop.bottom, b.crop.bottom)
+                && l.fit == b.fit
+                && l.border == b.border
+        })
+    }
+
+    /// The layouts a mixer starts with. A gap of 2 % around the boxes.
+    pub fn presets() -> Vec<SsLayout> {
+        let none = Crop::default();
+        let half = Crop {
+            left: 0.25,
+            right: 0.25,
+            top: 0.0,
+            bottom: 0.0,
+        };
+        let g = |x: f64, y: f64, w: f64, h: f64, crop: Crop| LayoutBox {
+            enabled: true,
+            x,
+            y,
+            w,
+            h,
+            crop,
+            fit: LayerFit::Letterbox,
+            border: Border::default(),
+        };
+        let off = |b: LayoutBox| LayoutBox { enabled: false, ..b };
+        let l = |id: &str, name: &str, boxes: Vec<LayoutBox>| SsLayout {
+            id: id.into(),
+            name: name.into(),
+            boxes,
+        };
+        let off3 = || off(g(0.02, 0.51, 0.47, 0.47, none));
+        let off4 = || off(g(0.51, 0.51, 0.47, 0.47, none));
+        vec![
+            l("side", "2-up", vec![g(0.02, 0.265, 0.47, 0.47, none), g(0.51, 0.265, 0.47, 0.47, none), off3(), off4()]),
+            l("side-crop", "2-up tall", vec![g(0.01, 0.02, 0.48, 0.96, half), g(0.51, 0.02, 0.48, 0.96, half), off3(), off4()]),
+            l("three", "3-up", vec![g(0.02, 0.02, 0.47, 0.47, none), g(0.51, 0.02, 0.47, 0.47, none), g(0.265, 0.51, 0.47, 0.47, none), off4()]),
+            l("quad", "Quad", vec![g(0.02, 0.02, 0.47, 0.47, none), g(0.51, 0.02, 0.47, 0.47, none), g(0.02, 0.51, 0.47, 0.47, none), g(0.51, 0.51, 0.47, 0.47, none)]),
+            l("big", "1 + 2", vec![g(0.02, 0.15, 0.66, 0.66, none), g(0.7, 0.15, 0.28, 0.32, none), g(0.7, 0.49, 0.28, 0.32, none), off4()]),
+            l("pip", "PiP", vec![g(0.0, 0.0, 1.0, 1.0, none), g(0.66, 0.62, 0.3, 0.3, none), off3(), off4()]),
+        ]
     }
 }
 

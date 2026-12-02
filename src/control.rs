@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::engine::scene::{self, KeyerConfig};
-use crate::engine::supersource::{self, SsFrame, SsRuntime, SuperSourceConfig};
+use crate::engine::supersource::{self, SsFrame, SsLayout, SsRuntime, SuperSourceConfig};
 use crate::compositor::config::parse_color;
 use crate::clips::{ClipInfo, ClipRef};
 use crate::media::{PlayerConfig, StillInfo, StillRef};
@@ -189,6 +189,10 @@ pub struct Saved {
     pub labels: BTreeMap<String, String>,
     pub mes: Vec<MeSettings>,
     pub super_sources: Vec<SuperSourceConfig>,
+    /// The SuperSource layouts (missing in states of 0.7 and older: the
+    /// presets)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ss_layouts: Option<Vec<SsLayout>>,
     pub media_players: Vec<PlayerConfig>,
     pub tally_targets: Vec<String>,
 }
@@ -228,6 +232,8 @@ pub struct Control {
     pub tally_targets: Vec<String>,
     pub super_sources: Vec<SuperSourceConfig>,
     ss_runtime: Vec<SsRuntime>,
+    /// The SuperSource layouts, for every SuperSource
+    pub ss_layouts: Vec<SsLayout>,
     /// The media pool's still slots
     pub stills: Vec<Option<StillRef>>,
     pub players: Vec<PlayerConfig>,
@@ -258,6 +264,7 @@ impl Control {
             tally_targets: config.tsl_targets.clone(),
             ss_runtime: Vec::new(),
             super_sources: Vec::new(),
+            ss_layouts: SsLayout::presets(),
             stills: Vec::new(),
             players: Vec::new(),
             clips: Vec::new(),
@@ -474,8 +481,12 @@ impl Control {
         self.super_sources.truncate(t.super_sources);
         self.ss_runtime.truncate(t.super_sources);
         while self.super_sources.len() < t.super_sources {
-            self.ss_runtime.push(SsRuntime::new(&SuperSourceConfig::default()));
-            self.super_sources.push(SuperSourceConfig::default());
+            let cfg = SuperSourceConfig {
+                layout: self.known_layout(SuperSourceConfig::default().layout),
+                ..Default::default()
+            };
+            self.ss_runtime.push(SsRuntime::new(&cfg));
+            self.super_sources.push(cfg);
         }
         for (j, cfg) in self.super_sources.iter_mut().enumerate() {
             if gone(&cfg.art.source) {
@@ -748,20 +759,9 @@ impl Control {
         for (i, b) in cfg.boxes.iter().enumerate() {
             let n = i + 1;
             self.ss_source(&format!("boxes[{n}].source"), &b.source)?;
-            if parse_color(&b.border.color).is_none() {
-                return Err(CommandError::bad(format!("box {n} border.color: expected #RRGGBB")));
-            }
-            if b.border.width > 64 {
-                return Err(CommandError::bad(format!("box {n} border.width: at most 64")));
-            }
-            let c = &b.crop;
-            if c.left + c.right >= 1.0 || c.top + c.bottom >= 1.0 || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0) {
-                return Err(CommandError::bad(format!("box {n} crop: fractions, left + right and top + bottom below 1")));
-            }
-            if ![b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()) || b.w <= 0.0 || b.h <= 0.0 || b.w > 2.0 || b.h > 2.0 {
-                return Err(CommandError::bad(format!("box {n}: x, y, w, h are canvas fractions, w and h 0–2")));
-            }
+            check_box(n, &b.border, &b.crop, [b.x, b.y, b.w, b.h])?;
         }
+        cfg.layout = self.known_layout(cfg.layout.take());
         if animate {
             self.ss_runtime[j].changed(&cfg);
         } else {
@@ -770,6 +770,101 @@ impl Control {
         self.super_sources[j] = cfg;
         self.changed();
         Ok(())
+    }
+
+    /// `id` if it is a layout, else none.
+    fn known_layout(&self, id: Option<String>) -> Option<String> {
+        id.filter(|id| self.ss_layouts.iter().any(|l| &l.id == id))
+    }
+
+    /// A layout by id.
+    pub fn layout(&self, id: &str) -> Result<&SsLayout, CommandError> {
+        self.ss_layouts
+            .iter()
+            .find(|l| l.id == id)
+            .ok_or_else(|| CommandError::not_found(format!("no SuperSource layout {id:?}")))
+    }
+
+    /// An id for a new layout: `layout-<n>`, the next free.
+    pub fn new_layout_id(&self) -> String {
+        (1..).map(|n| format!("layout-{n}")).find(|id| self.layout(id).is_err()).unwrap_or_default()
+    }
+
+    /// Add a layout, or replace the one with its id. A SuperSource in it
+    /// stays where it is (its boxes do not move; it may no longer match).
+    pub fn set_layout(&mut self, mut l: SsLayout) -> CmdResult {
+        let id = l.id.trim().to_string();
+        if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(CommandError::bad("id: 1–64 letters, digits, - and _"));
+        }
+        l.id = id;
+        l.name = l.name.trim().to_string();
+        if l.name.is_empty() {
+            l.name = l.id.clone();
+        }
+        if l.name.chars().count() > 40 {
+            return Err(CommandError::bad("name: at most 40 characters"));
+        }
+        if l.boxes.len() > supersource::BOXES {
+            return Err(CommandError::bad(format!("boxes: at most {}", supersource::BOXES)));
+        }
+        l.boxes.resize_with(supersource::BOXES, Default::default);
+        for (i, b) in l.boxes.iter().enumerate() {
+            check_box(i + 1, &b.border, &b.crop, [b.x, b.y, b.w, b.h])?;
+        }
+        match self.ss_layouts.iter().position(|x| x.id == l.id) {
+            Some(i) => self.ss_layouts[i] = l,
+            None if self.ss_layouts.len() >= supersource::MAX_LAYOUTS => {
+                return Err(CommandError::conflict(format!("at most {} layouts", supersource::MAX_LAYOUTS)))
+            }
+            None => self.ss_layouts.push(l),
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Save SuperSource `j`'s boxes as layout `id` (new or replaced; `name`
+    /// none keeps the name, or the id for a new one); the SuperSource is in
+    /// it then.
+    pub fn save_layout(&mut self, j: usize, id: &str, name: Option<&str>) -> CmdResult {
+        let cfg = self
+            .super_sources
+            .get(j)
+            .ok_or_else(|| CommandError::not_found(format!("no SuperSource {}", j + 1)))?;
+        let name = name.map(str::to_string).or_else(|| self.layout(id).ok().map(|l| l.name.clone())).unwrap_or_default();
+        let l = SsLayout::of(id, &name, cfg);
+        self.set_layout(l)?;
+        self.super_sources[j].layout = Some(id.trim().to_string());
+        self.changed();
+        Ok(())
+    }
+
+    /// Remove a layout; the SuperSources in it keep their boxes.
+    pub fn delete_layout(&mut self, id: &str) -> CmdResult {
+        self.layout(id)?;
+        self.ss_layouts.retain(|l| l.id != id);
+        for cfg in &mut self.super_sources {
+            if cfg.layout.as_deref() == Some(id) {
+                cfg.layout = None;
+            }
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Put SuperSource `j`'s boxes in layout `id`: where they are, which
+    /// are on, crop, fit and border; each box keeps its source. They move
+    /// there over the SuperSource's rate (`animate` false: at once).
+    pub fn recall_layout(&mut self, j: usize, id: &str, animate: bool) -> CmdResult {
+        let l = self.layout(id)?.clone();
+        let mut cfg = self
+            .super_sources
+            .get(j)
+            .cloned()
+            .ok_or_else(|| CommandError::not_found(format!("no SuperSource {}", j + 1)))?;
+        cfg.boxes = l.apply(&cfg.boxes);
+        cfg.layout = Some(l.id);
+        self.set_super_source_with(j, cfg, animate)
     }
 
     /// A media player by id (`mp-<n>`) or 1-based number: its index.
@@ -1079,6 +1174,7 @@ impl Control {
             labels: self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect(),
             mes: self.settings.clone(),
             super_sources: self.super_sources.clone(),
+            ss_layouts: Some(self.ss_layouts.clone()),
             media_players: self.players.clone(),
             tally_targets: self.tally_targets.clone(),
         }
@@ -1122,7 +1218,20 @@ impl Control {
             warn("program", self.program(me, s.program.as_deref()));
             warn("preview", self.preview(me, s.preview.as_deref()));
         }
+        if let Some(layouts) = &saved.ss_layouts {
+            self.ss_layouts.clear();
+            for l in layouts {
+                if let Err(e) = self.set_layout(l.clone()) {
+                    warnings.push(format!("SuperSource layout {}: {}", l.id, e.message));
+                }
+            }
+        }
         for (j, cfg) in saved.super_sources.iter().enumerate().take(self.super_sources.len()) {
+            let mut cfg = cfg.clone();
+            if saved.ss_layouts.is_none() {
+                // A state of 0.7 or older: the preset its boxes are in.
+                cfg.layout = self.ss_layouts.iter().find(|l| l.matches(&cfg.boxes)).map(|l| l.id.clone());
+            }
             if let Err(e) = self.set_super_source(j, SuperSourceConfig { rate_ms: 0, ..cfg.clone() }) {
                 warnings.push(format!("SuperSource {}: {}", j + 1, e.message));
             } else {
@@ -1184,11 +1293,31 @@ impl Control {
                 "id": format!("ssrc-{}", j + 1),
                 "config": c,
                 "moving": self.ss_runtime[j].moving.is_some(),
+                // The boxes were changed since the layout was recalled or saved.
+                "layout_changed": c.layout.as_deref().and_then(|id| self.layout(id).ok()).is_some_and(|l| !l.matches(&c.boxes)),
             })).collect::<Vec<_>>(),
+            "ss_layouts": self.ss_layouts,
             "media": self.media_json(),
             "tally_targets": self.tally_targets,
         })
     }
+}
+
+/// A SuperSource box's (or a layout box's) border, crop and place.
+fn check_box(n: usize, border: &crate::engine::scene::Border, c: &crate::engine::scene::Crop, [x, y, w, h]: [f64; 4]) -> CmdResult {
+    if parse_color(&border.color).is_none() {
+        return Err(CommandError::bad(format!("box {n} border.color: expected #RRGGBB")));
+    }
+    if border.width > 64 {
+        return Err(CommandError::bad(format!("box {n} border.width: at most 64")));
+    }
+    if c.left + c.right >= 1.0 || c.top + c.bottom >= 1.0 || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0) {
+        return Err(CommandError::bad(format!("box {n} crop: fractions, left + right and top + bottom below 1")));
+    }
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 || w > 2.0 || h > 2.0 {
+        return Err(CommandError::bad(format!("box {n}: x, y, w, h are canvas fractions, w and h 0–2")));
+    }
+    Ok(())
 }
 
 /// Load `state.json` (missing or invalid: defaults, the invalid file kept
@@ -1426,6 +1555,85 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.set_transition(1, bad).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn super_source_layouts() {
+        let mut c = Control::new(&config());
+        // A new SuperSource is in the 2-up layout.
+        assert_eq!(c.super_sources[0].layout.as_deref(), Some("side"));
+        assert!(c.layout("side").unwrap().matches(&c.super_sources[0].boxes));
+        let mut cfg = c.super_sources[0].clone();
+        cfg.boxes[0].source = Some("in-2".into());
+        cfg.boxes[3].source = Some("in-4".into());
+        c.set_super_source(0, cfg).unwrap();
+        // Recalling a layout keeps each box's source.
+        c.recall_layout(0, "quad", true).unwrap();
+        let ss = &c.super_sources[0];
+        assert_eq!(ss.layout.as_deref(), Some("quad"));
+        assert!(ss.boxes.iter().all(|b| b.enabled));
+        assert_eq!(ss.boxes[0].source.as_deref(), Some("in-2"));
+        assert_eq!(ss.boxes[3].source.as_deref(), Some("in-4"));
+        assert_eq!((ss.boxes[3].x, ss.boxes[3].y), (0.51, 0.51));
+        assert!(c.snapshot()["super_sources"][0]["layout_changed"] == json!(false));
+        // A box moved: still in the layout, changed.
+        let mut cfg = c.super_sources[0].clone();
+        cfg.boxes[1].x = 0.6;
+        c.set_super_source(0, cfg).unwrap();
+        assert!(c.snapshot()["super_sources"][0]["layout_changed"] == json!(true));
+        // A source changed is no layout change.
+        c.recall_layout(0, "quad", false).unwrap();
+        let mut cfg = c.super_sources[0].clone();
+        cfg.boxes[1].source = Some("in-1".into());
+        c.set_super_source(0, cfg).unwrap();
+        assert!(c.snapshot()["super_sources"][0]["layout_changed"] == json!(false));
+        // Saved as a new layout: no sources in it, the SuperSource in it.
+        let mut cfg = c.super_sources[0].clone();
+        cfg.boxes[1].x = 0.6;
+        c.set_super_source(0, cfg).unwrap();
+        let id = c.new_layout_id();
+        assert_eq!(id, "layout-1");
+        c.save_layout(0, &id, Some("Wide 2")).unwrap();
+        assert_eq!(c.super_sources[0].layout.as_deref(), Some("layout-1"));
+        let saved = serde_json::to_value(c.layout("layout-1").unwrap()).unwrap();
+        assert_eq!(saved["name"], "Wide 2");
+        assert!(saved["boxes"][1].get("source").is_none());
+        assert_eq!(saved["boxes"][1]["x"], 0.6);
+        // Changing a layout does not move a SuperSource in it.
+        let mut l = c.layout("layout-1").unwrap().clone();
+        l.boxes[0].w = 0.3;
+        c.set_layout(l).unwrap();
+        assert_eq!(c.super_sources[0].boxes[0].w, 0.47);
+        assert!(c.snapshot()["super_sources"][0]["layout_changed"] == json!(true));
+        // Invalid layouts are refused.
+        let mut bad = c.layout("quad").unwrap().clone();
+        bad.boxes[0].crop.left = 0.7;
+        bad.boxes[0].crop.right = 0.5;
+        assert_eq!(c.set_layout(bad).unwrap_err().status, 400);
+        let bad = SsLayout {
+            id: "a b".into(),
+            ..Default::default()
+        };
+        assert_eq!(c.set_layout(bad).unwrap_err().status, 400);
+        assert_eq!(c.recall_layout(0, "nope", true).unwrap_err().status, 404);
+        // Layouts are saved; a removed one leaves its SuperSources out of any.
+        let saved = c.saved();
+        let mut d = Control::new(&config());
+        assert!(d.apply(&saved).is_empty());
+        assert_eq!(d.ss_layouts, c.ss_layouts);
+        assert_eq!(d.super_sources[0].layout.as_deref(), Some("layout-1"));
+        d.delete_layout("layout-1").unwrap();
+        assert_eq!(d.super_sources[0].layout, None);
+        assert_eq!(d.super_sources[0].boxes, c.super_sources[0].boxes);
+        // A state of 0.7: the presets, each SuperSource in the one its boxes are in.
+        let mut old = c.saved();
+        old.ss_layouts = None;
+        old.super_sources[0].boxes = c.layout("pip").unwrap().apply(&old.super_sources[0].boxes);
+        old.super_sources[0].layout = None;
+        let mut e = Control::new(&config());
+        assert!(e.apply(&old).is_empty());
+        assert_eq!(e.ss_layouts, SsLayout::presets());
+        assert_eq!(e.super_sources[0].layout.as_deref(), Some("pip"));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::control::{CommandError, Control, Saved, TransitionSettings};
+use crate::engine::supersource::SsLayout;
 use crate::engine::{Shared, BUCKETS_MS};
 use crate::preview::MosaicLayout;
 
@@ -208,6 +209,9 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/supersources", get(super_sources))
         .route("/api/v1/supersources/{id}", patch(super_source_patch))
         .route("/api/v1/supersources/{id}/boxes/{n}", patch(super_source_box))
+        .route("/api/v1/supersources/{id}/layout", post(super_source_layout))
+        .route("/api/v1/supersources/layouts", get(layouts).post(layout_create))
+        .route("/api/v1/supersources/layouts/{id}", patch(layout_patch).delete(layout_delete))
         .route("/api/v1/media", get(media))
         .route(
             "/api/v1/media/stills/{n}",
@@ -530,6 +534,92 @@ async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, u
     }
     cfg.boxes[n - 1] = merge(&cfg.boxes[n - 1], patch)?;
     command(&app, |c| c.set_super_source_with(j, cfg, !jump))
+}
+
+#[derive(Deserialize)]
+struct Recall {
+    layout: String,
+    /// At once, not over the SuperSource's rate
+    #[serde(default)]
+    jump: bool,
+}
+
+/// Recall a layout on a SuperSource: its boxes move there, each keeping
+/// its source.
+async fn super_source_layout(State(app): State<App>, Path(id): Path<String>, Json(r): Json<Recall>) -> ApiResult {
+    command(&app, |c| {
+        let j = c.super_source_index(&id)?;
+        c.recall_layout(j, &r.layout, !r.jump)
+    })
+}
+
+async fn layouts(State(app): State<App>) -> Json<Value> {
+    Json(json!(app.shared.control().ss_layouts))
+}
+
+/// A new layout or a layout's change: `from` (`ssrc-<n>`) takes that
+/// SuperSource's boxes (which are then in it), else `boxes`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LayoutBody {
+    id: Option<String>,
+    name: Option<String>,
+    from: Option<String>,
+    boxes: Option<Value>,
+}
+
+/// Add a layout (`id` optional: `layout-<n>`). The answer is the state
+/// with `layout`, the new layout's id.
+async fn layout_create(State(app): State<App>, Json(b): Json<LayoutBody>) -> ApiResult {
+    let mut c = app.shared.control();
+    let id = b.id.clone().unwrap_or_else(|| c.new_layout_id());
+    if c.layout(&id).is_ok() {
+        return Err(ApiError(StatusCode::CONFLICT, format!("layout {id:?} exists")));
+    }
+    match (&b.from, b.boxes) {
+        (Some(from), _) => {
+            let j = c.super_source_index(from)?;
+            c.save_layout(j, &id, Some(b.name.as_deref().unwrap_or("")))?;
+        }
+        (None, boxes) => {
+            let boxes = match boxes {
+                Some(v) => serde_json::from_value(v).map_err(|e| bad(format!("boxes: {e}")))?,
+                None => SsLayout::default().boxes,
+            };
+            c.set_layout(SsLayout {
+                id: id.clone(),
+                name: b.name.unwrap_or_default(),
+                boxes,
+            })?;
+        }
+    }
+    let mut v = c.snapshot();
+    v["layout"] = json!(id.trim());
+    Ok(Json(v))
+}
+
+/// Change a layout: `name`, `boxes` (the whole list), or `from` a
+/// SuperSource (its boxes now; it is in the layout then). The SuperSources
+/// in it do not move.
+async fn layout_patch(State(app): State<App>, Path(id): Path<String>, Json(b): Json<LayoutBody>) -> ApiResult {
+    command(&app, |c| {
+        let mut l = c.layout(&id)?.clone();
+        if let Some(from) = &b.from {
+            let j = c.super_source_index(from)?;
+            return c.save_layout(j, &id, b.name.as_deref());
+        }
+        if let Some(name) = b.name {
+            l.name = name;
+        }
+        if let Some(v) = b.boxes {
+            l.boxes = serde_json::from_value(v).map_err(|e| CommandError::bad(format!("boxes: {e}")))?;
+        }
+        c.set_layout(l)
+    })
+}
+
+async fn layout_delete(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
+    command(&app, |c| c.delete_layout(&id))
 }
 
 fn media_store(app: &App) -> crate::media::Store {
@@ -961,6 +1051,18 @@ mod tests {
         assert!(parse_keyer("me-1-key-0").is_err());
         assert!(parse_keyer("key").is_err());
         assert_eq!(parse_me("me-3").ok(), Some(3));
+    }
+
+    #[test]
+    fn layout_routes_sit_beside_the_supersources() {
+        // As in `router`: a static `layouts` next to `{id}` (axum panics on a clash).
+        let h = || async { "" };
+        let _: Router = Router::new()
+            .route("/api/v1/supersources/{id}", patch(h))
+            .route("/api/v1/supersources/{id}/boxes/{n}", patch(h))
+            .route("/api/v1/supersources/{id}/layout", post(h))
+            .route("/api/v1/supersources/layouts", get(h).post(h))
+            .route("/api/v1/supersources/layouts/{id}", patch(h).delete(h));
     }
 
     #[test]

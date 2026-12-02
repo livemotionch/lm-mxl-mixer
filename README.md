@@ -36,7 +36,9 @@ its audio bars from "VM PGM Audio") and preview.*
   PiP; DME box with position, size, crop and border), tied to the next
   transition or on their own (cut, auto); downstream keyers (luma, linear). Clean
   feed without DSKs and FTB.
-- **SuperSource**: up to 4 boxes over a background or art, moved eased.
+- **SuperSource**: up to 4 boxes over a background or art, moved eased;
+  stored layouts (where the boxes are, not what they show) recalled on any
+  SuperSource.
 - **Media pool**: stills uploaded over the API (PNG with alpha, JPEG, …),
   kept at the house format; media players `mp-n` show them as sources (key
   with the still's alpha, or a SuperSource background).

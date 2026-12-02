@@ -188,6 +188,23 @@ the first frame after the change; `jump: true` in a patch puts them there at
 once (a box dragged by hand). A SuperSource on the programme of ME 1 puts its
 art and enabled boxes' sources on air (tally).
 
+**Layouts.** The mixer keeps a list of SuperSource layouts (at most 64), the
+same for every SuperSource. A layout has an `id` (letters, digits, `-`, `_`),
+a `name` and its 4 `boxes`, each everything of a box but its `source`:
+`enabled`, `x`, `y`, `w`, `h`, `crop`, `fit`, `border`. Recalling a layout on a
+SuperSource puts its boxes there (over `rate_ms`, or at once with `jump`),
+each box keeping its source; what a box shows is chosen on its own and is
+never part of a layout. The SuperSource's `layout` is then that id;
+`layout_changed` (state) says its boxes were changed since (place, size,
+crop, fit, border or on/off of a box that is on; a box that is off only by
+being off). Saving a SuperSource's boxes into a layout (new or existing)
+puts the SuperSource in it. A changed or removed layout moves no
+SuperSource; one in a removed layout is in none. A first start has the
+presets `side` (2-up), `side-crop` (2-up tall), `three` (3-up), `quad`,
+`big` (1 + 2) and `pip`; a new SuperSource is in `side`. The layouts are
+saved with the state and in the config export; a state of 0.7 or older gets
+the presets, each SuperSource in the one its boxes are in, if any.
+
 ### 2.3b Media pool and media players
 
 The media pool holds pictures uploaded to the mixer. `MIXER_STILLS` (0–64,
@@ -293,6 +310,11 @@ during a transition).
 | `GET /supersources` | | SuperSources: `{id, config, moving}` |
 | `PATCH /supersources/{ssrc-n}` | partial SuperSource settings (§2.3a); `boxes` whole | SuperSource settings |
 | `PATCH /supersources/{ssrc-n}/boxes/{n}` | partial box (§2.3a) | One box (1-based) |
+| `POST /supersources/{ssrc-n}/layout` | `{layout, jump?}` | Recall a layout (§2.3a): the boxes go there, their sources stay |
+| `GET /supersources/layouts` | | The layouts: `[{id, name, boxes}]` (also `ss_layouts` in the state) |
+| `POST /supersources/layouts` | `{id?, name, from?: ssrc-n, boxes?}` | Add a layout (`id` default `layout-<n>`; `from`: that SuperSource's boxes, it is then in the layout); answers the state with `layout`, the id |
+| `PATCH /supersources/layouts/{id}` | `{name?, boxes?}` or `{from: ssrc-n, name?}` | Rename a layout, set its boxes, or save a SuperSource's boxes into it |
+| `DELETE /supersources/layouts/{id}` | | Remove a layout |
 | `GET /media` | | `{stills: [{index, still: {name, width, height, alpha, bytes, uploaded} \| null}], clips: [{index, clip: {…} \| null}], players: [{id, config: {still}}]}` |
 | `PUT /media/stills/{n}?name=` | the picture (any content type) | Upload a still into slot n (§2.3b); 422 if it isn't a picture |
 | `PATCH /media/stills/{n}` | `{name}` | Rename a still |
