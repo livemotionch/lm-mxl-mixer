@@ -148,6 +148,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
     let pool = StripPool::new(config.threads);
     // Sized by the topology; made again when it changes (between frames).
     let mut topology_rev = 0u64;
+    let mut outputs_changed = true;
     let mut sources: Vec<SourceKind> = Vec::new();
     let mut inputs: Vec<VideoInput> = Vec::new();
     let mut instances = Instances::default();
@@ -227,6 +228,13 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             ss_buf.resize_with(t.super_sources, || vec![0u8; frame_bytes]);
             ss_mixers.resize_with(t.super_sources, Mixer10::new);
             outputs.sync(&config, mes);
+            outputs_changed = true;
+            tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());
+        }
+
+        // Outputs opened (a new ME's) or closed: their mixers and counters.
+        if outputs.take_opened() || outputs_changed {
+            outputs_changed = false;
             mixers = (0..outputs.list.len()).map(|_| Mixer10::new()).collect();
             let mut st = lock(&shared.stats);
             let mut kept: HashMap<String, OutputStatus> = st.outputs.drain(..).map(|o| (o.key.clone(), o)).collect();
@@ -242,7 +250,6 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                     })
                 })
                 .collect();
-            tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());
         }
 
         // Routes from IS-05.
