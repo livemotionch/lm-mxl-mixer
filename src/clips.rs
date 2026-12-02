@@ -2,7 +2,9 @@
 //! to the mixer and kept as frames at its format.
 //!
 //! An upload (ProRes 4444, QuickTime Animation, VP9 WebM with alpha, an
-//! animated PNG or GIF, any video ffmpeg reads; opaque ones too) is decoded
+//! animated PNG or GIF, any video ffmpeg reads; opaque ones too; or a ZIP or
+//! TAR of numbered frames, TGA, PNG, TIFF, DPX, …, at a rate given with the
+//! upload, [`crate::sequence`]) is decoded
 //! at the mixer's frame rate (frames dropped or repeated), scaled keeping
 //! its shape (centred, transparent around it) and turned into v210a frames
 //! (the fill and the alpha as the key, like a still) in one file,
@@ -22,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::compositor::v210;
 use crate::media::{clean_name, rgba_to_v210a, Store, THUMB_H, THUMB_W};
 
-/// The largest clip upload, bytes.
-pub const MAX_UPLOAD: usize = 1 << 30;
+/// The largest clip upload, bytes (an archive of uncompressed frames).
+pub const MAX_UPLOAD: usize = 4 << 30;
 /// The longest clip, seconds.
 pub const MAX_SECONDS: f64 = 10.0;
 
@@ -48,6 +50,36 @@ pub struct ClipInfo {
     /// Frames the background mixes over from the cut frame (0: a cut)
     #[serde(default)]
     pub mix_frames: u32,
+    /// Made from an image sequence (an archive of frames)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<SequenceInfo>,
+}
+
+/// An image sequence a clip was made from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceInfo {
+    /// Pictures in the archive
+    pub files: u32,
+    /// Their type (`tga`, `png`, …)
+    pub format: String,
+    /// The rate they were played at, `n/d`
+    pub fps: String,
+}
+
+/// What a clip is decoded from: a video file, or the frames of an archive.
+struct Source {
+    args: Vec<std::ffi::OsString>,
+    sequence: Option<(SequenceInfo, Vec<PathBuf>, (u32, u32))>,
+    /// Frames unpacked from an archive (removed when done)
+    dir: Option<PathBuf>,
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Some(d) = &self.dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }
 
 /// A clip's frames: a read-only mapping of its v210a file.
@@ -113,6 +145,16 @@ impl Drop for Frames {
     }
 }
 
+/// `25 fps`, `29.97 fps`.
+fn fps_text(n: u32, d: u32) -> String {
+    let v = n as f64 / d.max(1) as f64;
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{} fps", v.round())
+    } else {
+        format!("{v:.2} fps")
+    }
+}
+
 /// A clip in the pool.
 pub struct Clip {
     pub info: ClipInfo,
@@ -141,10 +183,19 @@ impl Store {
     /// Turn the upload at [`Store::clip_upload_path`] into a clip in `slot`
     /// (0-based). The slot's earlier clip is replaced only when this works
     /// (its mapping stays valid while the engine still holds it).
-    pub fn import_clip(&self, slot: usize, name: &str) -> Result<Clip, String> {
+    /// `fps`: the rate of an image sequence (default the mixer's); a video
+    /// has its own.
+    pub fn import_clip(&self, slot: usize, name: &str, fps: Option<(u32, u32)>) -> Result<Clip, String> {
         let upload = self.clip_upload_path(slot);
         let tmp = self.clip_path(slot, "v210a.tmp");
-        let r = self.decode_clip(&upload, &tmp);
+        let source = match self.source(slot, &upload, fps) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&upload);
+                return Err(e);
+            }
+        };
+        let r = self.decode_clip(&source, &tmp);
         let (frames, alpha, width, height) = match r {
             Ok(v) => v,
             Err(e) => {
@@ -154,7 +205,7 @@ impl Store {
             }
         };
         let cut_frame = frames / 2;
-        let thumb = self.clip_thumb(&upload, cut_frame).unwrap_or_default();
+        let thumb = self.clip_thumb(&source, &upload, cut_frame).unwrap_or_default();
         let info = ClipInfo {
             name: clean_name(name),
             frames,
@@ -168,7 +219,9 @@ impl Store {
                 .unwrap_or(0),
             cut_frame,
             mix_frames: 0,
+            sequence: source.sequence.as_ref().map(|s| s.0.clone()),
         };
+        drop(source);
         let io = |e: std::io::Error| e.to_string();
         std::fs::rename(&tmp, self.clip_path(slot, "v210a")).map_err(io)?;
         std::fs::write(self.clip_path(slot, "png"), &thumb).map_err(io)?;
@@ -182,8 +235,46 @@ impl Store {
         })
     }
 
+    /// What to decode: the video at `file`, or the frames of the archive at
+    /// `file` (unpacked next to it) at `fps` (default: the mixer's rate).
+    fn source(&self, slot: usize, file: &Path, fps: Option<(u32, u32)>) -> Result<Source, String> {
+        let Some(kind) = crate::sequence::archive_kind(file) else {
+            return Ok(Source {
+                args: vec!["-i".into(), file.into()],
+                sequence: None,
+                dir: None,
+            });
+        };
+        let (n, d) = fps.unwrap_or((self.rate_n, self.rate_d));
+        let max_files = (MAX_SECONDS * n as f64 / d.max(1) as f64).floor() as u32;
+        let dir = self.clip_path(slot, "frames");
+        let mut source = Source {
+            args: Vec::new(),
+            sequence: None,
+            dir: Some(dir.clone()),
+        };
+        let u = crate::sequence::unpack(file, kind, &dir, max_files).map_err(|e| {
+            if e.starts_with("more than") {
+                format!("{e}: longer than {MAX_SECONDS} s at {}", fps_text(n, d))
+            } else {
+                e
+            }
+        })?;
+        source.args = vec!["-framerate".into(), format!("{n}/{d}").into(), "-start_number".into(), "0".into(), "-i".into(), u.pattern.clone().into()];
+        source.sequence = Some((
+            SequenceInfo {
+                files: u.files,
+                format: u.ext.clone(),
+                fps: format!("{n}/{d}"),
+            },
+            u.paths,
+            (n, d),
+        ));
+        Ok(source)
+    }
+
     /// Decode `src` into v210a frames in `out`: (frames, alpha, its size).
-    fn decode_clip(&self, src: &Path, out: &Path) -> Result<(u32, bool, u32, u32), String> {
+    fn decode_clip(&self, src: &Source, out: &Path) -> Result<(u32, bool, u32, u32), String> {
         let (w, h) = (self.width, self.height);
         let vf = format!(
             "fps={}/{},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0",
@@ -191,8 +282,8 @@ impl Store {
         );
         let max = (MAX_SECONDS * self.rate_n as f64 / self.rate_d.max(1) as f64).ceil() as u32;
         let mut child = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-nostdin", "-v", "info", "-i"])
-            .arg(src)
+            .args(["-hide_banner", "-nostdin", "-v", "info"])
+            .args(&src.args)
             .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -240,19 +331,28 @@ impl Store {
         }
         if frames == 0 || !status.success() {
             let last = log.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no frames");
-            return Err(format!("not a video ffmpeg reads ({})", last.trim()));
+            let what = if src.sequence.is_some() { "frames ffmpeg reads" } else { "a video ffmpeg reads" };
+            return Err(format!("not {what} ({})", last.trim()));
         }
         let (sw, sh) = crate::media::source_size(&log).unwrap_or((w as u32, h as u32));
         Ok((frames, alpha, sw, sh))
     }
 
-    /// A PNG thumbnail of frame `frame` (at the mixer's rate) of `src`.
-    fn clip_thumb(&self, src: &Path, frame: u32) -> Result<Vec<u8>, String> {
+    /// A PNG thumbnail of frame `frame` (at the mixer's rate): of the video
+    /// `file`, or the sequence's picture shown then.
+    fn clip_thumb(&self, src: &Source, file: &Path, frame: u32) -> Result<Vec<u8>, String> {
         let t = frame as f64 * self.rate_d as f64 / self.rate_n.max(1) as f64;
         let vf = format!("scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease,format=rgba");
+        let input: Vec<std::ffi::OsString> = match &src.sequence {
+            Some((_, paths, (n, d))) => {
+                let i = ((t * *n as f64 / *d as f64).floor() as usize).min(paths.len().saturating_sub(1));
+                vec!["-i".into(), paths[i].clone().into()]
+            }
+            None => vec!["-ss".into(), format!("{t:.3}").into(), "-i".into(), file.into()],
+        };
         let out = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &format!("{t:.3}"), "-i"])
-            .arg(src)
+            .args(["-hide_banner", "-nostdin", "-v", "error"])
+            .args(&input)
             .args(["-frames:v", "1", "-vf", &vf, "-f", "image2", "-c:v", "png", "pipe:1"])
             .stdin(Stdio::null())
             .output()
@@ -274,7 +374,9 @@ impl Store {
                 let ok = std::fs::metadata(&path).is_ok_and(|m| m.len() as usize == info.frames as usize * self.frame_bytes());
                 if !ok {
                     let tmp = self.clip_path(slot, "v210a.tmp");
-                    match self.decode_clip(&self.clip_path(slot, "src"), &tmp) {
+                    let fps = info.sequence.as_ref().and_then(|s| crate::sequence::parse_fps(&s.fps));
+                    let r = self.source(slot, &self.clip_path(slot, "src"), fps).and_then(|s| self.decode_clip(&s, &tmp));
+                    match r {
                         Ok(_) => {
                             let _ = std::fs::rename(&tmp, &path);
                         }
@@ -311,6 +413,7 @@ impl Store {
         for ext in ["json", "v210a", "png", "src", "upload", "v210a.tmp"] {
             let _ = std::fs::remove_file(self.clip_path(slot, ext));
         }
+        let _ = std::fs::remove_dir_all(self.clip_path(slot, "frames"));
     }
 
     /// Keep a clip's info (name, cut).
@@ -351,7 +454,7 @@ mod tests {
             .unwrap();
         assert!(st.success());
         std::fs::rename(&src, store.clip_upload_path(0)).unwrap();
-        let clip = store.import_clip(0, "sting.mov").unwrap();
+        let clip = store.import_clip(0, "sting.mov", None).unwrap();
         assert_eq!(clip.info.frames, 50);
         assert_eq!(clip.info.cut_frame, 25);
         assert!(clip.info.alpha);
@@ -369,9 +472,58 @@ mod tests {
             .unwrap();
         assert!(st.success());
         std::fs::rename(store.dir.join("long.mov"), store.clip_upload_path(1)).unwrap();
-        let err = store.import_clip(1, "long.mov").err().unwrap();
+        let err = store.import_clip(1, "long.mov", None).err().unwrap();
         assert!(err.contains("longer"), "{err}");
         store.remove_clip(0);
         assert!(store.load_clips(1)[0].is_none());
+    }
+
+    #[test]
+    fn import_a_targa_sequence_at_half_rate() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            dir: dir.path().join("media"),
+            ffmpeg: "ffmpeg".into(),
+            width: 96,
+            height: 54,
+            rate_n: 50,
+            rate_d: 1,
+        };
+        std::fs::create_dir_all(&store.dir).unwrap();
+        // 10 TGA frames with alpha, numbered without padding (f_1 .. f_10).
+        let frames = dir.path().join("tga");
+        std::fs::create_dir_all(&frames).unwrap();
+        let st = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=red@0.5:s=64x36:r=25:d=0.4,format=rgba", "-c:v", "targa", "-start_number", "1"])
+            .arg(frames.join("f_%d.tga"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let mut b = tar::Builder::new(std::fs::File::create(store.clip_upload_path(0)).unwrap());
+        b.append_dir_all("sting", &frames).unwrap();
+        b.finish().unwrap();
+        drop(b);
+        // At 25 fps in a 50p mixer: every frame twice.
+        let clip = store.import_clip(0, "sting.tar", Some((25, 1))).unwrap();
+        assert_eq!(clip.info.frames, 20);
+        assert!(clip.info.alpha);
+        assert_eq!((clip.info.width, clip.info.height), (64, 36));
+        let seq = clip.info.sequence.clone().unwrap();
+        assert_eq!((seq.files, seq.format.as_str(), seq.fps.as_str()), (10, "tga", "25/1"));
+        assert!(clip.thumb.starts_with(b"\x89PNG"));
+        assert!(!store.dir.join("clip-1.frames").exists(), "unpacked frames removed");
+        // Made again from the archive (another format): same length.
+        std::fs::remove_file(store.dir.join("clip-1.v210a")).unwrap();
+        assert_eq!(store.load_clips(1)[0].as_ref().unwrap().info.frames, 20);
+        // Too long at its rate: 10 frames at 0.5 fps are 20 s.
+        let mut b = tar::Builder::new(std::fs::File::create(store.clip_upload_path(1)).unwrap());
+        b.append_dir_all("sting", &frames).unwrap();
+        b.finish().unwrap();
+        drop(b);
+        let err = store.import_clip(1, "slow.tar", Some((1, 2))).err().unwrap();
+        assert!(err.contains("longer than"), "{err}");
     }
 }

@@ -150,6 +150,7 @@ curl -X POST $U/mixer/fade-to-black -H "$J" -d '{"me":1}'
 curl -X PUT "$U/media/stills/1?name=logo.png" --data-binary @logo.png   # media pool
 curl -X PATCH $U/media/players/mp-1 -H "$J" -d '{"still":1}'
 curl -X PUT "$U/media/clips/1?name=sting.mov" --data-binary @sting.mov   # a stinger clip
+curl -X PUT "$U/media/clips/2?name=sting&fps=25" --data-binary @sting_tga.zip   # TGA frames at 25 fps
 curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":{"clip":1}}'
 curl $U/state; curl http://HOST:8180/metrics
 ```

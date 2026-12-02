@@ -10,5 +10,6 @@ pub mod compositor;
 pub mod mxlio;
 pub mod nmos;
 pub mod preview;
+pub mod sequence;
 pub mod tally;
 pub mod vision;

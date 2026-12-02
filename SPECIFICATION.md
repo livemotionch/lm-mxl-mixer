@@ -176,12 +176,17 @@ the state or the config export.
 
 **Clips** (`MIXER_CLIPS`, 0–8, default 4 slots): a video with or without
 alpha (ProRes 4444, QuickTime Animation, VP9 WebM with alpha, animated PNG or
-GIF, anything ffmpeg reads; at most 1 GB, streamed to disk) is decoded at the
+GIF, anything ffmpeg reads; at most 4 GB, streamed to disk) or an **image
+sequence** (a ZIP or TAR of numbered frames: TGA, PNG, TIFF, DPX, EXR, JPEG,
+BMP, WebP, SGI; all of one type; taken in natural name order, `f_2` before
+`f_10`; folders, hidden files and `__MACOSX` ignored; played at `?fps=`, e.g.
+`25` in a 50p show, default the house rate) is decoded at the
 house rate (frames dropped or repeated) and size (shape kept, transparent
 around it) into v210a frames, at most 10 s, kept as
 `MIXER_STATE_DIR/media/clip-<n>.v210a` and mapped into memory (read ahead:
 the frames are in the page cache, 8.3 MB per 1080p frame). `{name, frames,
-width, height, alpha, bytes, uploaded, cut_frame, mix_frames}`; the cut frame
+width, height, alpha, bytes, uploaded, cut_frame, mix_frames, sequence?:
+{files, format, fps}}`; the cut frame
 starts at the middle, the mix at 0. A clip is played by a stinger (§2.2);
 media players show stills only.
 
@@ -256,7 +261,7 @@ during a transition).
 | `PATCH /media/stills/{n}` | `{name}` | Rename a still |
 | `DELETE /media/stills/{n}` | | Empty a slot |
 | `GET /media/stills/{n}/thumb` | | The still's thumbnail (PNG) |
-| `PUT /media/clips/{n}?name=` | the video (any content type) | Upload a clip into slot n (§2.3b); 422 if it isn't a video or is longer than 10 s |
+| `PUT /media/clips/{n}?name=&fps=` | the video, or a ZIP or TAR of frames (any content type) | Upload a clip into slot n (§2.3b); `fps`: a sequence's rate; 422 if it isn't a video or frames, or is longer than 10 s |
 | `PATCH /media/clips/{n}` | `{name?, cut_frame?, mix_frames?}` | A clip's name and stinger cut |
 | `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Empty a clip slot; its thumbnail (the cut frame, PNG) |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |

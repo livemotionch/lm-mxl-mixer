@@ -551,6 +551,8 @@ async fn media(State(app): State<App>) -> Json<Value> {
 #[derive(Deserialize, Default)]
 struct UploadQuery {
     name: Option<String>,
+    /// The rate of an image sequence (`25`, `29.97`, `30000/1001`)
+    fps: Option<String>,
 }
 
 /// Upload a still into slot `n` (1-based): the request body is the picture
@@ -632,6 +634,10 @@ async fn clip_upload(State(app): State<App>, Path(n): Path<usize>, Query(q): Que
     use http_body_util::BodyExt;
     use tokio::io::AsyncWriteExt;
     let slot = app.shared.control().clip_index(n)?;
+    let fps = match q.fps.as_deref().filter(|s| !s.trim().is_empty()) {
+        None => None,
+        Some(s) => Some(crate::sequence::parse_fps(s).ok_or_else(|| bad(format!("fps {s:?}: expected 25, 29.97 or 30000/1001")))?),
+    };
     let store = media_store(&app);
     let name = q.name.unwrap_or_else(|| format!("Clip {n}"));
     let _one = UPLOADS.lock().await;
@@ -657,7 +663,7 @@ async fn clip_upload(State(app): State<App>, Path(n): Path<usize>, Query(q): Que
         let _ = std::fs::remove_file(&path);
         return Err(bad("the request body is the video"));
     }
-    let clip = tokio::task::spawn_blocking(move || store.import_clip(slot, &name))
+    let clip = tokio::task::spawn_blocking(move || store.import_clip(slot, &name, fps))
         .await
         .map_err(|e| internal(e.to_string()))?
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
