@@ -187,6 +187,10 @@ pub struct Saved {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<Topology>,
     pub labels: BTreeMap<String, String>,
+    /// The order of the sources on the buses (missing in states of 0.8 and
+    /// older, and empty: the topology's order)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
     pub mes: Vec<MeSettings>,
     pub super_sources: Vec<SuperSourceConfig>,
     /// The SuperSource layouts (missing in states of 0.7 and older: the
@@ -225,7 +229,11 @@ pub struct FrameAll {
 }
 
 pub struct Control {
+    /// The sources in the engine's order (the topology's: ids never move)
     pub sources: Vec<SourceDef>,
+    /// The same ids in the order of the buses' buttons (the operator's),
+    /// [`Control::set_order`]; the state lists the sources in this order
+    pub order: Vec<String>,
     pub mes: Vec<Me>,
     pub settings: Vec<MeSettings>,
     pub tally: Vec<Tally>,
@@ -259,6 +267,7 @@ impl Control {
         let mut c = Control {
             tally: Vec::new(),
             sources: Vec::new(),
+            order: Vec::new(),
             mes: Vec::new(),
             settings: Vec::new(),
             tally_targets: config.tsl_targets.clone(),
@@ -409,10 +418,25 @@ impl Control {
             .iter()
             .map(|id| SourceDef {
                 id: id.clone(),
-                label: labels.get(id).cloned().unwrap_or_else(|| Self::default_label(id, t)),
+                // Its own name follows the topology (SuperSource → SuperSource 1).
+                label: labels
+                    .get(id)
+                    .filter(|l| **l != Self::default_label(id, &self.topology))
+                    .cloned()
+                    .unwrap_or_else(|| Self::default_label(id, t)),
                 kind: Self::kind_of(id),
             })
             .collect();
+        // The order: what stays keeps its place, a new source goes after the
+        // one before it in the topology's order (a new input after the last
+        // input), the first of all at the front.
+        self.order.retain(|id| ids.contains(id));
+        for (k, id) in ids.iter().enumerate() {
+            if !self.order.contains(id) {
+                let at = ids[..k].iter().rev().find_map(|p| self.order.iter().position(|x| x == p)).map_or(0, |i| i + 1);
+                self.order.insert(at, id.clone());
+            }
+        }
         let n = self.sources.len();
         let map = |i: usize| -> Option<usize> { old.get(i).and_then(|id| ids.iter().position(|x| x == id)) };
         let gone = |id: &Option<String>| id.as_deref().is_some_and(|s| s != "black" && !ids.iter().any(|x| x == s));
@@ -1021,11 +1045,37 @@ impl Control {
             .source_index(source)
             .ok_or_else(|| CommandError::not_found(format!("no source {source:?}")))?;
         let label = label.trim();
-        if label.is_empty() || label.len() > 64 {
-            return Err(CommandError::bad("label: 1–64 characters"));
+        if label.chars().count() > 64 {
+            return Err(CommandError::bad("label: at most 64 characters"));
         }
-        self.sources[i].label = label.to_string();
+        // Empty: its own name again (In 3, MP 1, ...).
+        self.sources[i].label = if label.is_empty() { Self::default_label(source, &self.topology) } else { label.to_string() };
         self.changed();
+        Ok(())
+    }
+
+    /// The order of the buses' buttons: the given ids in that order, then
+    /// any source not given in the order it had. An id that is no source (any
+    /// more) is left out; one given twice is refused.
+    pub fn set_order(&mut self, ids: &[String]) -> CmdResult {
+        let mut order: Vec<String> = Vec::with_capacity(self.order.len());
+        for id in ids {
+            if order.contains(id) {
+                return Err(CommandError::bad(format!("order: {id:?} twice")));
+            }
+            if self.source_index(id).is_some() {
+                order.push(id.clone());
+            }
+        }
+        for id in &self.order {
+            if !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        if order != self.order {
+            self.order = order;
+            self.changed();
+        }
         Ok(())
     }
 
@@ -1172,6 +1222,7 @@ impl Control {
         Saved {
             topology: Some(self.topology.clone()),
             labels: self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect(),
+            order: self.order.clone(),
             mes: self.settings.clone(),
             super_sources: self.super_sources.clone(),
             ss_layouts: Some(self.ss_layouts.clone()),
@@ -1194,6 +1245,11 @@ impl Control {
         for (id, label) in &saved.labels {
             if let Err(e) = self.set_label(id, label) {
                 warnings.push(format!("label {id}: {}", e.message));
+            }
+        }
+        if !saved.order.is_empty() {
+            if let Err(e) = self.set_order(&saved.order) {
+                warnings.push(format!("order: {}", e.message));
             }
         }
         for (m, s) in saved.mes.iter().enumerate().take(self.mes.len()) {
@@ -1285,9 +1341,13 @@ impl Control {
             "revision": self.revision,
             "topology": self.topology,
             "limits": LIMITS,
-            "sources": self.sources.iter().zip(&self.tally).map(|(s, t)| json!({
-                "id": s.id, "label": s.label, "kind": s.kind, "tally": t,
-            })).collect::<Vec<_>>(),
+            // In the order of the buses' buttons; `name` is its own (In 3, MP 1),
+            // what an empty label gives.
+            "sources": self.order.iter().filter_map(|id| self.source_index(id)).map(|i| {
+                let s = &self.sources[i];
+                json!({ "id": s.id, "label": s.label, "name": Self::default_label(&s.id, &self.topology), "kind": s.kind, "tally": self.tally[i] })
+            }).collect::<Vec<_>>(),
+            "ordered": true,
             "mes": mes,
             "super_sources": self.super_sources.iter().enumerate().map(|(j, c)| json!({
                 "id": format!("ssrc-{}", j + 1),
@@ -1498,6 +1558,49 @@ mod tests {
         assert_eq!(c.cut(3).unwrap_err().status, 404);
         c.preview(1, Some("black")).unwrap();
         assert_eq!(c.mes[0].preview(), None);
+    }
+
+    #[test]
+    fn order_of_the_buttons_is_kept_and_followed() {
+        let mut c = Control::new(&config());
+        let ids = |c: &Control| c.snapshot()["sources"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&c), vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2", "ssrc-1", "mp-1"]);
+        // Given ids first, the rest after in their order; a gone id left out; twice refused.
+        c.set_order(&["mp-1".into(), "in-3".into(), "nope".into()]).unwrap();
+        assert_eq!(ids(&c), vec!["mp-1", "in-3", "in-1", "in-2", "in-4", "key-1", "me-2", "ssrc-1"]);
+        assert_eq!(c.set_order(&["in-1".into(), "in-1".into()]).unwrap_err().status, 400);
+        // The engine's order does not move.
+        assert_eq!(c.sources[0].id, "in-1");
+        // A new input after the last input, a new player after the player; a removed one goes.
+        let mut t = c.topology().clone();
+        t.inputs = 5;
+        t.media_players = 2;
+        c.set_topology(t.clone(), true).unwrap();
+        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-3", "in-1", "in-2", "in-4", "in-5", "key-1", "me-2", "ssrc-1"]);
+        t.inputs = 2;
+        c.set_topology(t, true).unwrap();
+        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-1", "in-2", "key-1", "me-2", "ssrc-1"]);
+        // Saved and applied.
+        let saved = c.saved();
+        let mut d = Control::new(&config());
+        assert!(d.apply(&saved).is_empty());
+        assert_eq!(ids(&d), ids(&c));
+    }
+
+    #[test]
+    fn a_label_emptied_is_its_own_name_again() {
+        let mut c = Control::new(&config());
+        c.set_label("in-2", "Cam wide").unwrap();
+        assert_eq!(c.snapshot()["sources"][1]["label"], "Cam wide");
+        assert_eq!(c.snapshot()["sources"][1]["name"], "In 2");
+        c.set_label("in-2", " ").unwrap();
+        assert_eq!(c.snapshot()["sources"][1]["label"], "In 2");
+        // The name follows the topology: SuperSource, then SuperSource 1 with two.
+        let mut t = c.topology().clone();
+        t.super_sources = 2;
+        c.set_topology(t, true).unwrap();
+        let ss = c.sources.iter().find(|s| s.id == "ssrc-1").unwrap();
+        assert_eq!(ss.label, "SuperSource 1");
     }
 
     #[test]

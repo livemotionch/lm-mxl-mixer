@@ -165,11 +165,13 @@ curl -X PUT "$U/media/clips/2?name=sting&fps=25" --data-binary @sting_tga.zip   
 curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":{"clip":1}}'
 curl -X PATCH $U/topology -H "$J" -d '{"inputs":10}'                   # two more inputs, now
 curl -X PATCH $U/topology -H "$J" -d '{"mes":[{"keyers":2,"dsks":2},{"keyers":1,"dsks":0}]}'   # a second ME
+curl -X PATCH $U/sources/ssrc-1 -H "$J" -d '{"label":"Split"}'        # rename ("" : its own name again)
+curl -X PUT $U/sources/order -H "$J" -d '{"order":["mp-1","in-1"]}'    # MP 1, In 1 first on the buses
 curl $U/state; curl http://HOST:8180/metrics
 ```
 
 The full list (state, WebSocket, buses, take, cut, auto, T-bar, FTB,
-transitions, next-transition ties, keyers, labels, tally and TSL receivers,
+transitions, next-transition ties, keyers, labels and the buttons' order, tally and TSL receivers,
 inputs, outputs, preview, config export and import, health) is in
 [SPECIFICATION.md §3](SPECIFICATION.md#3-control).
 

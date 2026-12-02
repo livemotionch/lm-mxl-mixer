@@ -137,6 +137,11 @@ struct LabelBody {
 }
 
 #[derive(Deserialize)]
+struct OrderBody {
+    order: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct TallyTargets {
     #[serde(alias = "receivers")]
     targets: Vec<Value>,
@@ -191,6 +196,7 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/inputs", get(inputs))
         .route("/api/v1/outputs", get(outputs))
         .route("/api/v1/preview", get(preview))
+        .route("/api/v1/sources/order", put(order))
         .route("/api/v1/sources/{id}", patch(label))
         .route("/api/v1/mixer/preview", post(set_preview))
         .route("/api/v1/mixer/program", post(set_program))
@@ -348,6 +354,10 @@ async fn push(app: App, mut socket: WebSocket) {
 
 async fn label(State(app): State<App>, Path(id): Path<String>, Json(b): Json<LabelBody>) -> ApiResult {
     command(&app, |c| c.set_label(&id, &b.label))
+}
+
+async fn order(State(app): State<App>, Json(b): Json<OrderBody>) -> ApiResult {
+    command(&app, |c| c.set_order(&b.order))
 }
 
 async fn set_preview(State(app): State<App>, Json(b): Json<SourceBody>) -> ApiResult {

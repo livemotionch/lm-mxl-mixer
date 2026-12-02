@@ -294,7 +294,7 @@ during a transition).
 
 | Method, path | Body | What |
 | --- | --- | --- |
-| `GET /state` (`/console`) | | `topology` and `limits` (§1.5), sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
+| `GET /state` (`/console`) | | `topology` and `limits` (§1.5), sources in the buses' order (`ordered`: true) with label, own `name` and tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
 | `GET /topology` | | `{topology: {inputs, key_inputs, mes: [{keyers, dsks}], super_sources, media_players, stills, clips}, limits}` |
 | `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the guard (999 of each), 409 when it takes away something on air (unless `force=true`) or a media slot that holds something |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
@@ -310,7 +310,8 @@ during a transition).
 | `GET /keyers` | | All keyers |
 | `PATCH /keyers/{id}` | partial keyer settings (§2.3), `enabled` (FlowXer: on/off) | Keyer settings |
 | `POST /keyers/{id}/auto`, `/keyers/{id}/cut` | `{on?}` | Fade or cut on/off (toggle without `on`) |
-| `PATCH /sources/{id}` | `{label}` | Button and TSL label |
+| `PATCH /sources/{id}` | `{label}` | Button and TSL label; empty: its own name again (`In 3`, `MP 1`, the state's `name`) |
+| `PUT /sources/order` | `{order: [id, …]}` | The order of the buses' buttons: these first, the rest after in the order they had; an id that is no source is left out, one given twice is refused (400). The engine's own order (ids) does not move |
 | `GET /supersources` | | SuperSources: `{id, config, moving}` |
 | `PATCH /supersources/{ssrc-n}` | partial SuperSource settings (§2.3a); `boxes` whole | SuperSource settings |
 | `PATCH /supersources/{ssrc-n}/boxes/{n}` | partial box (§2.3a) | One box (1-based) |
@@ -341,7 +342,7 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 ### 3.2 Saved state
 
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
-shutdown): the topology (§1.5), source labels, per ME the buses, transition, ties, FTB time and the
+shutdown): the topology (§1.5), source labels and their order, per ME the buses, transition, ties, FTB time and the
 keyer settings, the SuperSources, what each media player shows, the TSL
 receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.
