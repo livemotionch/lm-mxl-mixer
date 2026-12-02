@@ -323,6 +323,34 @@ mod tests {
     }
 
     #[test]
+    fn a_still_keys_with_its_alpha() {
+        use crate::compositor::kernels10::BLACK10;
+        use crate::compositor::mixer10::Mixer10;
+        use crate::engine::scene::{KeyMode, KeyerConfig};
+        let (w, h) = (96, 54);
+        // Opaque blue in the left half, transparent on the right.
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w / 2 {
+                rgba[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        let (still, _) = rgba_to_v210a(&rgba, w, h);
+        let white = argb_to_ycbcr10(0xFFFF_FFFF);
+        let mut out = vec![0u8; v210::frame_bytes(w, h, false)];
+        let cfg = KeyerConfig { mode: KeyMode::Linear, clip: 0.0, gain: 1.0, ..Default::default() };
+        let layers = vec![
+            crate::compositor::mixer10::Layer10::color(0xFFFF_FFFF, 1.0),
+            cfg.layer(Source10::new(&still, w, h, true).unwrap(), 1.0, true),
+        ];
+        Mixer10::new().draw(&mut out, w, h, &layers, Some(BLACK10), None, 1.0);
+        let stride = v210::line_bytes(w);
+        let luma = |x: usize, y: usize| v210::sample(&out[y * stride..(y + 1) * stride], 2 * x + 1);
+        assert_eq!(luma(10, 10), argb_to_ycbcr10(0xFF00_00FF)[0], "the still where it is opaque");
+        assert_eq!(luma(80, 10), white[0], "what is under it where it is transparent");
+    }
+
+    #[test]
     fn names_and_log() {
         assert_eq!(clean_name("C:\\pics\\logo.png"), "logo.png");
         assert_eq!(clean_name("  "), "Still");
