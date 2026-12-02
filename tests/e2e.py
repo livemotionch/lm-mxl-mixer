@@ -8,8 +8,9 @@ clean-feed flows with `mxl-grab`:
 
   cut, mix (T-bar halfway), hard wipe (T-bar), auto mix to the end, DSK (linear
   key from the v210a source) on PGM but not on the clean feed, FTB, the
-  programme of a second ME re-entered into ME 1, a PiP box, no missed output
-  grains, metrics, NMOS resources, config export/import.
+  programme of a second ME re-entered into ME 1, a PiP box, an input and an
+  ME added and removed at run time (receivers, senders, pictures), no missed
+  output grains, metrics, NMOS resources, config export/import.
 
     BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py [/Volumes/mxl/lmtest]
 
@@ -223,6 +224,39 @@ def main():
     check("metrics: no missed frames", missed == ["lm_mixer_frames_missed_total 0"], str(missed))
     check("metrics: mix time per output", 'lm_mixer_mix_seconds_count{output="pgm"}' in metrics)
 
+    # Topology at run time: an input and an ME added, routed and on air,
+    # without a restart; an ME on air is not taken away; ME 3 removed.
+    def labels(kind):
+        return {r["label"] for r in call("GET", f"{node}/x-nmos/node/v1.3/{kind}")}
+    topo = call("GET", f"{API}/topology")["topology"]
+    topo["inputs"] = 5
+    topo["mes"].append({"keyers": 1, "dsks": 0})
+    r = call("PUT", f"{API}/topology", topo)
+    check("topology: in-5 and ME 3 added", r["topology"]["inputs"] == 5 and len(r["topology"]["mes"]) == 3, str(r))
+    time.sleep(0.5)
+    check("topology: receiver VM In 5 Video", "VM In 5 Video" in labels("receivers"))
+    check("topology: senders of ME 3", {"VM ME3 PGM Video", "VM ME3 PVW Video"} <= labels("senders"), sorted(labels("senders")))
+    receivers = {r["label"]: r for r in call("GET", f"{node}/x-nmos/node/v1.3/receivers")}
+    route("VM In 5 Video", pattern_domain, flows[2])
+    time.sleep(0.5)
+    call("POST", f"{API}/mixer/program", {"me": 3, "source": "in-5"})
+    call("POST", f"{API}/mixer/program", {"me": 1, "source": "me-3"}); settle()
+    check("topology: in-5 through ME 3 on PGM", near(pgm(c)[0], C[2]), f"{pgm(c)}")
+    try:
+        call("PATCH", f"{API}/topology", {"mes": topo["mes"][:2]})
+        check("topology: ME 3 on air is not taken away", False)
+    except RuntimeError as e:
+        check("topology: ME 3 on air is not taken away", ": 409 " in str(e), str(e))
+    call("POST", f"{API}/mixer/program", {"me": 1, "source": "me-2"}); settle()
+    r = call("PATCH", f"{API}/topology", {"mes": topo["mes"][:2]})
+    time.sleep(0.5)
+    check("topology: ME 3 removed", len(r["topology"]["mes"]) == 2 and "VM ME3 PGM Video" not in labels("senders"),
+          str(r["warnings"]))
+    check("topology: PGM unchanged", near(pgm(c)[0], C[1]), f"{pgm(c)}")
+    metrics = call("GET", f"http://127.0.0.1:{WEB}/metrics")
+    missed = [l for l in metrics.splitlines() if l.startswith("lm_mixer_frames_missed_total")]
+    check("topology: no missed frames", missed == ["lm_mixer_frames_missed_total 0"], str(missed))
+
     exported = call("GET", f"{API}/config/export")
     imported = call("POST", f"{API}/config/import", exported)
     check("config export/import", imported.get("warnings") == [], str(imported.get("warnings")))
@@ -237,6 +271,8 @@ def main():
     st = call("GET", f"{API}/state")
     check("restart restores state and routes", st["mes"][0]["program"] == "me-2" and near(pgm(c)[0], C[1]),
           f"{st['mes'][0]['program']} {pgm(c)}")
+    check("restart keeps the topology (not MIXER_INPUTS)", st["topology"]["inputs"] == 5
+          and "VM In 5 Video" in labels("receivers"), str(st["topology"]))
 
 
 if __name__ == "__main__":

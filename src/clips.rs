@@ -445,10 +445,11 @@ impl Store {
         Ok(out.stdout)
     }
 
-    /// The clips kept on disk (`slots` of them). Frames of another format
-    /// are made again from the upload.
-    pub fn load_clips(&self, slots: usize) -> Vec<Option<Clip>> {
-        (0..slots)
+    /// The clips kept on disk in `slots` (0-based; index `i` of the result
+    /// is slot `slots.start + i`). Frames of another format are made again
+    /// from the upload.
+    pub fn load_clips(&self, slots: std::ops::Range<usize>) -> Vec<Option<Clip>> {
+        slots
             .map(|slot| {
                 let info: ClipInfo = serde_json::from_slice(&std::fs::read(self.clip_path(slot, "json")).ok()?).ok()?;
                 let thumb: Arc<[u8]> = std::fs::read(self.clip_path(slot, "png")).unwrap_or_default().into();
@@ -553,7 +554,7 @@ mod tests {
         let mid = (45 * STRIP_TILES * STRIP_W + 80) * 4;
         assert!(rgba[mid] > 200 && rgba[mid + 1] < 40 && (100..160).contains(&rgba[mid + 3]), "{:?}", &rgba[mid..mid + 4]);
         // Kept: loaded again.
-        let loaded = store.load_clips(2);
+        let loaded = store.load_clips(0..2);
         assert!(loaded[1].is_none());
         assert_eq!(loaded[0].as_ref().unwrap().info, clip.info);
         // Too long.
@@ -567,7 +568,7 @@ mod tests {
         let err = store.import_clip(1, "long.mov", None).err().unwrap();
         assert!(err.contains("longer"), "{err}");
         store.remove_clip(0);
-        assert!(store.load_clips(1)[0].is_none());
+        assert!(store.load_clips(0..1)[0].is_none());
     }
 
     #[test]
@@ -609,7 +610,7 @@ mod tests {
         assert!(!store.dir.join("clip-1.frames").exists(), "unpacked frames removed");
         // Made again from the archive (another format): same length.
         std::fs::remove_file(store.dir.join("clip-1.v210a")).unwrap();
-        assert_eq!(store.load_clips(1)[0].as_ref().unwrap().info.frames, 20);
+        assert_eq!(store.load_clips(0..1)[0].as_ref().unwrap().info.frames, 20);
         // Too long at its rate: 10 frames at 0.5 fps are 20 s.
         let mut b = tar::Builder::new(std::fs::File::create(store.clip_upload_path(1)).unwrap());
         b.append_dir_all("sting", &frames).unwrap();

@@ -12,4 +12,5 @@ pub mod nmos;
 pub mod preview;
 pub mod sequence;
 pub mod tally;
+pub mod topology;
 pub mod vision;

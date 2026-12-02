@@ -13,6 +13,7 @@ pub mod outputs;
 pub mod scene;
 pub mod supersource;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -101,8 +102,9 @@ pub struct EngineStats {
 /// What the engine and the rest share.
 pub struct Shared {
     pub control: Mutex<Control>,
-    /// Routes of the input and key receivers (by source index)
-    pub routes: Mutex<Vec<Option<Route>>>,
+    /// Routes of the input and key receivers, by receiver key (`in-1`,
+    /// `key-1`, ...)
+    pub routes: Mutex<HashMap<String, Route>>,
     pub stats: Mutex<EngineStats>,
     pub stop: AtomicBool,
     /// Frames for the preview encoder
@@ -113,14 +115,15 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(control: Control, inputs: usize) -> Arc<Shared> {
+    /// `audio_inputs`: the audio receivers (the inputs at start).
+    pub fn new(control: Control, audio_inputs: usize) -> Arc<Shared> {
         Arc::new(Shared {
             control: Mutex::new(control),
-            routes: Mutex::new(vec![None; inputs]),
+            routes: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             stop: AtomicBool::new(false),
             preview: Mutex::new(None),
-            audio_routes: Mutex::new(vec![None; inputs]),
+            audio_routes: Mutex::new(vec![None; audio_inputs]),
             audio: Mutex::new(audio::AudioStats::default()),
         })
     }
@@ -143,21 +146,19 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
     let frame_bytes = v210::frame_bytes(width, height, false);
     let interval = config.interval();
     let pool = StripPool::new(config.threads);
-    let sources: Vec<SourceKind> = lock(&shared.control).sources.iter().map(|s| s.kind).collect();
-    let n_inputs = config.inputs + config.key_inputs;
-    let mut inputs: Vec<VideoInput> = lock(&shared.control).sources[..n_inputs]
-        .iter()
-        .map(|s| VideoInput::new(s.id.clone()))
-        .collect();
+    // Sized by the topology; made again when it changes (between frames).
+    let mut topology_rev = 0u64;
+    let mut sources: Vec<SourceKind> = Vec::new();
+    let mut inputs: Vec<VideoInput> = Vec::new();
     let mut instances = Instances::default();
-    let mes = config.mes;
+    let mut mes = 0usize;
     // Programmes of MEs 2.. (re-entry and their outputs).
-    let mut me_buf: Vec<Vec<u8>> = (0..mes).map(|m| if m == 0 { Vec::new() } else { vec![0u8; frame_bytes] }).collect();
-    let mut mixers: Vec<Mixer10> = (0..outputs.list.len()).map(|_| Mixer10::new()).collect();
-    let mut me_mixers: Vec<Mixer10> = (0..mes).map(|_| Mixer10::new()).collect();
+    let mut me_buf: Vec<Vec<u8>> = Vec::new();
+    let mut mixers: Vec<Mixer10> = Vec::new();
+    let mut me_mixers: Vec<Mixer10> = Vec::new();
     // SuperSources, drawn before the MEs in the frames they are used.
-    let mut ss_buf: Vec<Vec<u8>> = (0..config.super_sources).map(|_| vec![0u8; frame_bytes]).collect();
-    let mut ss_mixers: Vec<Mixer10> = (0..config.super_sources).map(|_| Mixer10::new()).collect();
+    let mut ss_buf: Vec<Vec<u8>> = Vec::new();
+    let mut ss_mixers: Vec<Mixer10> = Vec::new();
     let hold_max_ns = config.hold_max.as_nanos() as u64;
     let wait_ns = if config.read_offset == 0 { config.input_wait_ns } else { 0 };
     {
@@ -166,16 +167,6 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         st.format = f.name();
         st.threads = config.threads;
         st.simd = crate::compositor::kernels::simd_level();
-        st.outputs = outputs
-            .list
-            .iter()
-            .map(|o| OutputStatus {
-                key: o.key.clone(),
-                label: o.label.clone(),
-                flow_id: o.flow_id.to_string(),
-                ..Default::default()
-            })
-            .collect();
     }
     // One decision for the whole frame (on the time of
     // all drawings together): one thread while that takes under 70% of the
@@ -184,11 +175,10 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
     let drawings = 1.0;
     let mut n = clock.index_now(&rate) + 1;
     tracing::info!(
-        "engine: {} on {} threads ({}), {} outputs",
+        "engine: {} on {} threads ({})",
         f.name(),
         config.threads,
         crate::compositor::kernels::simd_level(),
-        outputs.list.len()
     );
     while !shared.stop.load(Ordering::Relaxed) {
         let t_n = clock.index_to_time(&rate, n);
@@ -208,19 +198,71 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             m.force_parallel = Some(parallel);
         }
 
+        // A new topology: inputs, MEs, SuperSources and outputs follow.
+        let rev = lock(&shared.control).topology_rev;
+        if rev != topology_rev {
+            topology_rev = rev;
+            let (ids, kinds, t) = {
+                let c = lock(&shared.control);
+                let ids: Vec<String> = c.sources.iter().map(|s| s.id.clone()).collect();
+                let kinds: Vec<SourceKind> = c.sources.iter().map(|s| s.kind).collect();
+                (ids, kinds, c.topology().clone())
+            };
+            sources = kinds;
+            // Inputs and key inputs come first in the source list; a kept
+            // one keeps its reader.
+            let n_inputs = t.inputs + t.key_inputs;
+            let mut old: HashMap<String, VideoInput> = inputs.drain(..).map(|i| (i.name.clone(), i)).collect();
+            inputs = ids[..n_inputs]
+                .iter()
+                .map(|id| old.remove(id).unwrap_or_else(|| VideoInput::new(id.clone())))
+                .collect();
+            drop(old);
+            mes = t.mes.len();
+            me_buf.resize_with(mes, || vec![0u8; frame_bytes]);
+            if let Some(b) = me_buf.first_mut() {
+                *b = Vec::new();
+            }
+            me_mixers.resize_with(mes, Mixer10::new);
+            ss_buf.resize_with(t.super_sources, || vec![0u8; frame_bytes]);
+            ss_mixers.resize_with(t.super_sources, Mixer10::new);
+            outputs.sync(&config, mes);
+            mixers = (0..outputs.list.len()).map(|_| Mixer10::new()).collect();
+            let mut st = lock(&shared.stats);
+            let mut kept: HashMap<String, OutputStatus> = st.outputs.drain(..).map(|o| (o.key.clone(), o)).collect();
+            st.outputs = outputs
+                .list
+                .iter()
+                .map(|o| {
+                    kept.remove(&o.key).unwrap_or_else(|| OutputStatus {
+                        key: o.key.clone(),
+                        label: o.label.clone(),
+                        flow_id: o.flow_id.to_string(),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());
+        }
+
         // Routes from IS-05.
         {
             let routes = lock(&shared.routes);
-            for (i, input) in inputs.iter_mut().enumerate() {
-                input.set_route(routes.get(i).cloned().flatten());
+            for input in inputs.iter_mut() {
+                input.set_route(routes.get(&input.name).cloned());
             }
         }
         let crate::control::FrameAll {
+            topology_rev: frame_rev,
             mes: me_outs,
             super_sources: ss_frames,
             players: mp_frames,
             clips,
         } = lock(&shared.control).frame_all(t_n);
+        // A topology changed since the check above: next frame.
+        if frame_rev != topology_rev {
+            continue;
+        }
 
         // The sources the outputs draw.
         let mut needed: Vec<usize> = Vec::new();
@@ -410,7 +452,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             let t1 = clock.index_to_time(&rate, n + 1);
             let (w0, w1) = {
                 let c = lock(&shared.control);
-                (c.audio_weights(t_n, config.inputs), c.audio_weights(t1, config.inputs))
+                (c.audio_weights(t_n, a.inputs()), c.audio_weights(t1, a.inputs()))
             };
             let offset = config.read_offset * f.frame_ns();
             a.frame(&api, &mut instances, &clock, t_n, t1, offset, &w0, &w1, config.input_wait_ns);

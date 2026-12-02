@@ -39,6 +39,8 @@ pub struct Config {
     pub clips: usize,
     pub clean_feed: bool,
     pub me_outputs: bool,
+    /// The sizes the environment sets (the first start's topology)
+    pub env_sizes: crate::topology::EnvSizes,
     /// Prefix of every NMOS label of this instance
     pub label: String,
     pub nmos_label: String,
@@ -103,6 +105,11 @@ fn ranged(name: &str, default: usize, lo: usize, hi: usize) -> Result<usize, Str
     Ok(v)
 }
 
+/// Whether the variable is set (to anything but blanks).
+fn is_set(name: &str) -> bool {
+    var(name).is_some()
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, String> {
         let format = VideoFormat::parse(&var("MIXER_FORMAT").unwrap_or_else(|| "1080p50".into()))?;
@@ -126,17 +133,40 @@ impl Config {
         };
         let default_threads = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 4);
         let label = var("MIXER_LABEL_PREFIX").unwrap_or_else(|| "VM".into());
+        let l = crate::topology::LIMITS;
+        let inputs = ranged("MIXER_INPUTS", 8, 1, l.inputs)?;
+        let key_inputs = ranged("MIXER_KEY_INPUTS", 2, 0, l.key_inputs)?;
+        let mes = ranged("MIXER_MES", 1, 1, l.mes)?;
+        let keyers_per_me = ranged("MIXER_KEYERS_PER_ME", 2, 0, l.keyers)?;
+        let dsks = ranged("MIXER_DSKS", 2, 0, l.dsks)?;
+        let super_sources = ranged("MIXER_SUPERSOURCES", 1, 0, l.super_sources)?;
+        let stills = ranged("MIXER_STILLS", 20, 0, l.stills)?;
+        let media_players = ranged("MIXER_MEDIA_PLAYERS", 2, 0, l.media_players)?;
+        let clips = ranged("MIXER_CLIPS", 4, 0, l.clips)?;
+        let set = |name: &str, v: usize| is_set(name).then_some(v);
+        let env_sizes = crate::topology::EnvSizes {
+            inputs: set("MIXER_INPUTS", inputs),
+            key_inputs: set("MIXER_KEY_INPUTS", key_inputs),
+            mes: set("MIXER_MES", mes),
+            keyers_per_me: set("MIXER_KEYERS_PER_ME", keyers_per_me),
+            dsks: set("MIXER_DSKS", dsks),
+            super_sources: set("MIXER_SUPERSOURCES", super_sources),
+            media_players: set("MIXER_MEDIA_PLAYERS", media_players),
+            stills: set("MIXER_STILLS", stills),
+            clips: set("MIXER_CLIPS", clips),
+        };
         Ok(Config {
             format,
-            inputs: ranged("MIXER_INPUTS", 8, 1, 32)?,
-            key_inputs: ranged("MIXER_KEY_INPUTS", 2, 0, 8)?,
-            mes: ranged("MIXER_MES", 1, 1, 4)?,
-            keyers_per_me: ranged("MIXER_KEYERS_PER_ME", 2, 0, 4)?,
-            dsks: ranged("MIXER_DSKS", 2, 0, 4)?,
-            super_sources: ranged("MIXER_SUPERSOURCES", 1, 0, 2)?,
-            stills: ranged("MIXER_STILLS", 20, 0, 64)?,
-            media_players: ranged("MIXER_MEDIA_PLAYERS", 2, 0, 4)?,
-            clips: ranged("MIXER_CLIPS", 4, 0, 8)?,
+            inputs,
+            key_inputs,
+            mes,
+            keyers_per_me,
+            dsks,
+            super_sources,
+            stills,
+            media_players,
+            clips,
+            env_sizes,
             clean_feed: boolean("MIXER_CLEAN_FEED", true)?,
             me_outputs: boolean("MIXER_ME_OUTPUTS", true)?,
             nmos_label: var("NMOS_LABEL").unwrap_or_else(|| "Vision mixer".into()),

@@ -73,6 +73,18 @@ pub struct Store {
 }
 
 impl Store {
+    /// The pool of this configuration (`MIXER_STATE_DIR/media`).
+    pub fn of(config: &crate::config::Config) -> Store {
+        Store {
+            dir: config.state_dir.join("media"),
+            ffmpeg: config.ffmpeg.clone(),
+            width: config.format.width as usize,
+            height: config.format.height as usize,
+            rate_n: config.format.rate_n,
+            rate_d: config.format.rate_d,
+        }
+    }
+
     fn path(&self, slot: usize, ext: &str) -> PathBuf {
         self.dir.join(format!("still-{}.{ext}", slot + 1))
     }
@@ -132,10 +144,11 @@ impl Store {
         })
     }
 
-    /// The stills kept on disk (`slots` of them). A frame made at another
-    /// format is made again from the upload.
-    pub fn load(&self, slots: usize) -> Vec<Option<Still>> {
-        (0..slots)
+    /// The stills kept on disk in `slots` (0-based; index `i` of the result
+    /// is slot `slots.start + i`). A frame made at another format is made
+    /// again from the upload.
+    pub fn load(&self, slots: std::ops::Range<usize>) -> Vec<Option<Still>> {
+        slots
             .map(|slot| {
                 let info: StillInfo = serde_json::from_slice(&std::fs::read(self.path(slot, "json")).ok()?).ok()?;
                 let want = v210::frame_bytes(self.width, self.height, true);
@@ -388,7 +401,7 @@ mod tests {
         assert_eq!((still.info.width, still.info.height, still.info.alpha), (40, 30, true));
         assert_eq!(still.info.name, "red.png");
         assert!(still.thumb.starts_with(b"\x89PNG"));
-        let loaded = store.load(2);
+        let loaded = store.load(0..2);
         assert!(loaded[1].is_none());
         let l = loaded[0].as_ref().unwrap();
         assert_eq!(l.info, still.info);
@@ -396,8 +409,8 @@ mod tests {
         // A file that isn't a picture: an error, the slot kept.
         std::fs::write(store.upload_path(0), b"hello").unwrap();
         assert!(store.import(0, "x.txt").is_err());
-        assert!(store.load(1)[0].is_some());
+        assert!(store.load(0..1)[0].is_some());
         store.remove(0);
-        assert!(store.load(1)[0].is_none());
+        assert!(store.load(0..1)[0].is_none());
     }
 }

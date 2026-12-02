@@ -298,6 +298,43 @@ impl Me {
         self.sources
     }
 
+    /// The source list changed (a source added or removed: the topology):
+    /// `map` takes an old index to its new one, `None` for a source that is
+    /// gone (black from now on). `sources` is the new count.
+    pub fn remap_sources(&mut self, sources: usize, map: &dyn Fn(usize) -> Option<usize>) {
+        let re = |s: Option<usize>| s.and_then(map);
+        self.sources = sources;
+        self.pgm = re(self.pgm);
+        self.pvw = re(self.pvw);
+        if let Some(a) = &mut self.active {
+            a.from = re(a.from);
+            a.to = re(a.to);
+        }
+    }
+
+    /// Upstream keyers: `n` from now on. Those added are off, untied, at
+    /// `rate_ms`; those removed (the last ones) leave a running transition
+    /// that took them along.
+    pub fn resize_keyers(&mut self, n: usize, rate_ms: u32) {
+        self.keyers.resize_with(n, Fade::default);
+        self.keyer_ms.resize(n, rate_ms);
+        self.ties.resize(n, false);
+        if let Some(a) = &mut self.active {
+            a.keys.retain(|(k, _)| *k < n);
+        }
+    }
+
+    /// Downstream keyers: `n` from now on (added ones off).
+    pub fn resize_dsks(&mut self, n: usize, rate_ms: u32) {
+        self.dsks.resize_with(n, Fade::default);
+        self.dsk_ms.resize(n, rate_ms);
+    }
+
+    /// Whether a transition runs (auto or T-bar away from rest).
+    pub fn in_transition(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn program(&self) -> Option<usize> {
         self.pgm
     }

@@ -223,6 +223,7 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/media/clips/{n}/strip", get(clip_strip))
         .route("/api/v1/tally", get(tally))
         .route("/api/v1/tally/receivers", put(tally_receivers))
+        .route("/api/v1/topology", get(topology).put(topology_put).patch(topology_put))
         .route("/api/v1/config", get(config))
         .route("/api/v1/config/export", get(export))
         .route("/api/v1/config/import", post(import))
@@ -532,14 +533,7 @@ async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, u
 }
 
 fn media_store(app: &App) -> crate::media::Store {
-    crate::media::Store {
-        dir: app.config.state_dir.join("media"),
-        ffmpeg: app.config.ffmpeg.clone(),
-        width: app.config.format.width as usize,
-        height: app.config.format.height as usize,
-        rate_n: app.config.format.rate_n,
-        rate_d: app.config.format.rate_d,
-    }
+    crate::media::Store::of(&app.config)
 }
 
 /// One upload at a time (each is decoded by an ffmpeg child).
@@ -771,14 +765,61 @@ async fn tally_receivers(State(app): State<App>, Json(b): Json<TallyTargets>) ->
     })
 }
 
+async fn topology(State(app): State<App>) -> Json<Value> {
+    Json(json!({"topology": app.shared.control().topology(), "limits": crate::topology::LIMITS}))
+}
+
+#[derive(Deserialize, Default)]
+struct ForceQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+/// Change the topology: the whole of it (PUT) or some fields (PATCH; `mes`
+/// is a whole list). Receivers, senders and media slots follow at once.
+async fn topology_put(State(app): State<App>, Query(q): Query<ForceQuery>, Json(patch): Json<Value>) -> ApiResult {
+    let (old, new, warnings) = {
+        let mut c = app.shared.control();
+        let old = c.topology().clone();
+        let new = merge(&old, patch)?;
+        let warnings = c.set_topology(new, q.force)?;
+        (old, c.topology().clone(), warnings)
+    };
+    if old != new {
+        crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
+        load_media_slots(&app, old.stills..new.stills, old.clips..new.clips);
+    }
+    Ok(Json(json!({"topology": new, "warnings": warnings})))
+}
+
+/// Media slots added: what their files on disk hold (a slot that was there
+/// before), in the background.
+fn load_media_slots(app: &App, stills: std::ops::Range<usize>, clips: std::ops::Range<usize>) {
+    if stills.is_empty() && clips.is_empty() {
+        return;
+    }
+    let store = media_store(app);
+    let shared = app.shared.clone();
+    std::thread::spawn(move || {
+        for (i, c) in store.load_clips(clips.clone()).into_iter().enumerate() {
+            if let Some(c) = c {
+                shared.control().set_clip(clips.start + i, Some(Arc::new(c)));
+            }
+        }
+        for (i, s) in store.load(stills.clone()).into_iter().enumerate() {
+            if let Some(s) = s {
+                shared.control().set_still(stills.start + i, Some(Arc::new(s)));
+            }
+        }
+    });
+}
+
 async fn config(State(app): State<App>) -> Json<Value> {
     let c = &app.config;
     Json(json!({
         "version": VERSION,
         "format": c.format, "format_name": c.format.name(),
-        "inputs": c.inputs, "key_inputs": c.key_inputs, "mes": c.mes,
-        "keyers_per_me": c.keyers_per_me, "dsks": c.dsks, "super_sources": c.super_sources,
-        "stills": c.stills, "media_players": c.media_players, "clips": c.clips,
+        "topology": app.shared.control().topology(),
         "clean_feed": c.clean_feed, "me_outputs": c.me_outputs,
         "audio": c.audio, "threads": c.threads,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),
@@ -800,7 +841,16 @@ async fn export(State(app): State<App>) -> Response {
 }
 
 async fn import(State(app): State<App>, Json(saved): Json<Saved>) -> ApiResult {
-    let warnings = app.shared.control().apply(&saved);
+    let (old, warnings, new) = {
+        let mut c = app.shared.control();
+        let old = c.topology().clone();
+        let w = c.apply(&saved);
+        (old, w, c.topology().clone())
+    };
+    if old != new {
+        crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
+        load_media_slots(&app, old.stills..new.stills, old.clips..new.clips);
+    }
     let mut v = me_json(&app).0;
     v["warnings"] = json!(warnings);
     Ok(Json(v))

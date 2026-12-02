@@ -12,7 +12,7 @@ use lm_mxl_mixer::config::Config;
 use lm_mxl_mixer::control::{self, Control};
 use lm_mxl_mixer::engine::{self, outputs::Outputs, Shared};
 use lm_mxl_mixer::mxlio::{self, domain};
-use lm_mxl_mixer::{api, nmos, preview, tally};
+use lm_mxl_mixer::{api, nmos, preview, tally, topology};
 
 const EX_CONFIG: u8 = 78;
 const EX_UNAVAILABLE: u8 = 75;
@@ -48,14 +48,7 @@ fn main() -> ExitCode {
 }
 
 async fn run(config: Config) -> ExitCode {
-    tracing::info!(
-        "lm-mxl-mixer {} starting: {}, {} inputs, {} key inputs, {} ME(s)",
-        api::VERSION,
-        config.format.name(),
-        config.inputs,
-        config.key_inputs,
-        config.mes
-    );
+    tracing::info!("lm-mxl-mixer {} starting: {}", api::VERSION, config.format.name());
     let tai_offset_s = mxl_nmos::clock::tai_utc_offset_secs();
     if tai_offset_s != mxl_nmos::clock::TAI_UTC_OFFSET_SECS as i64 {
         tracing::error!(
@@ -113,27 +106,32 @@ async fn run(config: Config) -> ExitCode {
 
     // The operator state of the last run.
     let state_path = config.state_dir.join("state.json");
-    let mut control = Control::new(&config);
-    if let Some(saved) = control::load_saved(&state_path) {
+    let saved = control::load_saved(&state_path);
+    let media_dir = config.state_dir.join("media");
+    let (topology, from) = topology::at_start(saved.as_ref(), &config, &media_dir);
+    tracing::info!(
+        "topology from {from}: {} inputs, {} key inputs, {} ME(s), {} SuperSource(s), {} media player(s)",
+        topology.inputs,
+        topology.key_inputs,
+        topology.mes.len(),
+        topology.super_sources,
+        topology.media_players
+    );
+    let mut control = Control::with_topology(&config, topology.clone());
+    if let Some(saved) = &saved {
+        let saved = control::Saved { topology: None, ..saved.clone() };
         for w in control.apply(&saved) {
             tracing::warn!("saved state: {w}");
         }
     }
-    let shared = Shared::new(control, config.inputs + config.key_inputs);
+    let shared = Shared::new(control, topology.inputs);
 
     // The media pool's stills, loaded in the background.
-    if config.stills > 0 || config.clips > 0 {
-        let store = lm_mxl_mixer::media::Store {
-            dir: config.state_dir.join("media"),
-            ffmpeg: config.ffmpeg.clone(),
-            width: config.format.width as usize,
-            height: config.format.height as usize,
-            rate_n: config.format.rate_n,
-            rate_d: config.format.rate_d,
-        };
-        let (shared, slots, clip_slots) = (shared.clone(), config.stills, config.clips);
+    if topology.stills > 0 || topology.clips > 0 {
+        let store = lm_mxl_mixer::media::Store::of(&config);
+        let (shared, slots, clip_slots) = (shared.clone(), topology.stills, topology.clips);
         std::thread::spawn(move || {
-            let clips = store.load_clips(clip_slots);
+            let clips = store.load_clips(0..clip_slots);
             let n = clips.iter().filter(|s| s.is_some()).count();
             for (slot, c) in clips.into_iter().enumerate() {
                 if let Some(c) = c {
@@ -143,7 +141,7 @@ async fn run(config: Config) -> ExitCode {
             if n > 0 {
                 tracing::info!("media: {n} clips loaded");
             }
-            let stills = store.load(slots);
+            let stills = store.load(0..slots);
             let n = stills.iter().filter(|s| s.is_some()).count();
             let mut c = shared.control();
             for (slot, s) in stills.into_iter().enumerate() {
@@ -157,7 +155,7 @@ async fn run(config: Config) -> ExitCode {
         });
     }
 
-    let outputs = match Outputs::new(&api, &config, &config.output_domain_dir) {
+    let outputs = match Outputs::new(&api, &config, &config.output_domain_dir, topology.mes.len()) {
         Ok(o) => o,
         Err(e) => return abort(&config, EX_CONFIG, format!("MXL outputs: {e}")),
     };
@@ -166,7 +164,7 @@ async fn run(config: Config) -> ExitCode {
         &config.output_domain_dir,
         config.audio,
         config.audio_channels,
-        config.inputs,
+        topology.inputs,
         &config.seed,
         &format!("{} PGM Audio", config.label),
         &format!("{} PGM", config.label),
@@ -175,7 +173,7 @@ async fn run(config: Config) -> ExitCode {
         Err(e) => return abort(&config, EX_CONFIG, format!("MXL audio output: {e}")),
     };
     let connections_path = config.state_dir.join("connections.json");
-    let node = match nmos::build(&config, shared.clone(), connections_path.clone()) {
+    let node = match nmos::build(&config, &topology, shared.clone(), connections_path.clone()) {
         Ok(n) => n,
         Err(e) => return abort(&config, EX_CONFIG, format!("NMOS: {e}")),
     };

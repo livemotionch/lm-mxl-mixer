@@ -1,6 +1,7 @@
 //! The mixer's output flows (writers in its own MXL domain).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -29,10 +30,13 @@ pub struct Output {
 
 pub struct Outputs {
     pub list: Vec<Output>,
+    instance: Arc<Instance>,
+    seed: String,
 }
 
-/// The outputs a configuration has: `(key, me, kind, label, description)`.
-pub fn plan(config: &Config) -> Vec<(String, usize, OutputKind, String, String)> {
+/// The outputs a configuration with `mes` MEs has: `(key, me, kind, label,
+/// description)`.
+pub fn plan(config: &Config, mes: usize) -> Vec<(String, usize, OutputKind, String, String)> {
     let p = &config.label;
     let mut v = vec![
         ("pgm".to_string(), 0, OutputKind::Program, format!("{p} PGM Video"), "Programme of ME 1".to_string()),
@@ -48,7 +52,7 @@ pub fn plan(config: &Config) -> Vec<(String, usize, OutputKind, String, String)>
         ));
     }
     if config.me_outputs {
-        for m in 1..config.mes {
+        for m in 1..mes {
             v.push((
                 format!("me{}-pgm", m + 1),
                 m,
@@ -74,28 +78,61 @@ pub fn flow_id(seed: &str, key: &str) -> Uuid {
 }
 
 impl Outputs {
-    /// Create (or open) every output flow in the output domain.
-    pub fn new(api: &Api, config: &Config, domain: &Path) -> Result<Outputs, String> {
+    /// Create (or open) every output flow of `mes` MEs in the output domain.
+    pub fn new(api: &Api, config: &Config, domain: &Path, mes: usize) -> Result<Outputs, String> {
         let instance = Instance::new(api, domain)?;
-        let mut list = Vec::new();
-        for (key, me, kind, label, description) in plan(config) {
-            let id = flow_id(&config.seed, &key);
-            let def = flowdef::video(id, &label, &description, flowdef::group_role(&label).0, &config.format, false);
-            let (writer, created) = instance
-                .writer(&def)
-                .map_err(|e| format!("output flow {key} ({id}): {e}"))?;
-            tracing::info!("{} output {key}: flow {id} ({label})", if created { "created" } else { "opened" });
-            list.push(Output {
-                key,
-                label,
-                description,
-                me,
-                kind,
-                flow_id: writer.id(),
-                writer,
-            });
+        let mut o = Outputs {
+            list: Vec::new(),
+            instance,
+            seed: config.seed.clone(),
+        };
+        for p in plan(config, mes) {
+            let out = o.open(config, p)?;
+            o.list.push(out);
         }
-        Ok(Outputs { list })
+        Ok(o)
+    }
+
+    fn open(&self, config: &Config, (key, me, kind, label, description): (String, usize, OutputKind, String, String)) -> Result<Output, String> {
+        let id = flow_id(&self.seed, &key);
+        let def = flowdef::video(id, &label, &description, flowdef::group_role(&label).0, &config.format, false);
+        let (writer, created) = self
+            .instance
+            .writer(&def)
+            .map_err(|e| format!("output flow {key} ({id}): {e}"))?;
+        tracing::info!("{} output {key}: flow {id} ({label})", if created { "created" } else { "opened" });
+        Ok(Output {
+            key,
+            label,
+            description,
+            me,
+            kind,
+            flow_id: writer.id(),
+            writer,
+        })
+    }
+
+    /// The outputs of `mes` MEs: those of new MEs opened, those of removed
+    /// ones closed (their flows stay in the domain until it is removed).
+    pub fn sync(&mut self, config: &Config, mes: usize) {
+        let want = plan(config, mes);
+        let before = self.list.len();
+        self.list.retain(|o| want.iter().any(|w| w.0 == o.key));
+        if self.list.len() != before {
+            tracing::info!("closed {} output(s)", before - self.list.len());
+        }
+        let mut list: Vec<Output> = Vec::new();
+        for w in want {
+            if let Some(i) = self.list.iter().position(|o| o.key == w.0) {
+                list.push(self.list.remove(i));
+                continue;
+            }
+            match self.open(config, w) {
+                Ok(o) => list.push(o),
+                Err(e) => tracing::error!("{e}"),
+            }
+        }
+        self.list = list;
     }
 
     pub fn find(&self, me: usize, kind: OutputKind) -> Option<usize> {

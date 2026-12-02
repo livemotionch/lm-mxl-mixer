@@ -28,12 +28,13 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 
 ### 1.3 Inputs
 
-- `MIXER_INPUTS` video receivers (`in-1` …, `VM In n Video`) and
-  `MIXER_KEY_INPUTS` key receivers (`key-1` …, `VM Key n Video`). Both accept
+- Video receivers `in-1` … (`VM In n Video`) and key receivers `key-1` …
+  (`VM Key n Video`), as many as the topology has (§1.5). Both accept
   `video/v210` and `video/v210a`; a v210a source can drive a linear key, a v210
   source on a key receiver is opaque for a linear key (or used as a luma key).
 - With `MIXER_AUDIO=afv` an audio receiver per video input (`VM In n Audio`);
-  with `passthrough` one (`VM Audio In`).
+  with `passthrough` one (`VM Audio In`). The audio receivers are those of the
+  inputs at start: inputs added later have no audio until a restart.
 - An IS-05 activation (single, bulk, scheduled, restored) is accepted at once and
   never waits for media: a flow that doesn't exist yet is waited for.
 - Inputs of another size are scaled to the house size; another rate is read at
@@ -60,11 +61,45 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 - The output never waits for an input. A frame the engine could not start in
   time (more than a grain late) is skipped (`lm_mixer_frames_missed_total`).
 
+### 1.5 Topology
+
+How many inputs, key inputs, MEs (each with its own upstream keyers and DSKs),
+SuperSources, media players, still slots and clip slots the mixer has. It is
+part of the saved state (§3.2) and changes at run time (`PUT /topology`, §3.1):
+between two frames the engine opens and closes the readers and the output
+flows, the NMOS node registers and removes the receivers and senders, and the
+sources list follows. Nothing restarts and nothing else on air moves.
+
+- Ids never move: an element is added as the next number (`in-9`, `me-3`,
+  `mp-3`, ME 1's keyer 3) and the one removed is the last. A bus, a keyer or a
+  SuperSource box keeps showing its source when other sources are added.
+- Limits: inputs 1–32, key inputs 0–8, MEs 1–4, keyers and DSKs 0–4 per ME,
+  SuperSources 0–2, media players 0–4, still slots 0–64, clip slots 0–8.
+- Taking away something on air is refused (409): a source on the programme of
+  ME 1 (through re-entry, keyers and SuperSources: its tally), a keyer or DSK
+  that is on, a source of a running transition. With `?force=true` it goes:
+  black, off. A still or clip slot that holds media is never taken away (empty
+  it first).
+- What referred to something that went is cleared and reported in
+  `warnings`: a bus (black), a keyer's or a SuperSource box's source, what a
+  media player shows, a stinger's clip (the transition becomes a mix).
+- An ME's outputs (`me<n>-pgm`, `me<n>-pvw`) come and go with it; a removed
+  output's flow stays in the output domain until the domain is removed.
+- TSL numbers sources by their place in the list: adding a source moves the
+  numbers of those after it.
+- The `MIXER_INPUTS`, `MIXER_KEY_INPUTS`, `MIXER_MES`, `MIXER_KEYERS_PER_ME`,
+  `MIXER_DSKS`, `MIXER_SUPERSOURCES`, `MIXER_MEDIA_PLAYERS`, `MIXER_STILLS`
+  and `MIXER_CLIPS` of the environment give only the first start's topology
+  (no saved state). A saved state of 0.6.0 or older (no topology in it) gives
+  it from what it holds: an input per `in-n` label, the MEs with their keyers
+  and DSKs, the SuperSources and players, every media slot that has files; a
+  count the environment sets wins there.
+
 ## 2. Mixing
 
 ### 2.1 MEs, buses, sources
 
-`MIXER_MES` (1–4) MEs. Each has a programme and a preview bus. The sources are
+The topology's MEs (§1.5). Each has a programme and a preview bus. The sources are
 the inputs (`in-n`), the key inputs (`key-n`), `black`, the programmes of
 higher MEs (`me-n`): ME m can take ME n for n > m (re-entry; drawn the same
 frame, the highest ME first), the SuperSources (`ssrc-n`, §2.3a) and the media
@@ -238,7 +273,9 @@ during a transition).
 
 | Method, path | Body | What |
 | --- | --- | --- |
-| `GET /state` (`/console`) | | Sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
+| `GET /state` (`/console`) | | `topology` and `limits` (§1.5), sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
+| `GET /topology` | | `{topology: {inputs, key_inputs, mes: [{keyers, dsks}], super_sources, media_players, stills, clips}, limits}` |
+| `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the limits, 409 when it takes away something on air (unless `force=true`) or a media slot that holds something |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
 | `POST /mixer/preview` | `{me, source}` | Preview bus (`source`: an id or `black`) |
 | `POST /mixer/program` | `{me, source}` | Programme bus (a cut from the programme bus) |
@@ -269,7 +306,7 @@ during a transition).
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters, output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
-| `GET /config`, `/config/export`, `POST /config/import` | | Settings in force; the operator state as one JSON document |
+| `GET /config`, `/config/export`, `POST /config/import` | | Settings in force; the operator state as one JSON document (with the topology: an import changes it, on air or not) |
 | `GET /health` | | Status, version, frames, NMOS registration, TAI offset |
 
 `/livez` (process), `/readyz` (engine running and, with a registry, registered)
@@ -278,7 +315,7 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 ### 3.2 Saved state
 
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
-shutdown): source labels, per ME the buses, transition, ties, FTB time and the
+shutdown): the topology (§1.5), source labels, per ME the buses, transition, ties, FTB time and the
 keyer settings, the SuperSources, what each media player shows, the TSL
 receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.
@@ -286,7 +323,9 @@ receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back 
 ### 3.3 NMOS
 
 mxl-nmos (IS-04 v1.3 Node API, IS-05 v1.2, BCP-007-03) on `NMOS_PORT`: one
-Device, the receivers of §1.3, a Source, Flow and Sender per output. BCP-002-01
+Device, the receivers of §1.3, a Source, Flow and Sender per output; those of
+inputs and ME outputs added or removed at run time are registered or deleted at
+once (§1.5). BCP-002-01
 group hints from the labels: `VM PGM:Video` and `VM PGM:Audio`, `VM PVW:Video`,
 `VM In 1:Video` and `VM In 1:Audio`, … (one group per output and per input). Settings
 from `NMOS_*` (README). Shutdown deletes every resource, the Node last.

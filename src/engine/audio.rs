@@ -48,6 +48,9 @@ pub struct AudioPath {
     writer: RawWriter,
     out: Vec<Vec<f32>>,
     pub stats: AudioStats,
+    /// The video inputs at start (audio follows those; inputs added later
+    /// have no audio until a restart)
+    video_inputs: usize,
 }
 
 const RATE: (u32, u32) = (48_000, 1);
@@ -69,6 +72,11 @@ pub fn flow_id(seed: &str) -> uuid::Uuid {
 }
 
 impl AudioPath {
+    /// The video inputs whose audio it follows (their weights).
+    pub fn inputs(&self) -> usize {
+        self.video_inputs
+    }
+
     pub fn new(
         api: &Api,
         domain: &Path,
@@ -88,6 +96,7 @@ impl AudioPath {
         let (writer, _) = inst.writer(&def).map_err(|e| format!("audio output: {e}"))?;
         let names = receivers(mode, n_inputs, "");
         Ok(Some(AudioPath {
+            video_inputs: n_inputs,
             mode,
             inputs: names
                 .into_iter()

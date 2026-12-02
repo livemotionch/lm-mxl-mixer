@@ -45,6 +45,11 @@ its audio bars from "VM PGM Audio") and preview.*
 - **Audio**: audio follows video (equal-power through transitions, silent with
   FTB) or one input passed through. A full audio mixer is
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
+- **Topology at run time**: inputs, key inputs, MEs (each with its own
+  keyers and DSKs), SuperSources, media players and media slots are added and
+  removed over the API (`PUT /api/v1/topology`) while it runs: receivers,
+  senders and sources follow, nothing restarts, and nothing on air can be
+  taken away.
 - **Control**: a REST API with FlowXer's routes where there is an equivalent,
   a WebSocket state push, a web UI (buses, cut/auto, T-bar, transitions,
   keyers and DME boxes, FTB, inputs and outputs, tally receivers, config export
@@ -107,15 +112,15 @@ The mixer's:
 | Variable | Default | |
 | --- | --- | --- |
 | `MIXER_FORMAT` | `1080p50` | House format |
-| `MIXER_INPUTS` | `8` | Video inputs (1–32) |
-| `MIXER_KEY_INPUTS` | `2` | Key inputs (0–8) |
-| `MIXER_MES` | `1` | MEs (1–4) |
-| `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME (0–4) |
-| `MIXER_DSKS` | `2` | Downstream keyers per ME (0–4) |
-| `MIXER_SUPERSOURCES` | `1` | SuperSources (0–2), sources `ssrc-1`, `ssrc-2` |
-| `MIXER_STILLS` | `20` | Still slots of the media pool (0–64), kept in `MIXER_STATE_DIR/media` |
-| `MIXER_CLIPS` | `4` | Clip slots of the media pool (0–8): stingers, at most 10 s each, kept in `MIXER_STATE_DIR/media` |
-| `MIXER_MEDIA_PLAYERS` | `2` | Media players (0–4), sources `mp-1` … showing a still with its alpha as key |
+| `MIXER_INPUTS` | `8` | Video inputs (1–32)¹ |
+| `MIXER_KEY_INPUTS` | `2` | Key inputs (0–8)¹ |
+| `MIXER_MES` | `1` | MEs (1–4)¹ |
+| `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME (0–4)¹ |
+| `MIXER_DSKS` | `2` | Downstream keyers per ME (0–4)¹ |
+| `MIXER_SUPERSOURCES` | `1` | SuperSources (0–2), sources `ssrc-1`, `ssrc-2`¹ |
+| `MIXER_STILLS` | `20` | Still slots of the media pool (0–64), kept in `MIXER_STATE_DIR/media`¹ |
+| `MIXER_CLIPS` | `4` | Clip slots of the media pool (0–8): stingers, at most 10 s each, kept in `MIXER_STATE_DIR/media`¹ |
+| `MIXER_MEDIA_PLAYERS` | `2` | Media players (0–4), sources `mp-1` … showing a still with its alpha as key¹ |
 | `MIXER_CLEAN_FEED` | `true` | Clean feed output of ME 1 |
 | `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2–4 |
 | `MIXER_LABEL_PREFIX` | `VM` | Prefix of every receiver and sender label |
@@ -132,6 +137,10 @@ The mixer's:
 | `TSL_SCREEN` | `0` | TSL screen index |
 | `MIXER_DECIMATE` | on | `0`: strong downscales (7.5:1 and more) read every row (comparisons) |
 | `MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
+
+¹ Only the first start's topology (no `state.json` yet). After that the
+topology is part of the saved state and changes at run time
+(`PUT /api/v1/topology`, [SPECIFICATION.md §1.5](SPECIFICATION.md#15-topology)).
 
 ## API
 
@@ -152,6 +161,8 @@ curl -X PATCH $U/media/players/mp-1 -H "$J" -d '{"still":1}'
 curl -X PUT "$U/media/clips/1?name=sting.mov" --data-binary @sting.mov   # a stinger clip
 curl -X PUT "$U/media/clips/2?name=sting&fps=25" --data-binary @sting_tga.zip   # TGA frames at 25 fps
 curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":{"clip":1}}'
+curl -X PATCH $U/topology -H "$J" -d '{"inputs":10}'                   # two more inputs, now
+curl -X PATCH $U/topology -H "$J" -d '{"mes":[{"keyers":2,"dsks":2},{"keyers":1,"dsks":0}]}'   # a second ME
 curl $U/state; curl http://HOST:8180/metrics
 ```
 
@@ -304,3 +315,5 @@ The UI is one file, `web/index.html`, embedded at build time (no Node build).
   frames (~2.3 ms per preview frame); only thumbnails of 7.5:1 and more are
   decimated.
 - Keyers come back off air after a restart.
+- Inputs added at run time have no audio receiver until a restart, and the
+  preview mosaic shows the sources of the start.

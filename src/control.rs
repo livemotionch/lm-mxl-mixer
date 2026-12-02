@@ -15,6 +15,7 @@ use crate::compositor::config::parse_color;
 use crate::clips::{ClipInfo, ClipRef};
 use crate::media::{PlayerConfig, StillInfo, StillRef};
 use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
+use crate::topology::{MeShape, Topology, LIMITS};
 use crate::vision::transition::{Direction, StingerSpec, TransitionKind, WipeParams};
 
 /// What a source is.
@@ -182,6 +183,9 @@ pub struct MeSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Saved {
+    /// The topology (missing in states of 0.6.0 and older)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<Topology>,
     pub labels: BTreeMap<String, String>,
     pub mes: Vec<MeSettings>,
     pub super_sources: Vec<SuperSourceConfig>,
@@ -208,6 +212,8 @@ pub struct MeOut {
 /// What the engine draws a frame from: the MEs, the SuperSources, the
 /// stills on the media players, the clips (stingers).
 pub struct FrameAll {
+    /// The topology the frame is of ([`Control::topology_rev`])
+    pub topology_rev: u64,
     pub mes: Vec<MeOut>,
     pub super_sources: Vec<SsFrame>,
     pub players: Vec<Option<StillRef>>,
@@ -229,86 +235,287 @@ pub struct Control {
     pub clips: Vec<Option<ClipRef>>,
     /// Bumped on every change (the UI's WebSocket pushes then)
     pub revision: u64,
+    topology: Topology,
+    /// Bumped when the topology changes (the engine follows)
+    pub topology_rev: u64,
+    /// The frame rate (new MEs)
+    rate: (u32, u32),
 }
 
 impl Control {
+    /// The environment's topology (tests, a first start).
     pub fn new(config: &Config) -> Control {
-        let mut sources = Vec::new();
-        for i in 0..config.inputs {
-            sources.push(SourceDef {
-                id: format!("in-{}", i + 1),
-                label: format!("In {}", i + 1),
-                kind: SourceKind::Input(i),
-            });
-        }
-        for i in 0..config.key_inputs {
-            sources.push(SourceDef {
-                id: format!("key-{}", i + 1),
-                label: format!("Key {}", i + 1),
-                kind: SourceKind::Key(i),
-            });
-        }
-        for m in 1..config.mes {
-            sources.push(SourceDef {
-                id: format!("me-{}", m + 1),
-                label: format!("ME {}", m + 1),
-                kind: SourceKind::Me(m),
-            });
-        }
-        for j in 0..config.super_sources {
-            sources.push(SourceDef {
-                id: format!("ssrc-{}", j + 1),
-                label: if config.super_sources == 1 { "SuperSource".into() } else { format!("SuperSource {}", j + 1) },
-                kind: SourceKind::SuperSource(j),
-            });
-        }
-        for j in 0..config.media_players {
-            sources.push(SourceDef {
-                id: format!("mp-{}", j + 1),
-                label: format!("MP {}", j + 1),
-                kind: SourceKind::MediaPlayer(j),
-            });
-        }
-        let n = sources.len();
+        Control::with_topology(config, Topology::from_config(config))
+    }
+
+    pub fn with_topology(config: &Config, topology: Topology) -> Control {
         let f = &config.format;
-        let mes: Vec<Me> = (0..config.mes)
-            .map(|_| Me::new(n, config.keyers_per_me, config.dsks, f.rate_n, f.rate_d))
-            .collect();
-        let settings = (0..config.mes)
-            .map(|_| MeSettings {
-                background: true,
-                ties: vec![false; config.keyers_per_me],
-                ftb_ms: 1000,
-                keyers: (0..config.keyers_per_me)
-                    .map(|k| KeyerConfig {
-                        label: format!("Key {}", k + 1),
-                        ..Default::default()
-                    })
-                    .collect(),
-                dsks: (0..config.dsks)
-                    .map(|k| KeyerConfig {
-                        label: format!("DSK {}", k + 1),
-                        mode: scene::KeyMode::Linear,
-                        source: (k < config.key_inputs).then(|| format!("key-{}", k + 1)),
-                        clip: 0.0,
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
+        let mut c = Control {
+            tally: Vec::new(),
+            sources: Vec::new(),
+            mes: Vec::new(),
+            settings: Vec::new(),
+            tally_targets: config.tsl_targets.clone(),
+            ss_runtime: Vec::new(),
+            super_sources: Vec::new(),
+            stills: Vec::new(),
+            players: Vec::new(),
+            clips: Vec::new(),
+            revision: 1,
+            topology: Topology {
+                inputs: 0,
+                key_inputs: 0,
+                mes: Vec::new(),
+                super_sources: 0,
+                media_players: 0,
+                stills: 0,
+                clips: 0,
+            },
+            topology_rev: 0,
+            rate: (f.rate_n, f.rate_d),
+        };
+        c.resize(&topology, &mut Vec::new());
+        c.topology_rev = 1;
+        c
+    }
+
+    /// Default label of a source id.
+    fn default_label(id: &str, t: &Topology) -> String {
+        let n = id.rsplit('-').next().unwrap_or("");
+        match id.split('-').next() {
+            Some("in") => format!("In {n}"),
+            Some("key") => format!("Key {n}"),
+            Some("me") => format!("ME {n}"),
+            Some("ssrc") if t.super_sources == 1 => "SuperSource".into(),
+            Some("ssrc") => format!("SuperSource {n}"),
+            Some("mp") => format!("MP {n}"),
+            _ => id.to_string(),
+        }
+    }
+
+    fn kind_of(id: &str) -> SourceKind {
+        let (prefix, n) = id.rsplit_once('-').unwrap_or((id, "1"));
+        let i = n.parse::<usize>().unwrap_or(1).saturating_sub(1);
+        match prefix {
+            "in" => SourceKind::Input(i),
+            "key" => SourceKind::Key(i),
+            "me" => SourceKind::Me(i),
+            "ssrc" => SourceKind::SuperSource(i),
+            _ => SourceKind::MediaPlayer(i),
+        }
+    }
+
+    fn default_keyer(k: usize) -> KeyerConfig {
+        KeyerConfig {
+            label: format!("Key {}", k + 1),
+            ..Default::default()
+        }
+    }
+
+    fn default_dsk(k: usize, key_inputs: usize) -> KeyerConfig {
+        KeyerConfig {
+            label: format!("DSK {}", k + 1),
+            mode: scene::KeyMode::Linear,
+            source: (k < key_inputs).then(|| format!("key-{}", k + 1)),
+            clip: 0.0,
+            ..Default::default()
+        }
+    }
+
+    /// The topology as it is.
+    pub fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
+    /// Change the topology (`PUT /api/v1/topology`). Refused (409) when it
+    /// would take away something on air: a source on the programme, a keyer
+    /// or DSK on, a running transition's source; with `force` those go
+    /// (black, off). A media slot that holds a still or clip is never taken
+    /// away (delete it first). References to what goes (buses, keyer and
+    /// SuperSource sources, a player's still, a stinger's clip) are cleared
+    /// and reported.
+    pub fn set_topology(&mut self, new: Topology, force: bool) -> Result<Vec<String>, CommandError> {
+        new.check().map_err(CommandError::bad)?;
+        if new == self.topology {
+            return Ok(Vec::new());
+        }
+        let ids = new.source_ids();
+        let mut on_air: Vec<String> = Vec::new();
+        for (i, s) in self.sources.iter().enumerate() {
+            if !ids.contains(&s.id) && self.tally.get(i).is_some_and(|t| t.program) {
+                on_air.push(format!("{} ({}) is on air", s.label, s.id));
+            }
+        }
+        for (m, me) in self.mes.iter().enumerate() {
+            let gone_me = m >= new.mes.len();
+            let shape = new.mes.get(m).copied().unwrap_or(MeShape { keyers: 0, dsks: 0 });
+            for k in shape.keyers..me.keyers() {
+                if me.keyer_on(k) || me.keyer_level(k) > 0.0 {
+                    on_air.push(format!("ME {} key {} is on", m + 1, k + 1));
+                }
+            }
+            for k in shape.dsks..me.dsks() {
+                if me.dsk_on(k) || me.dsk_level(k) > 0.0 {
+                    on_air.push(format!("ME {} DSK {} is on", m + 1, k + 1));
+                }
+            }
+            if !gone_me && me.in_transition() {
+                if let Some((from, to)) = me.transition_sources() {
+                    for i in [from, to].into_iter().flatten() {
+                        if !ids.contains(&self.sources[i].id) {
+                            on_air.push(format!("ME {} is in a transition with {}", m + 1, self.sources[i].id));
+                        }
+                    }
+                }
+            }
+        }
+        if !on_air.is_empty() && !force {
+            on_air.dedup();
+            return Err(CommandError::conflict(format!("{} (force to take it away anyway)", on_air.join("; "))));
+        }
+        for (slot, s) in self.stills.iter().enumerate().skip(new.stills) {
+            if let Some(s) = s {
+                return Err(CommandError::conflict(format!("still {} holds {:?}: delete it first", slot + 1, s.info.name)));
+            }
+        }
+        for (slot, c) in self.clips.iter().enumerate().skip(new.clips) {
+            if let Some(c) = c {
+                return Err(CommandError::conflict(format!("clip {} holds {:?}: delete it first", slot + 1, c.info.name)));
+            }
+        }
+        let mut warnings = on_air;
+        tracing::info!("topology: {}", self.topology.describe_change(&new));
+        self.resize(&new, &mut warnings);
+        self.topology_rev += 1;
+        self.changed();
+        Ok(warnings)
+    }
+
+    /// Make every list the size `t` says; clear references to what went.
+    fn resize(&mut self, t: &Topology, warnings: &mut Vec<String>) {
+        let (rate_n, rate_d) = self.rate;
+        // Sources: by id, labels kept.
+        let ids = t.source_ids();
+        let old: Vec<String> = self.sources.iter().map(|s| s.id.clone()).collect();
+        let labels: BTreeMap<String, String> = self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect();
+        self.sources = ids
+            .iter()
+            .map(|id| SourceDef {
+                id: id.clone(),
+                label: labels.get(id).cloned().unwrap_or_else(|| Self::default_label(id, t)),
+                kind: Self::kind_of(id),
             })
             .collect();
-        Control {
-            tally: vec![Tally::default(); n],
-            sources,
-            mes,
-            settings,
-            tally_targets: config.tsl_targets.clone(),
-            ss_runtime: (0..config.super_sources).map(|_| SsRuntime::new(&SuperSourceConfig::default())).collect(),
-            super_sources: (0..config.super_sources).map(|_| SuperSourceConfig::default()).collect(),
-            stills: (0..config.stills).map(|_| None).collect(),
-            players: (0..config.media_players).map(|_| PlayerConfig::default()).collect(),
-            clips: (0..config.clips).map(|_| None).collect(),
-            revision: 1,
+        let n = self.sources.len();
+        let map = |i: usize| -> Option<usize> { old.get(i).and_then(|id| ids.iter().position(|x| x == id)) };
+        let gone = |id: &Option<String>| id.as_deref().is_some_and(|s| s != "black" && !ids.iter().any(|x| x == s));
+
+        // MEs.
+        self.mes.truncate(t.mes.len());
+        self.settings.truncate(t.mes.len());
+        for (m, me) in self.mes.iter_mut().enumerate() {
+            let (p, v) = (me.program(), me.preview());
+            me.remap_sources(n, &map);
+            if p.is_some() && me.program().is_none() {
+                warnings.push(format!("ME {} programme: {} is gone (black)", m + 1, old[p.unwrap()]));
+            }
+            if v.is_some() && me.preview().is_none() {
+                warnings.push(format!("ME {} preview: {} is gone (black)", m + 1, old[v.unwrap()]));
+            }
+        }
+        while self.mes.len() < t.mes.len() {
+            let s = t.mes[self.mes.len()];
+            self.mes.push(Me::new(n, s.keyers, s.dsks, rate_n, rate_d));
+            self.settings.push(MeSettings {
+                background: true,
+                ties: vec![false; s.keyers],
+                ftb_ms: 1000,
+                keyers: (0..s.keyers).map(Self::default_keyer).collect(),
+                dsks: (0..s.dsks).map(|k| Self::default_dsk(k, t.key_inputs)).collect(),
+                ..Default::default()
+            });
+        }
+        for (m, shape) in t.mes.iter().enumerate() {
+            let me = &mut self.mes[m];
+            let st = &mut self.settings[m];
+            if me.keyers() != shape.keyers {
+                me.resize_keyers(shape.keyers, 500);
+                let have = st.keyers.len();
+                st.keyers.truncate(shape.keyers);
+                st.keyers.extend((have..shape.keyers).map(Self::default_keyer));
+                for (k, c) in st.keyers.iter().enumerate() {
+                    me.keyer_ms[k] = c.rate_ms;
+                }
+                st.ties = me.ties.clone();
+                if !me.next_background && !me.ties.iter().any(|&t| t) {
+                    me.next_background = true;
+                    st.background = true;
+                }
+            }
+            if me.dsks() != shape.dsks {
+                me.resize_dsks(shape.dsks, 500);
+                let have = st.dsks.len();
+                st.dsks.truncate(shape.dsks);
+                st.dsks.extend((have..shape.dsks).map(|k| Self::default_dsk(k, t.key_inputs)));
+                for (k, c) in st.dsks.iter().enumerate() {
+                    me.dsk_ms[k] = c.rate_ms;
+                }
+            }
+            for (what, list) in [("key", &mut st.keyers), ("DSK", &mut st.dsks)] {
+                for (k, c) in list.iter_mut().enumerate() {
+                    if gone(&c.source) {
+                        warnings.push(format!("ME {} {what} {}: {} is gone", m + 1, k + 1, c.source.take().unwrap_or_default()));
+                    }
+                }
+            }
+        }
+
+        // SuperSources.
+        self.super_sources.truncate(t.super_sources);
+        self.ss_runtime.truncate(t.super_sources);
+        while self.super_sources.len() < t.super_sources {
+            self.ss_runtime.push(SsRuntime::new(&SuperSourceConfig::default()));
+            self.super_sources.push(SuperSourceConfig::default());
+        }
+        for (j, cfg) in self.super_sources.iter_mut().enumerate() {
+            if gone(&cfg.art.source) {
+                warnings.push(format!("SuperSource {} art: {} is gone", j + 1, cfg.art.source.take().unwrap_or_default()));
+            }
+            for (b, bx) in cfg.boxes.iter_mut().enumerate() {
+                if gone(&bx.source) {
+                    warnings.push(format!("SuperSource {} box {}: {} is gone", j + 1, b + 1, bx.source.take().unwrap_or_default()));
+                }
+            }
+        }
+
+        // The media pool and its players.
+        self.stills.resize(t.stills, None);
+        self.clips.resize(t.clips, None);
+        self.players.resize_with(t.media_players, PlayerConfig::default);
+        for (j, p) in self.players.iter_mut().enumerate() {
+            if p.still.is_some_and(|n| n > t.stills) {
+                warnings.push(format!("media player {}: still {} is gone", j + 1, p.still.take().unwrap_or(0)));
+            }
+        }
+        for (m, st) in self.settings.iter_mut().enumerate() {
+            if st.transition.stinger.clip.is_some_and(|n| n > t.clips) {
+                warnings.push(format!("ME {} stinger: clip {} is gone", m + 1, st.transition.stinger.clip.take().unwrap_or(0)));
+                if st.transition.kind == TransitionKind::Stinger {
+                    st.transition.kind = TransitionKind::Mix;
+                    warnings.push(format!("ME {} transition: a mix now", m + 1));
+                }
+            }
+        }
+        for m in 0..self.mes.len() {
+            if let Ok(spec) = self.settings[m].transition.spec(&self.clips) {
+                self.mes[m].spec = spec;
+            }
+        }
+
+        self.tally = vec![Tally::default(); n];
+        self.topology = t.clone();
+        for m in 0..self.mes.len() {
+            self.sync_settings(m);
         }
     }
 
@@ -822,6 +1029,7 @@ impl Control {
             .map(|p| p.still.and_then(|n| self.stills.get(n.checked_sub(1)?).cloned().flatten()))
             .collect();
         FrameAll {
+            topology_rev: self.topology_rev,
             mes: outs,
             super_sources: ss,
             players,
@@ -867,6 +1075,7 @@ impl Control {
     /// The saved state.
     pub fn saved(&self) -> Saved {
         Saved {
+            topology: Some(self.topology.clone()),
             labels: self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect(),
             mes: self.settings.clone(),
             super_sources: self.super_sources.clone(),
@@ -880,6 +1089,12 @@ impl Control {
     /// is reported.
     pub fn apply(&mut self, saved: &Saved) -> Vec<String> {
         let mut warnings = Vec::new();
+        if let Some(t) = &saved.topology {
+            match self.set_topology(t.clone().clamped(), true) {
+                Ok(w) => warnings.extend(w.into_iter().map(|w| format!("topology: {w}"))),
+                Err(e) => warnings.push(format!("topology: {}", e.message)),
+            }
+        }
         for (id, label) in &saved.labels {
             if let Err(e) = self.set_label(id, label) {
                 warnings.push(format!("label {id}: {}", e.message));
@@ -959,6 +1174,8 @@ impl Control {
             .collect();
         json!({
             "revision": self.revision,
+            "topology": self.topology,
+            "limits": LIMITS,
             "sources": self.sources.iter().zip(&self.tally).map(|(s, t)| json!({
                 "id": s.id, "label": s.label, "kind": s.kind, "tally": t,
             })).collect::<Vec<_>>(),
@@ -1011,6 +1228,130 @@ mod tests {
         c.media_players = 1;
         c.clips = 2;
         c
+    }
+
+    fn ids(c: &Control) -> Vec<&str> {
+        c.sources.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn topology_adds_sources_and_keeps_buses_by_id() {
+        let mut c = Control::new(&config());
+        c.set_label("mp-1", "Logo").unwrap();
+        c.program(1, Some("mp-1")).unwrap();
+        c.preview(1, Some("key-1")).unwrap();
+        c.program(2, Some("in-4")).unwrap();
+        let mut t = c.topology().clone();
+        t.inputs = 6;
+        t.key_inputs = 2;
+        t.mes.push(MeShape { keyers: 1, dsks: 0 });
+        t.media_players = 2;
+        let rev = c.topology_rev;
+        assert_eq!(c.set_topology(t, false).unwrap(), Vec::<String>::new());
+        assert!(c.topology_rev > rev);
+        assert_eq!(
+            ids(&c),
+            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "key-1", "key-2", "me-2", "me-3", "ssrc-1", "mp-1", "mp-2"]
+        );
+        // Buses follow their sources' new places.
+        assert_eq!(c.settings[0].program.as_deref(), Some("mp-1"));
+        assert_eq!(c.settings[0].preview.as_deref(), Some("key-1"));
+        assert_eq!(c.settings[1].program.as_deref(), Some("in-4"));
+        assert_eq!(c.sources[11].label, "Logo");
+        // The new ME works and re-enters.
+        assert_eq!(c.mes.len(), 3);
+        c.preview(3, Some("in-6")).unwrap();
+        c.cut(3).unwrap();
+        c.program(1, Some("me-3")).unwrap();
+        c.frame(0);
+        let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
+        assert_eq!(on, ["in-6", "me-3"]);
+        assert_eq!(c.snapshot()["topology"]["inputs"], 6);
+    }
+
+    #[test]
+    fn topology_refuses_to_take_away_what_is_on_air() {
+        let mut c = Control::new(&config());
+        c.program(1, Some("in-4")).unwrap();
+        c.preview(1, Some("in-3")).unwrap();
+        c.frame(0);
+        let mut t = c.topology().clone();
+        t.inputs = 3;
+        let e = c.set_topology(t.clone(), false).unwrap_err();
+        assert_eq!(e.status, 409);
+        assert!(e.message.contains("in-4"), "{}", e.message);
+        assert_eq!(c.topology().inputs, 4, "nothing changed");
+        // Forced: black, reported.
+        let w = c.set_topology(t, true).unwrap();
+        assert!(w.iter().any(|w| w.contains("programme")), "{w:?}");
+        assert_eq!(c.mes[0].program(), None);
+        assert_eq!(c.settings[0].preview.as_deref(), Some("in-3"));
+
+        // A keyer on air.
+        c.key_onair(1, 1, false, Some(true), true).unwrap();
+        c.frame(40_000_000);
+        let mut t = c.topology().clone();
+        t.mes[0].keyers = 1;
+        assert_eq!(c.set_topology(t.clone(), false).unwrap_err().status, 409);
+        c.key_onair(1, 1, false, Some(false), true).unwrap();
+        c.frame(80_000_000);
+        c.set_topology(t, false).unwrap();
+        assert_eq!(c.mes[0].keyers(), 1);
+        assert_eq!(c.settings[0].keyers.len(), 1);
+        assert_eq!(c.snapshot()["mes"][0]["ties"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn topology_clears_references_to_what_goes() {
+        let mut c = Control::new(&config());
+        let mut k = c.settings[0].keyers[0].clone();
+        k.source = Some("in-4".into());
+        c.set_keyer(1, 0, false, k).unwrap();
+        c.set_player(0, PlayerConfig { still: Some(3) }).unwrap();
+        let mut ss = c.super_sources[0].clone();
+        ss.boxes[0].source = Some("mp-1".into());
+        c.set_super_source(0, ss).unwrap();
+        c.program(1, Some("in-1")).unwrap();
+        c.frame(0);
+        let mut t = c.topology().clone();
+        t.inputs = 3;
+        t.stills = 2;
+        t.media_players = 0;
+        t.mes.pop();
+        let w = c.set_topology(t, false).unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(c.settings[0].keyers[0].source, None);
+        assert_eq!(c.super_sources[0].boxes[0].source, None);
+        assert!(c.players.is_empty());
+        assert_eq!(c.stills.len(), 2);
+        assert_eq!(ids(&c), ["in-1", "in-2", "in-3", "key-1", "ssrc-1"]);
+        // Added again: empty.
+        let mut t = c.topology().clone();
+        t.keyers_and_dsks(0, 3, 2);
+        t.media_players = 1;
+        c.set_topology(t, false).unwrap();
+        assert_eq!(c.players[0].still, None);
+        assert_eq!(c.settings[0].keyers.len(), 3);
+        assert_eq!(c.settings[0].dsks[1].source, None, "no key-2 for DSK 2");
+        assert_eq!(c.set_keyer(1, 2, false, Control::default_keyer(2)), Ok(()));
+        assert_eq!(c.set_topology(Topology { inputs: 0, ..c.topology().clone() }, false).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn saved_topology_round_trips() {
+        let mut c = Control::new(&config());
+        let mut t = c.topology().clone();
+        t.inputs = 10;
+        t.mes[1].dsks = 3;
+        c.set_topology(t.clone(), false).unwrap();
+        c.set_label("in-10", "Cam 10").unwrap();
+        let saved = c.saved();
+        assert_eq!(saved.topology.as_ref(), Some(&t));
+        let mut d = Control::new(&config());
+        assert_eq!(d.apply(&saved), Vec::<String>::new());
+        assert_eq!(d.topology(), &t);
+        assert_eq!(d.sources[9].label, "Cam 10");
+        assert_eq!(d.settings[1].dsks.len(), 3);
     }
 
     #[test]
