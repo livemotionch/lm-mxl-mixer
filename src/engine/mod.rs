@@ -212,7 +212,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             sources = kinds;
             // Inputs and key inputs come first in the source list; a kept
             // one keeps its reader.
-            let n_inputs = t.inputs + t.key_inputs;
+            let n_inputs = t.inputs.len() + t.key_inputs.len();
             let mut old: HashMap<String, VideoInput> = inputs.drain(..).map(|i| (i.name.clone(), i)).collect();
             inputs = ids[..n_inputs]
                 .iter()
@@ -225,8 +225,8 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 *b = Vec::new();
             }
             me_mixers.resize_with(mes, Mixer10::new);
-            ss_buf.resize_with(t.super_sources, || vec![0u8; frame_bytes]);
-            ss_mixers.resize_with(t.super_sources, Mixer10::new);
+            ss_buf.resize_with(t.super_sources.len(), || vec![0u8; frame_bytes]);
+            ss_mixers.resize_with(t.super_sources.len(), Mixer10::new);
             outputs.sync(&config, mes);
             outputs_changed = true;
             tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());

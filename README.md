@@ -48,10 +48,11 @@ its audio bars from "VM PGM Audio") and preview.*
   FTB) or one input passed through. A full audio mixer is
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
 - **Topology at run time**: inputs, key inputs, MEs (each with its own
-  keyers and DSKs), SuperSources, media players and media slots are added and
-  removed over the API (`PUT /api/v1/topology`) while it runs: receivers,
-  senders and sources follow, nothing restarts, and nothing on air can be
-  taken away.
+  keyers and DSKs), SuperSources and media players are added and removed
+  over the API (`PUT /api/v1/topology`, lists of numbers: any one goes, not
+  only the last) while it runs: receivers, senders and sources follow,
+  nothing restarts, and nothing on air can be taken away. The media pool has
+  no slots: a still or clip is there once uploaded.
 - **Control**: a REST API with FlowXer's routes where there is an equivalent,
   a WebSocket state push, a web UI (buses, cut/auto, T-bar, transitions,
   keyers and DME boxes, FTB, inputs and outputs, tally receivers, config export
@@ -120,8 +121,6 @@ The mixer's:
 | `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME¹ |
 | `MIXER_DSKS` | `2` | Downstream keyers per ME¹ |
 | `MIXER_SUPERSOURCES` | `1` | SuperSources, sources `ssrc-1`, `ssrc-2`¹ |
-| `MIXER_STILLS` | `20` | Still slots of the media pool, kept in `MIXER_STATE_DIR/media`¹ |
-| `MIXER_CLIPS` | `4` | Clip slots of the media pool: stingers, at most 10 s each, kept in `MIXER_STATE_DIR/media`¹ |
 | `MIXER_MEDIA_PLAYERS` | `2` | Media players, sources `mp-1` … showing a still with its alpha as key¹ |
 | `MIXER_CLEAN_FEED` | `true` | Clean feed output of ME 1 |
 | `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2 and up |
@@ -163,8 +162,9 @@ curl -X PATCH $U/media/players/mp-1 -H "$J" -d '{"still":1}'
 curl -X PUT "$U/media/clips/1?name=sting.mov" --data-binary @sting.mov   # a stinger clip
 curl -X PUT "$U/media/clips/2?name=sting&fps=25" --data-binary @sting_tga.zip   # TGA frames at 25 fps
 curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":{"clip":1}}'
-curl -X PATCH $U/topology -H "$J" -d '{"inputs":10}'                   # two more inputs, now
-curl -X PATCH $U/topology -H "$J" -d '{"mes":[{"keyers":2,"dsks":2},{"keyers":1,"dsks":0}]}'   # a second ME
+curl -X PATCH $U/topology -H "$J" -d '{"inputs":[1,2,3,4,5,6,7,8,9]}'  # in-9 added, now
+curl -X PATCH $U/topology -H "$J" -d '{"inputs":[1,3,4,5,6,7,8,9]}'    # in-2 taken away
+curl -X PATCH $U/topology -H "$J" -d '{"mes":[{"keyers":[1,2],"dsks":[1,2]},{"keyers":[1],"dsks":[]}]}'   # a second ME
 curl -X PATCH $U/sources/ssrc-1 -H "$J" -d '{"label":"Split"}'        # rename ("" : its own name again)
 curl -X PUT $U/sources/order -H "$J" -d '{"order":["mp-1","in-1"]}'    # MP 1, In 1 first on the buses
 curl $U/state; curl http://HOST:8180/metrics

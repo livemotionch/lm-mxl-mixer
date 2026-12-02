@@ -89,6 +89,23 @@ impl Store {
         self.dir.join(format!("still-{}.{ext}", slot + 1))
     }
 
+    /// The highest number with a file named `<prefix>-<n>.json` in the pool
+    /// (`still`, `clip`): how far [`Store::load`] and `load_clips` look at
+    /// start (the pool has no size of its own).
+    pub fn highest(&self, prefix: &str) -> usize {
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let n = name.strip_prefix(prefix)?.strip_prefix('-')?.strip_suffix(".json")?;
+                n.parse::<usize>().ok()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Where an upload is written before [`Store::import`].
     pub fn upload_path(&self, slot: usize) -> PathBuf {
         self.path(slot, "upload")

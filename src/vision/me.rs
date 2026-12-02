@@ -330,6 +330,27 @@ impl Me {
         self.dsk_ms.resize(n, rate_ms);
     }
 
+    /// Upstream keyers by where each comes from: keyer `k` from now on is
+    /// the one that was `from[k]` (its state, rate and tie), or a new one
+    /// (off) where `None`. A running transition keeps the keys it takes
+    /// along that stay.
+    pub fn remap_keyers(&mut self, from: &[Option<usize>], rate_ms: u32) {
+        let (keyers, ms, ties) = (std::mem::take(&mut self.keyers), std::mem::take(&mut self.keyer_ms), std::mem::take(&mut self.ties));
+        self.keyers = from.iter().map(|o| o.and_then(|i| keyers.get(i).cloned()).unwrap_or_default()).collect();
+        self.keyer_ms = from.iter().map(|o| o.and_then(|i| ms.get(i).copied()).unwrap_or(rate_ms)).collect();
+        self.ties = from.iter().map(|o| o.and_then(|i| ties.get(i).copied()).unwrap_or(false)).collect();
+        if let Some(a) = &mut self.active {
+            a.keys = a.keys.iter().filter_map(|&(k, on)| from.iter().position(|o| *o == Some(k)).map(|j| (j, on))).collect();
+        }
+    }
+
+    /// Downstream keyers by where each comes from (as [`Me::remap_keyers`]).
+    pub fn remap_dsks(&mut self, from: &[Option<usize>], rate_ms: u32) {
+        let (dsks, ms) = (std::mem::take(&mut self.dsks), std::mem::take(&mut self.dsk_ms));
+        self.dsks = from.iter().map(|o| o.and_then(|i| dsks.get(i).cloned()).unwrap_or_default()).collect();
+        self.dsk_ms = from.iter().map(|o| o.and_then(|i| ms.get(i).copied()).unwrap_or(rate_ms)).collect();
+    }
+
     /// Whether a transition runs (auto or T-bar away from rest).
     pub fn in_transition(&self) -> bool {
         self.active.is_some()

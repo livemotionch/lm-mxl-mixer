@@ -63,16 +63,26 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 
 ### 1.5 Topology
 
-How many inputs, key inputs, MEs (each with its own upstream keyers and DSKs),
-SuperSources, media players, still slots and clip slots the mixer has. It is
+Which inputs, key inputs, MEs (each with its own upstream keyers and DSKs),
+SuperSources and media players the mixer has. It is
 part of the saved state (§3.2) and changes at run time (`PUT /topology`, §3.1):
 between two frames the engine opens and closes the readers and the output
 flows, the NMOS node registers and removes the receivers and senders, and the
 sources list follows. Nothing restarts and nothing else on air moves.
 
-- Ids never move: an element is added as the next number (`in-9`, `me-3`,
-  `mp-3`, ME 1's keyer 3) and the one removed is the last. A bus, a keyer or a
-  SuperSource box keeps showing its source when other sources are added.
+- Each kind is a list of the numbers it has (1.0): `{"inputs": [1, 2, 5],
+  "key_inputs": [1], "mes": [{"keyers": [1, 3], "dsks": []}],
+  "super_sources": [1], "media_players": [1, 2]}` has `in-1`, `in-2`,
+  `in-5`, ME 1's keys `me-1-key-1` and `me-1-key-3`, … Any one is taken away,
+  not only the last; one added is the next number after the highest (`in-6`),
+  at the end of its list. Each list is ascending, each number once (1–9999).
+  Ids never move: what stays keeps its id, settings, name, order on the buses
+  and what it shows; a bus, a keyer or a SuperSource box keeps showing its
+  source when others come or go. A count where a list goes (`"inputs": 8`,
+  0.9 and older) is 1…n.
+- The MEs are a list in order (ME n is the n-th: the cascade, an ME shows
+  only those after it, and its outputs' names): one is added at the end and
+  the last is taken away.
 - No limits of the mixer's own: at least one input and one ME, each count at
   most 999 (a guard against a malformed request, `limits`). Nothing is sized
   for a count; an input no output shows is not read; each ME is drawn every
@@ -82,22 +92,21 @@ sources list follows. Nothing restarts and nothing else on air moves.
 - Taking away something on air is refused (409): a source on the programme of
   ME 1 (through re-entry, keyers and SuperSources: its tally), a keyer or DSK
   that is on, a source of a running transition. With `?force=true` it goes:
-  black, off. A still or clip slot that holds media is never taken away (empty
-  it first).
+  black, off.
 - What referred to something that went is cleared and reported in
   `warnings`: a bus (black), a keyer's or a SuperSource box's source, what a
-  media player shows, a stinger's clip (the transition becomes a mix).
+  media player shows.
 - An ME's outputs (`me<n>-pgm`, `me<n>-pvw`) come and go with it; a removed
   output's flow stays in the output domain until the domain is removed.
 - TSL numbers sources by their place in the list: adding a source moves the
   numbers of those after it.
 - The `MIXER_INPUTS`, `MIXER_KEY_INPUTS`, `MIXER_MES`, `MIXER_KEYERS_PER_ME`,
-  `MIXER_DSKS`, `MIXER_SUPERSOURCES`, `MIXER_MEDIA_PLAYERS`, `MIXER_STILLS`
-  and `MIXER_CLIPS` of the environment give only the first start's topology
-  (no saved state). A saved state of 0.6.0 or older (no topology in it) gives
-  it from what it holds: an input per `in-n` label, the MEs with their keyers
-  and DSKs, the SuperSources and players, every media slot that has files; a
-  count the environment sets wins there.
+  `MIXER_DSKS`, `MIXER_SUPERSOURCES` and `MIXER_MEDIA_PLAYERS` of the
+  environment give only the first start's topology (no saved state). A saved
+  state of 0.6.0 or older (no topology in it) gives it from what it holds: an
+  input per `in-n` label, the MEs with their keyers and DSKs, the SuperSources
+  and players; a count the environment sets wins there. The media pool is no
+  part of it (§2.3b): `stills` and `clips` of a 0.9 topology are left out.
 
 ## 2. Mixing
 
@@ -131,14 +140,14 @@ Kinds: `cut`, `mix`, `dip` (through `dip_color`), `wipe`, `push`, `slide`,
   keyers taken along: on → off, off → on, faded or wiped with the transition;
   cut with a cut). Background off is a key-only transition; with nothing in it,
   cut and auto are refused.
-- **Stinger** (`type: stinger`, `stinger: {clip: n}`, a clip slot of the
+- **Stinger** (`type: stinger`, `stinger: {clip: n}`, a clip of the
   media pool, §2.3b): the clip plays over the ME, one clip frame per output
   frame (frame k of the transition shows clip frame k − 1; the transition is
   the clip's length plus one frame, `duration_ms` is not used), keyed with
   its alpha, above the background and the upstream keyers, below the DSKs
   (also on the clean feed). The background and the tied keyers cut on the
   clip's `cut_frame`, or mix over its `mix_frames` from there. The T-bar
-  scrubs through the clip. A stinger on an empty slot cuts. The clip's cut
+  scrubs through the clip. A stinger on a number without a clip cuts. The clip's cut
   frame and mix are the clip's (`PATCH /media/clips/{n}`), so every ME using
   it takes a change at once.
 - **FTB** fades the whole programme to black (over `ftb.rate_ms`) and back;
@@ -211,26 +220,31 @@ the presets, each SuperSource in the one its boxes are in, if any.
 
 ### 2.3b Media pool and media players
 
-The media pool holds pictures uploaded to the mixer. `MIXER_STILLS` (0–64,
-default 20) still slots, numbered from 1. An upload (PNG, JPEG, TIFF, WebP,
+The media pool holds pictures and clips uploaded to the mixer. It has no size
+(1.0; no slots): a still is there once uploaded, under a number (1–9999; the
+UI takes the lowest without one), and gone when deleted; `GET /media` lists
+only what is there (`index`: its number, `pool: true`). Deleting one clears
+what used it: a media player shows nothing, a stinger has no clip (a mix
+where it was the next transition). At start every still and clip on disk is
+loaded. An upload (PNG, JPEG, TIFF, WebP,
 anything ffmpeg reads as a picture; at most 64 MB) is scaled to the house
 format keeping its shape (centred; transparent around it; Lanczos) and turned
 into a v210a frame: the fill in BT.709 video range (chroma averaged over each
 pixel pair, weighted by alpha) and the picture's alpha as the key plane (0 →
-64, 255 → 940). It replaces what was in the slot. The upload, its frame, a PNG
+64, 255 → 940). It replaces a still of the same number. The upload, its frame, a PNG
 thumbnail (at most 320 × 180) and `{name, width, height, alpha, bytes,
 uploaded}` are kept in `MIXER_STATE_DIR/media` (`still-<n>.*`) and loaded at
 start-up (a frame of another format is made again from the upload).
 
 `MIXER_MEDIA_PLAYERS` (default 2) media players, sources `mp-<n>` labelled
-`MP <n>`. Each shows one still slot (`still`, 1-based, or `null`); an empty slot
-shows nothing (no picture: a bus shows black, a keyer nothing). A media player
+`MP <n>`. Each shows one still (`still`: its number, or `null`); a number
+without a still (yet: the pool loads after the state) shows nothing (no picture: a bus shows black, a keyer nothing). A media player
 is a v210a source: a linear keyer keys it with the still's alpha, a bus shows
 its fill. It can be on any bus, any keyer's source, and a SuperSource's art or
 box source. What each player shows is saved (§3.2); the stills are not part of
 the state or the config export.
 
-**Clips** (`MIXER_CLIPS`, default 4 slots): a video with or without
+**Clips** (numbered as the stills, no slots): a video with or without
 alpha (ProRes 4444, QuickTime Animation, VP9 WebM with alpha, animated PNG or
 GIF, anything ffmpeg reads; at most 4 GB, streamed to disk) or an **image
 sequence** (a ZIP or TAR of numbered frames: TGA, PNG, TIFF, DPX, EXR, JPEG,
@@ -295,8 +309,8 @@ during a transition).
 | Method, path | Body | What |
 | --- | --- | --- |
 | `GET /state` (`/console`) | | `topology` and `limits` (§1.5), sources in the buses' order (`ordered`: true) with label, own `name` and tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
-| `GET /topology` | | `{topology: {inputs, key_inputs, mes: [{keyers, dsks}], super_sources, media_players, stills, clips}, limits}` |
-| `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the guard (999 of each), 409 when it takes away something on air (unless `force=true`) or a media slot that holds something |
+| `GET /topology` | | `{topology: {inputs, key_inputs, mes: [{keyers, dsks}], super_sources, media_players}, limits}`, each a list of numbers (§1.5) |
+| `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the guard (999 of each, numbers 1–9999, ascending), 409 when it takes away something on air (unless `force=true`) |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
 | `POST /mixer/preview` | `{me, source}` | Preview bus (`source`: an id or `black`) |
 | `POST /mixer/program` | `{me, source}` | Programme bus (a cut from the programme bus) |
@@ -321,13 +335,13 @@ during a transition).
 | `PATCH /supersources/layouts/{id}` | `{name?, boxes?}` or `{from: ssrc-n, name?}` | Rename a layout, set its boxes, or save a SuperSource's boxes into it |
 | `DELETE /supersources/layouts/{id}` | | Remove a layout |
 | `GET /media` | | `{stills: [{index, still: {name, width, height, alpha, bytes, uploaded} \| null}], clips: [{index, clip: {…} \| null}], players: [{id, config: {still}}]}` |
-| `PUT /media/stills/{n}?name=` | the picture (any content type) | Upload a still into slot n (§2.3b); 422 if it isn't a picture |
+| `PUT /media/stills/{n}?name=` | the picture (any content type) | Upload a still as number n (1–9999; a new one, or replacing it) (§2.3b); 422 if it isn't a picture |
 | `PATCH /media/stills/{n}` | `{name}` | Rename a still |
-| `DELETE /media/stills/{n}` | | Empty a slot |
+| `DELETE /media/stills/{n}` | | Delete a still (players showing it show nothing) |
 | `GET /media/stills/{n}/thumb` | | The still's thumbnail (PNG) |
-| `PUT /media/clips/{n}?name=&fps=` | the video, or a ZIP or TAR of frames (any content type) | Upload a clip into slot n (§2.3b); `fps`: a sequence's rate; 422 if it isn't a video or frames, or is longer than 10 s |
+| `PUT /media/clips/{n}?name=&fps=` | the video, or a ZIP or TAR of frames (any content type) | Upload a clip as number n (§2.3b); `fps`: a sequence's rate; 422 if it isn't a video or frames, or is longer than 10 s |
 | `PATCH /media/clips/{n}` | `{name?, cut_frame?, mix_frames?}` | A clip's name and stinger cut |
-| `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Empty a clip slot; its thumbnail (the cut frame, PNG) |
+| `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Delete a clip (a stinger on it has none); its thumbnail (the cut frame, PNG) |
 | `GET /media/clips/{n}/strip` | | Its filmstrip: 10 frames evenly through it, 160 × 90 each, side by side (PNG with alpha), to set the cut on |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |

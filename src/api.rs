@@ -179,7 +179,15 @@ fn parse_keyer(id: &str) -> Result<(usize, usize, bool), ApiError> {
     if k == 0 {
         return Err(fail());
     }
-    Ok((me, k - 1, dsk))
+    Ok((me, k, dsk))
+}
+
+/// A keyer id as (ME, index in its list, DSK): its number looked up (1.0:
+/// `me-1-key-3` may be the second key of ME 1).
+fn keyer_at(app: &App, id: &str) -> Result<(usize, usize, bool), ApiError> {
+    let (me, n, dsk) = parse_keyer(id)?;
+    let k = app.shared.control().keyer_index(me, n, dsk)?;
+    Ok((me, k, dsk))
 }
 
 pub fn router(app: App) -> Router {
@@ -472,7 +480,7 @@ async fn keyers(State(app): State<App>) -> Json<Value> {
 }
 
 async fn keyer_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
-    let (me, k, dsk) = parse_keyer(&id)?;
+    let (me, k, dsk) = keyer_at(&app, &id)?;
     let current = {
         let c = app.shared.control();
         let s = c.settings.get(me.saturating_sub(1)).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no ME {me}")))?;
@@ -496,13 +504,13 @@ async fn keyer_patch(State(app): State<App>, Path(id): Path<String>, Json(patch)
 }
 
 async fn keyer_auto(State(app): State<App>, Path(id): Path<String>, b: Option<Json<OnAir>>) -> ApiResult {
-    let (me, k, dsk) = parse_keyer(&id)?;
+    let (me, k, dsk) = keyer_at(&app, &id)?;
     let on = b.and_then(|b| b.0.on);
     command(&app, |c| c.key_onair(me, k, dsk, on, false))
 }
 
 async fn keyer_cut(State(app): State<App>, Path(id): Path<String>, b: Option<Json<OnAir>>) -> ApiResult {
-    let (me, k, dsk) = parse_keyer(&id)?;
+    let (me, k, dsk) = keyer_at(&app, &id)?;
     let on = b.and_then(|b| b.0.on);
     command(&app, |c| c.key_onair(me, k, dsk, on, true))
 }
@@ -887,31 +895,8 @@ async fn topology_put(State(app): State<App>, Query(q): Query<ForceQuery>, Json(
     };
     if old != new {
         crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
-        load_media_slots(&app, old.stills..new.stills, old.clips..new.clips);
     }
     Ok(Json(json!({"topology": new, "warnings": warnings})))
-}
-
-/// Media slots added: what their files on disk hold (a slot that was there
-/// before), in the background.
-fn load_media_slots(app: &App, stills: std::ops::Range<usize>, clips: std::ops::Range<usize>) {
-    if stills.is_empty() && clips.is_empty() {
-        return;
-    }
-    let store = media_store(app);
-    let shared = app.shared.clone();
-    std::thread::spawn(move || {
-        for (i, c) in store.load_clips(clips.clone()).into_iter().enumerate() {
-            if let Some(c) = c {
-                shared.control().set_clip(clips.start + i, Some(Arc::new(c)));
-            }
-        }
-        for (i, s) in store.load(stills.clone()).into_iter().enumerate() {
-            if let Some(s) = s {
-                shared.control().set_still(stills.start + i, Some(Arc::new(s)));
-            }
-        }
-    });
 }
 
 async fn config(State(app): State<App>) -> Json<Value> {
@@ -949,7 +934,6 @@ async fn import(State(app): State<App>, Json(saved): Json<Saved>) -> ApiResult {
     };
     if old != new {
         crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
-        load_media_slots(&app, old.stills..new.stills, old.clips..new.clips);
     }
     let mut v = me_json(&app).0;
     v["warnings"] = json!(warnings);
@@ -1052,12 +1036,14 @@ async fn metrics(State(app): State<App>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::topology::Ids;
 
     #[test]
     fn keyer_ids() {
-        assert_eq!(parse_keyer("me-1-key-2").ok(), Some((1, 1, false)));
-        assert_eq!(parse_keyer("me-2-dsk-1").ok(), Some((2, 0, true)));
-        assert_eq!(parse_keyer("dsk-1").ok(), Some((1, 0, true)));
+        assert_eq!(parse_keyer("me-1-key-2").ok(), Some((1, 2, false)));
+        assert_eq!(parse_keyer("me-2-dsk-1").ok(), Some((2, 1, true)));
+        assert_eq!(parse_keyer("dsk-1").ok(), Some((1, 1, true)));
         assert!(parse_keyer("me-1-key-0").is_err());
         assert!(parse_keyer("key").is_err());
         assert_eq!(parse_me("me-3").ok(), Some(3));

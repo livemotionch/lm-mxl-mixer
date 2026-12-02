@@ -229,10 +229,12 @@ def main():
     def labels(kind):
         return {r["label"] for r in call("GET", f"{node}/x-nmos/node/v1.3/{kind}")}
     topo = call("GET", f"{API}/topology")["topology"]
-    topo["inputs"] = 5
-    topo["mes"].append({"keyers": 1, "dsks": 0})
+    # 1.0: lists of numbers (a count is still taken: 1…n).
+    check("topology: lists", topo["inputs"] == [1, 2, 3, 4], str(topo))
+    topo["inputs"] = [1, 2, 3, 4, 5]
+    topo["mes"].append({"keyers": [1], "dsks": []})
     r = call("PUT", f"{API}/topology", topo)
-    check("topology: in-5 and ME 3 added", r["topology"]["inputs"] == 5 and len(r["topology"]["mes"]) == 3, str(r))
+    check("topology: in-5 and ME 3 added", r["topology"]["inputs"] == [1, 2, 3, 4, 5] and len(r["topology"]["mes"]) == 3, str(r))
     time.sleep(0.5)
     check("topology: receiver VM In 5 Video", "VM In 5 Video" in labels("receivers"))
     check("topology: senders of ME 3", {"VM ME3 PGM Video", "VM ME3 PVW Video"} <= labels("senders"), sorted(labels("senders")))
@@ -253,6 +255,17 @@ def main():
     check("topology: ME 3 removed", len(r["topology"]["mes"]) == 2 and "VM ME3 PGM Video" not in labels("senders"),
           str(r["warnings"]))
     check("topology: PGM unchanged", near(pgm(c)[0], C[1]), f"{pgm(c)}")
+    # Any input goes, not only the last: one that is on no bus.
+    st = call("GET", f"{API}/state")
+    used = {m[b] for m in st["mes"] for b in ("program", "preview")}
+    spare = next(s["id"] for s in st["sources"] if s["id"].startswith("in-") and s["id"] not in used and s["id"] != "in-5")
+    n = int(spare.split("-")[1])
+    keep = [i for i in r["topology"]["inputs"] if i != n]
+    r = call("PATCH", f"{API}/topology", {"inputs": keep})
+    time.sleep(0.5)
+    check(f"topology: {spare} taken away, in-5 kept", r["topology"]["inputs"] == keep
+          and f"VM In {n} Video" not in labels("receivers") and "VM In 5 Video" in labels("receivers"), str(r))
+    check("topology: PGM unchanged after", near(pgm(c)[0], C[1]), f"{pgm(c)}")
     metrics = call("GET", f"http://127.0.0.1:{WEB}/metrics")
     missed = [l for l in metrics.splitlines() if l.startswith("lm_mixer_frames_missed_total")]
     check("topology: no missed frames", missed == ["lm_mixer_frames_missed_total 0"], str(missed))
@@ -271,7 +284,7 @@ def main():
     st = call("GET", f"{API}/state")
     check("restart restores state and routes", st["mes"][0]["program"] == "me-2" and near(pgm(c)[0], C[1]),
           f"{st['mes'][0]['program']} {pgm(c)}")
-    check("restart keeps the topology (not MIXER_INPUTS)", st["topology"]["inputs"] == 5
+    check("restart keeps the topology (not MIXER_INPUTS)", st["topology"]["inputs"] == keep
           and "VM In 5 Video" in labels("receivers"), str(st["topology"]))
 
 

@@ -4,42 +4,108 @@
 //! (`PUT /api/v1/topology`): the engine, the NMOS node and the sources
 //! follow between two frames, nothing restarts.
 //!
-//! Ids never move: an input added is `in-<n+1>`, a removed one is the last.
+//! 1.0: each kind is a list of the numbers it has (`inputs: [1, 2, 5]` is
+//! `in-1`, `in-2`, `in-5`), so any one is taken away, not only the last; an
+//! added one is the next number after the highest. Ids never move. The MEs
+//! stay a count in order (ME n is the n-th: the cascade's order and its
+//! outputs' names), added at the end, the last taken away. A count where a
+//! list goes (`"inputs": 8`, a state or client of 0.9 and older) is 1…n. The
+//! media pool has no size: a still or clip is there when it is uploaded.
 //! The `MIXER_*` counts of the environment only give the first start's
 //! topology (a mixer without a saved one).
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::Config;
 use crate::control::Saved;
 
+/// The numbers of one kind (ascending, each ≥ 1): its ids are `<prefix>-<n>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ids(pub Vec<usize>);
+
+impl Ids {
+    /// 1…n (a count of 0.9 and older).
+    pub fn upto(n: usize) -> Ids {
+        Ids((1..=n).collect())
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().copied()
+    }
+    /// Where number `n` is (its 0-based index in the engine's lists).
+    pub fn position(&self, n: usize) -> Option<usize> {
+        self.0.iter().position(|&x| x == n)
+    }
+    pub fn contains(&self, n: usize) -> bool {
+        self.0.contains(&n)
+    }
+    /// The number an added one gets: the next after the highest.
+    pub fn next(&self) -> usize {
+        self.0.last().map_or(1, |n| n + 1)
+    }
+    fn check(&self, what: &str, min: usize) -> Result<(), String> {
+        if self.0.len() < min || self.0.len() > MAX_EACH {
+            return Err(format!("{what}: {min}–{MAX_EACH} of them, not {}", self.0.len()));
+        }
+        if self.0.first().is_some_and(|&n| n == 0) || self.0.last().is_some_and(|&n| n > MAX_NUMBER) {
+            return Err(format!("{what}: numbers 1–{MAX_NUMBER}"));
+        }
+        if self.0.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!("{what}: numbers ascending, each once"));
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Ids {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ids {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Ids, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum CountOrList {
+            Count(usize),
+            List(Vec<usize>),
+        }
+        Ok(match CountOrList::deserialize(d)? {
+            CountOrList::Count(n) => Ids::upto(n),
+            CountOrList::List(v) => Ids(v),
+        })
+    }
+}
+
 /// The keyers of one ME.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MeShape {
-    /// Upstream keyers
-    pub keyers: usize,
-    /// Downstream keyers
-    pub dsks: usize,
+    /// Upstream keyers `me-<m>-key-<n>`
+    pub keyers: Ids,
+    /// Downstream keyers `me-<m>-dsk-<n>`
+    pub dsks: Ids,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {
-    /// Video inputs `in-1`…
-    pub inputs: usize,
-    /// Fill + key inputs `key-1`…
-    pub key_inputs: usize,
-    /// MEs `me-1`… (at least one), each with its keyers
+    /// Video inputs `in-<n>` (at least one)
+    pub inputs: Ids,
+    /// Fill + key inputs `key-<n>`
+    pub key_inputs: Ids,
+    /// MEs `me-1`… in order (at least one), each with its keyers
     pub mes: Vec<MeShape>,
-    /// SuperSources `ssrc-1`…
-    pub super_sources: usize,
-    /// Media players `mp-1`…
-    pub media_players: usize,
-    /// Still slots of the media pool
-    pub stills: usize,
-    /// Clip slots of the media pool (stingers)
-    pub clips: usize,
+    /// SuperSources `ssrc-<n>`
+    pub super_sources: Ids,
+    /// Media players `mp-<n>`
+    pub media_players: Ids,
 }
 
 /// The most of each the API takes. Not a limit of the mixer: nothing is sized
@@ -61,6 +127,8 @@ pub struct Limits {
 
 /// The guard for every count.
 pub const MAX_EACH: usize = 999;
+/// The highest number an id takes (inputs, keys, stills, …).
+pub const MAX_NUMBER: usize = 9999;
 
 pub const LIMITS: Limits = Limits {
     inputs: MAX_EACH,
@@ -79,71 +147,47 @@ impl Topology {
     /// and DSKs on every ME.
     pub fn from_config(c: &Config) -> Topology {
         Topology {
-            inputs: c.inputs,
-            key_inputs: c.key_inputs,
-            mes: vec![MeShape { keyers: c.keyers_per_me, dsks: c.dsks }; c.mes],
-            super_sources: c.super_sources,
-            media_players: c.media_players,
-            stills: c.stills,
-            clips: c.clips,
+            inputs: Ids::upto(c.inputs),
+            key_inputs: Ids::upto(c.key_inputs),
+            mes: vec![MeShape { keyers: Ids::upto(c.keyers_per_me), dsks: Ids::upto(c.dsks) }; c.mes],
+            super_sources: Ids::upto(c.super_sources),
+            media_players: Ids::upto(c.media_players),
         }
     }
 
-    /// ME `m` (0-based) with `keyers` upstream keyers and `dsks` DSKs.
+    /// ME `m` (0-based) with keyers 1…`keyers` and DSKs 1…`dsks`.
     pub fn keyers_and_dsks(&mut self, m: usize, keyers: usize, dsks: usize) {
         if let Some(s) = self.mes.get_mut(m) {
-            *s = MeShape { keyers, dsks };
+            *s = MeShape { keyers: Ids::upto(keyers), dsks: Ids::upto(dsks) };
         }
     }
 
-    /// Within [`LIMITS`] (at least one input and one ME).
+    /// Within the guard (at least one input and one ME), each list ascending.
     pub fn check(&self) -> Result<(), String> {
-        let l = LIMITS;
-        let range = |what: &str, v: usize, lo: usize, hi: usize| {
-            if v < lo || v > hi {
-                Err(format!("{what}: {lo}–{hi}, not {v}"))
-            } else {
-                Ok(())
-            }
-        };
-        range("inputs", self.inputs, 1, l.inputs)?;
-        range("key_inputs", self.key_inputs, 0, l.key_inputs)?;
-        range("mes", self.mes.len(), 1, l.mes)?;
-        for (m, s) in self.mes.iter().enumerate() {
-            range(&format!("ME {} keyers", m + 1), s.keyers, 0, l.keyers)?;
-            range(&format!("ME {} dsks", m + 1), s.dsks, 0, l.dsks)?;
+        self.inputs.check("inputs", 1)?;
+        self.key_inputs.check("key_inputs", 0)?;
+        if self.mes.is_empty() || self.mes.len() > MAX_EACH {
+            return Err(format!("mes: 1–{MAX_EACH}, not {}", self.mes.len()));
         }
-        range("super_sources", self.super_sources, 0, l.super_sources)?;
-        range("media_players", self.media_players, 0, l.media_players)?;
-        range("stills", self.stills, 0, l.stills)?;
-        range("clips", self.clips, 0, l.clips)?;
+        for (m, s) in self.mes.iter().enumerate() {
+            s.keyers.check(&format!("ME {} keyers", m + 1), 0)?;
+            s.dsks.check(&format!("ME {} dsks", m + 1), 0)?;
+        }
+        self.super_sources.check("super_sources", 0)?;
+        self.media_players.check("media_players", 0)?;
         Ok(())
     }
 
     /// The topology of a mixer that ran before topologies were saved
     /// (0.6.0 and older), from its saved state: a label per source, the
     /// settings of every ME, keyer, DSK, SuperSource and player. Counts its
-    /// environment sets (`env`) win; the media pool keeps every slot that
-    /// holds something on disk.
-    pub fn infer(saved: &Saved, env: &EnvSizes, defaults: &Topology, media: &Path) -> Topology {
+    /// environment sets (`env`) win.
+    pub fn infer(saved: &Saved, env: &EnvSizes, defaults: &Topology, _media: &Path) -> Topology {
         let count = |prefix: &str| {
             saved
                 .labels
                 .keys()
                 .filter_map(|id| id.strip_prefix(prefix)?.parse::<usize>().ok())
-                .max()
-                .unwrap_or(0)
-        };
-        let highest = |prefix: &str| -> usize {
-            std::fs::read_dir(media)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok()?;
-                    let rest = name.strip_prefix(prefix)?;
-                    rest.split('.').next()?.parse::<usize>().ok()
-                })
                 .max()
                 .unwrap_or(0)
         };
@@ -153,7 +197,7 @@ impl Topology {
             saved
                 .mes
                 .iter()
-                .map(|m| MeShape { keyers: m.keyers.len(), dsks: m.dsks.len() })
+                .map(|m| MeShape { keyers: Ids::upto(m.keyers.len()), dsks: Ids::upto(m.dsks.len()) })
                 .collect()
         };
         let mes = match (env.mes, env.keyers_per_me, env.dsks) {
@@ -162,84 +206,101 @@ impl Topology {
                 let n = n.unwrap_or(mes.len());
                 (0..n)
                     .map(|m| {
-                        let was = mes.get(m).copied().unwrap_or(defaults.mes[0]);
-                        MeShape { keyers: k.unwrap_or(was.keyers), dsks: d.unwrap_or(was.dsks) }
+                        let was = mes.get(m).cloned().unwrap_or_else(|| defaults.mes[0].clone());
+                        MeShape {
+                            keyers: k.map(Ids::upto).unwrap_or(was.keyers),
+                            dsks: d.map(Ids::upto).unwrap_or(was.dsks),
+                        }
                     })
                     .collect()
             }
         };
         let or_saved = |env: Option<usize>, saved: usize, default: usize| env.unwrap_or(if saved > 0 { saved } else { default });
         let t = Topology {
-            inputs: or_saved(env.inputs, count("in-"), defaults.inputs),
-            key_inputs: env.key_inputs.unwrap_or_else(|| count("key-")),
+            inputs: Ids::upto(or_saved(env.inputs, count("in-"), defaults.inputs.len())),
+            key_inputs: Ids::upto(env.key_inputs.unwrap_or_else(|| count("key-"))),
             mes,
-            super_sources: env.super_sources.unwrap_or(saved.super_sources.len()),
-            media_players: env.media_players.unwrap_or(saved.media_players.len()),
-            stills: env.stills.unwrap_or_else(|| defaults.stills.max(highest("still-"))),
-            clips: env.clips.unwrap_or_else(|| defaults.clips.max(highest("clip-"))),
+            super_sources: Ids::upto(env.super_sources.unwrap_or(saved.super_sources.len())),
+            media_players: Ids::upto(env.media_players.unwrap_or(saved.media_players.len())),
         };
         t.clamped()
     }
 
-    /// Clamped into [`LIMITS`].
+    /// Made valid: each list ascending, each number once, within the guard;
+    /// at least one input (`in-1`) and one ME.
     pub fn clamped(mut self) -> Topology {
-        let l = LIMITS;
-        self.inputs = self.inputs.clamp(1, l.inputs);
-        self.key_inputs = self.key_inputs.min(l.key_inputs);
+        fn fix(ids: &mut Ids) {
+            ids.0.retain(|&n| (1..=MAX_NUMBER).contains(&n));
+            ids.0.sort_unstable();
+            ids.0.dedup();
+            ids.0.truncate(MAX_EACH);
+        }
+        fix(&mut self.inputs);
+        if self.inputs.is_empty() {
+            self.inputs = Ids::upto(1);
+        }
+        fix(&mut self.key_inputs);
         if self.mes.is_empty() {
-            self.mes.push(MeShape { keyers: 0, dsks: 0 });
+            self.mes.push(MeShape::default());
         }
-        self.mes.truncate(l.mes);
+        self.mes.truncate(MAX_EACH);
         for s in &mut self.mes {
-            s.keyers = s.keyers.min(l.keyers);
-            s.dsks = s.dsks.min(l.dsks);
+            fix(&mut s.keyers);
+            fix(&mut s.dsks);
         }
-        self.super_sources = self.super_sources.min(l.super_sources);
-        self.media_players = self.media_players.min(l.media_players);
-        self.stills = self.stills.min(l.stills);
-        self.clips = self.clips.min(l.clips);
+        fix(&mut self.super_sources);
+        fix(&mut self.media_players);
         self
     }
 
     /// The source ids, in the source list's order: inputs, key inputs, MEs
     /// 2… (re-entry), SuperSources, media players.
     pub fn source_ids(&self) -> Vec<String> {
-        let mut v = Vec::new();
-        v.extend((1..=self.inputs).map(|n| format!("in-{n}")));
-        v.extend((1..=self.key_inputs).map(|n| format!("key-{n}")));
+        let mut v = self.receiver_keys();
         v.extend((2..=self.mes.len()).map(|n| format!("me-{n}")));
-        v.extend((1..=self.super_sources).map(|n| format!("ssrc-{n}")));
-        v.extend((1..=self.media_players).map(|n| format!("mp-{n}")));
+        v.extend(self.super_sources.iter().map(|n| format!("ssrc-{n}")));
+        v.extend(self.media_players.iter().map(|n| format!("mp-{n}")));
         v
     }
 
     /// The NMOS receiver keys of the video and key inputs.
     pub fn receiver_keys(&self) -> Vec<String> {
-        (1..=self.inputs)
+        self.inputs
+            .iter()
             .map(|n| format!("in-{n}"))
-            .chain((1..=self.key_inputs).map(|n| format!("key-{n}")))
+            .chain(self.key_inputs.iter().map(|n| format!("key-{n}")))
             .collect()
+    }
+
+    /// The id of keyer number `n` (DSK when `dsk`) of ME `m` (1-based).
+    pub fn keyer_id(m: usize, n: usize, dsk: bool) -> String {
+        format!("me-{m}-{}-{n}", if dsk { "dsk" } else { "key" })
     }
 
     /// What changes from `self` to `new`, in words (for logs).
     pub fn describe_change(&self, new: &Topology) -> String {
         let mut parts: Vec<String> = Vec::new();
-        let mut num = |what: &str, a: usize, b: usize| {
-            if a != b {
-                parts.push(format!("{what} {a}→{b}"));
+        let mut ids = |what: &str, a: &Ids, b: &Ids| {
+            let added: Vec<String> = b.iter().filter(|n| !a.contains(*n)).map(|n| n.to_string()).collect();
+            let gone: Vec<String> = a.iter().filter(|n| !b.contains(*n)).map(|n| n.to_string()).collect();
+            if !added.is_empty() {
+                parts.push(format!("{what} +{}", added.join(",")));
+            }
+            if !gone.is_empty() {
+                parts.push(format!("{what} -{}", gone.join(",")));
             }
         };
-        num("inputs", self.inputs, new.inputs);
-        num("key inputs", self.key_inputs, new.key_inputs);
-        num("MEs", self.mes.len(), new.mes.len());
+        ids("inputs", &self.inputs, &new.inputs);
+        ids("key inputs", &self.key_inputs, &new.key_inputs);
         for (m, (a, b)) in self.mes.iter().zip(&new.mes).enumerate() {
-            num(&format!("ME {} keyers", m + 1), a.keyers, b.keyers);
-            num(&format!("ME {} DSKs", m + 1), a.dsks, b.dsks);
+            ids(&format!("ME {} keyers", m + 1), &a.keyers, &b.keyers);
+            ids(&format!("ME {} DSKs", m + 1), &a.dsks, &b.dsks);
         }
-        num("SuperSources", self.super_sources, new.super_sources);
-        num("media players", self.media_players, new.media_players);
-        num("still slots", self.stills, new.stills);
-        num("clip slots", self.clips, new.clips);
+        ids("SuperSources", &self.super_sources, &new.super_sources);
+        ids("media players", &self.media_players, &new.media_players);
+        if self.mes.len() != new.mes.len() {
+            parts.push(format!("MEs {}→{}", self.mes.len(), new.mes.len()));
+        }
         if parts.is_empty() {
             "no change".into()
         } else {
@@ -305,13 +366,11 @@ mod tests {
 
     fn base() -> Topology {
         Topology {
-            inputs: 8,
-            key_inputs: 2,
-            mes: vec![MeShape { keyers: 2, dsks: 2 }],
-            super_sources: 1,
-            media_players: 2,
-            stills: 20,
-            clips: 4,
+            inputs: Ids::upto(8),
+            key_inputs: Ids::upto(2),
+            mes: vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(2) }],
+            super_sources: Ids::upto(1),
+            media_players: Ids::upto(2),
         }
     }
 
@@ -332,29 +391,45 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("still-31.json"), "{}").unwrap();
         let t = Topology::infer(&saved, &EnvSizes::default(), &base(), &dir);
-        assert_eq!(t.inputs, 3);
-        assert_eq!(t.key_inputs, 1);
-        assert_eq!(t.mes, vec![MeShape { keyers: 3, dsks: 1 }, MeShape { keyers: 1, dsks: 0 }]);
-        assert_eq!(t.super_sources, 0);
-        assert_eq!(t.media_players, 1);
-        assert_eq!(t.stills, 31, "a still on disk keeps its slot");
-        assert_eq!(t.clips, 4);
+        assert_eq!(t.inputs, Ids::upto(3));
+        assert_eq!(t.key_inputs, Ids::upto(1));
+        assert_eq!(t.mes, vec![MeShape { keyers: Ids::upto(3), dsks: Ids::upto(1) }, MeShape { keyers: Ids::upto(1), dsks: Ids::upto(0) }]);
+        assert_eq!(t.super_sources, Ids::upto(0));
+        assert_eq!(t.media_players, Ids::upto(1));
         // The environment's counts win.
         let env = EnvSizes { inputs: Some(12), keyers_per_me: Some(2), ..Default::default() };
         let t = Topology::infer(&saved, &env, &base(), &dir);
-        assert_eq!(t.inputs, 12);
-        assert_eq!(t.mes, vec![MeShape { keyers: 2, dsks: 1 }, MeShape { keyers: 2, dsks: 0 }]);
+        assert_eq!(t.inputs, Ids::upto(12));
+        assert_eq!(t.mes, vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(1) }, MeShape { keyers: Ids::upto(2), dsks: Ids::upto(0) }]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lists_and_counts() {
+        // A count (0.9 and older) is 1…n; a list is kept; any one can go.
+        let t: Topology = serde_json::from_str(r#"{"inputs": 3, "key_inputs": [2], "mes": [{"keyers": [1, 3], "dsks": 1}], "super_sources": [], "media_players": 2, "stills": 20, "clips": 4}"#).unwrap();
+        assert_eq!(t.inputs, Ids(vec![1, 2, 3]));
+        assert_eq!(t.mes[0].keyers, Ids(vec![1, 3]));
+        assert!(t.check().is_ok());
+        assert_eq!(t.source_ids(), ["in-1", "in-2", "in-3", "key-2", "mp-1", "mp-2"]);
+        assert_eq!(serde_json::to_value(&t).unwrap()["inputs"], serde_json::json!([1, 2, 3]));
+        assert_eq!(t.mes[0].keyers.next(), 4);
+        assert_eq!(Ids::default().next(), 1);
+        // Ascending, each once, numbers from 1.
+        for bad in [vec![2, 1], vec![1, 1], vec![0, 1], vec![1, MAX_NUMBER + 1]] {
+            assert!(Topology { inputs: Ids(bad.clone()), ..t.clone() }.check().is_err(), "{bad:?}");
+        }
+        assert_eq!(Topology { inputs: Ids(vec![3, 1, 3, 0]), ..t.clone() }.clamped().inputs, Ids(vec![1, 3]));
     }
 
     #[test]
     fn checks_limits() {
         assert!(base().check().is_ok());
-        assert!(Topology { inputs: 0, ..base() }.check().is_err());
+        assert!(Topology { inputs: Ids::upto(0), ..base() }.check().is_err());
         assert!(Topology { mes: vec![], ..base() }.check().is_err());
         // No limit of the mixer's own: 40 inputs, 6 MEs with 8 keys each.
-        assert!(Topology { inputs: 40, mes: vec![MeShape { keyers: 8, dsks: 6 }; 6], super_sources: 4, media_players: 8, ..base() }.check().is_ok());
-        assert!(Topology { inputs: MAX_EACH + 1, ..base() }.check().is_err());
+        assert!(Topology { inputs: Ids::upto(40), mes: vec![MeShape { keyers: Ids::upto(8), dsks: Ids::upto(6) }; 6], super_sources: Ids::upto(4), media_players: Ids::upto(8), ..base() }.check().is_ok());
+        assert!(Topology { inputs: Ids::upto(MAX_EACH + 1), ..base() }.check().is_err());
         assert_eq!(
             base().source_ids(),
             ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "key-1", "key-2", "ssrc-1", "mp-1", "mp-2"]

@@ -111,11 +111,11 @@ async fn run(config: Config) -> ExitCode {
     let (topology, from) = topology::at_start(saved.as_ref(), &config, &media_dir);
     tracing::info!(
         "topology from {from}: {} inputs, {} key inputs, {} ME(s), {} SuperSource(s), {} media player(s)",
-        topology.inputs,
-        topology.key_inputs,
+        topology.inputs.len(),
+        topology.key_inputs.len(),
         topology.mes.len(),
-        topology.super_sources,
-        topology.media_players
+        topology.super_sources.len(),
+        topology.media_players.len()
     );
     let mut control = Control::with_topology(&config, topology.clone());
     if let Some(saved) = &saved {
@@ -124,12 +124,12 @@ async fn run(config: Config) -> ExitCode {
             tracing::warn!("saved state: {w}");
         }
     }
-    let shared = Shared::new(control, topology.inputs);
+    let shared = Shared::new(control, topology.inputs.len());
 
-    // The media pool's stills, loaded in the background.
-    if topology.stills > 0 || topology.clips > 0 {
+    // The media pool, loaded in the background: whatever is on disk.
+    {
         let store = lm_mxl_mixer::media::Store::of(&config);
-        let (shared, slots, clip_slots) = (shared.clone(), topology.stills, topology.clips);
+        let (shared, slots, clip_slots) = (shared.clone(), store.highest("still"), store.highest("clip"));
         std::thread::spawn(move || {
             let clips = store.load_clips(0..clip_slots);
             let n = clips.iter().filter(|s| s.is_some()).count();
@@ -164,7 +164,7 @@ async fn run(config: Config) -> ExitCode {
         &config.output_domain_dir,
         config.audio,
         config.audio_channels,
-        topology.inputs,
+        topology.inputs.len(),
         &config.seed,
         &format!("{} PGM Audio", config.label),
         &format!("{} PGM", config.label),
