@@ -264,6 +264,7 @@ during a transition).
 | `PUT /media/clips/{n}?name=&fps=` | the video, or a ZIP or TAR of frames (any content type) | Upload a clip into slot n (§2.3b); `fps`: a sequence's rate; 422 if it isn't a video or frames, or is longer than 10 s |
 | `PATCH /media/clips/{n}` | `{name?, cut_frame?, mix_frames?}` | A clip's name and stinger cut |
 | `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Empty a clip slot; its thumbnail (the cut frame, PNG) |
+| `GET /media/clips/{n}/strip` | | Its filmstrip: 10 frames evenly through it, 160 × 90 each, side by side (PNG with alpha), to set the cut on |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters, output counters and mix times |

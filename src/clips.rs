@@ -161,6 +161,52 @@ pub struct Clip {
     pub frames: Arc<Frames>,
     /// PNG of its cut frame, at most 320 × 180
     pub thumb: Arc<[u8]>,
+    /// PNG of [`STRIP_TILES`] frames side by side, evenly through the clip
+    /// (the filmstrip the cut is set on), with alpha
+    pub strip: Arc<[u8]>,
+}
+
+/// The filmstrip: tiles and their size.
+pub const STRIP_TILES: usize = 10;
+pub const STRIP_W: usize = 160;
+pub const STRIP_H: usize = 90;
+
+/// The filmstrip of a clip's frames as RGBA (`STRIP_TILES · STRIP_W` × `STRIP_H`): frame `i·(n−1)/9` in tile `i`,
+/// sampled (nearest) from the v210a frames, BT.709 video range to sRGB, the key as alpha.
+pub fn strip_rgba(frames: &Frames, w: usize, h: usize) -> Vec<u8> {
+    let (sw, sh) = (STRIP_TILES * STRIP_W, STRIP_H);
+    let mut out = vec![0u8; sw * sh * 4];
+    let n = frames.count();
+    if n == 0 {
+        return out;
+    }
+    let stride = v210::line_bytes(w);
+    let kstride = v210::key_line_bytes(w);
+    for t in 0..STRIP_TILES {
+        let i = if STRIP_TILES > 1 { t * (n - 1) / (STRIP_TILES - 1) } else { 0 };
+        let Some(f) = frames.frame(i) else { continue };
+        let (fill, key) = f.split_at(stride * h);
+        for y in 0..STRIP_H {
+            let sy = (y * h + h / 2) / STRIP_H;
+            let row = &fill[sy * stride..(sy + 1) * stride];
+            let krow = &key[sy * kstride..(sy + 1) * kstride];
+            for x in 0..STRIP_W {
+                let sx = ((x * w + w / 2) / STRIP_W).min(w - 1);
+                let pair = sx & !1;
+                let yy = (v210::sample(row, 2 * sx + 1) as f32 - 64.0) / 876.0;
+                let cb = (v210::sample(row, 2 * pair) as f32 - 512.0) / 896.0;
+                let cr = (v210::sample(row, 2 * pair + 2) as f32 - 512.0) / 896.0;
+                let k = (v210::sample(krow, sx) as f32 - 64.0) / 876.0;
+                let rgb = [yy + 1.5748 * cr, yy - 0.1873 * cb - 0.4681 * cr, yy + 1.8556 * cb];
+                let o = (y * sw + t * STRIP_W + x) * 4;
+                for c in 0..3 {
+                    out[o + c] = (rgb[c].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+                out[o + 3] = (k.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    out
 }
 
 /// A clip shared with the engine.
@@ -228,11 +274,47 @@ impl Store {
         self.save_clip_info(slot, &info)?;
         std::fs::rename(&upload, self.clip_path(slot, "src")).map_err(io)?;
         let frames = Frames::open(&self.clip_path(slot, "v210a"), self.frame_bytes())?;
+        let strip = self.make_strip(slot, &frames);
         Ok(Clip {
             info,
             frames: Arc::new(frames),
             thumb: thumb.into(),
+            strip,
         })
+    }
+
+    /// The clip's filmstrip PNG, kept next to it (made from its frames; empty when ffmpeg can't encode it).
+    fn make_strip(&self, slot: usize, frames: &Frames) -> Arc<[u8]> {
+        let rgba = strip_rgba(frames, self.width, self.height);
+        let size = format!("{}x{}", STRIP_TILES * STRIP_W, STRIP_H);
+        let png = (|| -> Result<Vec<u8>, String> {
+            let mut child = Command::new(&self.ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-i", "pipe:0"])
+                .args(["-frames:v", "1", "-f", "image2", "-c:v", "png", "pipe:1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let mut stdin = child.stdin.take().expect("piped");
+            let writer = std::thread::spawn(move || stdin.write_all(&rgba));
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            let _ = writer.join();
+            if out.stdout.is_empty() {
+                return Err("no PNG".into());
+            }
+            Ok(out.stdout)
+        })();
+        match png {
+            Ok(p) => {
+                let _ = std::fs::write(self.clip_path(slot, "strip.png"), &p);
+                p.into()
+            }
+            Err(e) => {
+                tracing::warn!("media: clip {} filmstrip: {e}", slot + 1);
+                Vec::new().into()
+            }
+        }
     }
 
     /// What to decode: the video at `file`, or the frames of the archive at
@@ -393,10 +475,15 @@ impl Store {
                         info.frames = frames.count() as u32;
                         info.cut_frame = info.cut_frame.min(info.frames.saturating_sub(1));
                         info.mix_frames = info.mix_frames.min(info.frames - info.cut_frame);
+                        let strip: Arc<[u8]> = match std::fs::read(self.clip_path(slot, "strip.png")) {
+                            Ok(p) if ok => p.into(),
+                            _ => self.make_strip(slot, &frames),
+                        };
                         Some(Clip {
                             info,
                             frames: Arc::new(frames),
                             thumb,
+                            strip,
                         })
                     }
                     Err(e) => {
@@ -410,7 +497,7 @@ impl Store {
 
     /// Remove a clip's files (a mapping the engine still holds stays valid).
     pub fn remove_clip(&self, slot: usize) {
-        for ext in ["json", "v210a", "png", "src", "upload", "v210a.tmp"] {
+        for ext in ["json", "v210a", "png", "strip.png", "src", "upload", "v210a.tmp"] {
             let _ = std::fs::remove_file(self.clip_path(slot, ext));
         }
         let _ = std::fs::remove_dir_all(self.clip_path(slot, "frames"));
@@ -460,6 +547,11 @@ mod tests {
         assert!(clip.info.alpha);
         assert_eq!(clip.frames.count(), 50);
         assert_eq!(clip.frames.frame(99).unwrap().len(), v210::frame_bytes(96, 54, true));
+        // The filmstrip: a PNG; half-transparent red (the source is red at 50 %).
+        assert!(clip.strip.starts_with(b"\x89PNG"));
+        let rgba = strip_rgba(&clip.frames, 96, 54);
+        let mid = (45 * STRIP_TILES * STRIP_W + 80) * 4;
+        assert!(rgba[mid] > 200 && rgba[mid + 1] < 40 && (100..160).contains(&rgba[mid + 3]), "{:?}", &rgba[mid..mid + 4]);
         // Kept: loaded again.
         let loaded = store.load_clips(2);
         assert!(loaded[1].is_none());

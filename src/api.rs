@@ -220,6 +220,7 @@ pub fn router(app: App) -> Router {
             put(clip_upload).patch(clip_patch).delete(clip_delete).layer(DefaultBodyLimit::max(crate::clips::MAX_UPLOAD)),
         )
         .route("/api/v1/media/clips/{n}/thumb", get(clip_thumb))
+        .route("/api/v1/media/clips/{n}/strip", get(clip_strip))
         .route("/api/v1/tally", get(tally))
         .route("/api/v1/tally/receivers", put(tally_receivers))
         .route("/api/v1/config", get(config))
@@ -711,6 +712,18 @@ async fn clip_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Resp
     let clip = c.clips[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
     drop(c);
     Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")], clip.thumb.to_vec()).into_response())
+}
+
+/// A clip's filmstrip: 10 frames side by side, evenly through it (PNG, alpha).
+async fn clip_strip(State(app): State<App>, Path(n): Path<usize>) -> Result<Response, ApiError> {
+    let c = app.shared.control();
+    let slot = c.clip_index(n)?;
+    let clip = c.clips[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
+    drop(c);
+    if clip.strip.is_empty() {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("clip {n} has no filmstrip")));
+    }
+    Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")], clip.strip.to_vec()).into_response())
 }
 
 /// Set what a media player (`mp-<n>`) shows: `{"still": n}` (1-based) or

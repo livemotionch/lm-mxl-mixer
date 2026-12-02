@@ -680,6 +680,7 @@ impl Control {
             info: info.clone(),
             frames: clip.frames.clone(),
             thumb: clip.thumb.clone(),
+            strip: clip.strip.clone(),
         }));
         self.refresh_stingers();
         self.changed();
@@ -1161,7 +1162,7 @@ mod tests {
         let path = dir.path().join("c.v210a");
         std::fs::write(&path, vec![0u8; 3 * 16]).unwrap();
         let info = ClipInfo { name: "Sting".into(), frames: 3, width: 8, height: 2, alpha: true, bytes: 1, uploaded: 1, cut_frame: 1, mix_frames: 0, sequence: None };
-        let clip = Clip { info, frames: std::sync::Arc::new(Frames::open(&path, 16).unwrap()), thumb: vec![].into() };
+        let clip = Clip { info, frames: std::sync::Arc::new(Frames::open(&path, 16).unwrap()), thumb: vec![].into(), strip: vec![].into() };
         c.set_clip(1, Some(std::sync::Arc::new(clip)));
         assert_eq!(c.mes[0].spec.stinger, StingerSpec { clip: 1, frames: 3, cut_frame: 1, mix_frames: 0 });
         assert_eq!(c.edit_clip(1, None, Some(3), None).unwrap_err().status, 400);
