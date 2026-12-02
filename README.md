@@ -28,7 +28,7 @@ its audio bars from "VM PGM Audio") and preview.*
 - **TAI-locked.** Output grain N is written at its TAI time, from the input
   grains one frame earlier; a late input is held (or black after
   `MIXER_HOLD_MAX_S`), and the output never waits for an input.
-- **MEs** (1–4): programme and preview buses, cut, auto, T-bar, transitions
+- **MEs** (as many as the host carries): programme and preview buses, cut, auto, T-bar, transitions
   `mix`, `dip`, `wipe` (7 patterns, soft edge, reverse), `push`, `slide`, with a
   duration, and `stinger` (an uploaded clip with alpha over the cut); fade to black; re-entry of higher MEs. Transitions are computed per
   output frame inside the mixer, frame accurate.
@@ -114,17 +114,17 @@ The mixer's:
 | Variable | Default | |
 | --- | --- | --- |
 | `MIXER_FORMAT` | `1080p50` | House format |
-| `MIXER_INPUTS` | `8` | Video inputs (1–32)¹ |
-| `MIXER_KEY_INPUTS` | `2` | Key inputs (0–8)¹ |
-| `MIXER_MES` | `1` | MEs (1–4)¹ |
-| `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME (0–4)¹ |
-| `MIXER_DSKS` | `2` | Downstream keyers per ME (0–4)¹ |
-| `MIXER_SUPERSOURCES` | `1` | SuperSources (0–2), sources `ssrc-1`, `ssrc-2`¹ |
-| `MIXER_STILLS` | `20` | Still slots of the media pool (0–64), kept in `MIXER_STATE_DIR/media`¹ |
-| `MIXER_CLIPS` | `4` | Clip slots of the media pool (0–8): stingers, at most 10 s each, kept in `MIXER_STATE_DIR/media`¹ |
-| `MIXER_MEDIA_PLAYERS` | `2` | Media players (0–4), sources `mp-1` … showing a still with its alpha as key¹ |
+| `MIXER_INPUTS` | `8` | Video inputs (at least 1)¹ |
+| `MIXER_KEY_INPUTS` | `2` | Key inputs¹ |
+| `MIXER_MES` | `1` | MEs (at least 1)¹ |
+| `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME¹ |
+| `MIXER_DSKS` | `2` | Downstream keyers per ME¹ |
+| `MIXER_SUPERSOURCES` | `1` | SuperSources, sources `ssrc-1`, `ssrc-2`¹ |
+| `MIXER_STILLS` | `20` | Still slots of the media pool, kept in `MIXER_STATE_DIR/media`¹ |
+| `MIXER_CLIPS` | `4` | Clip slots of the media pool: stingers, at most 10 s each, kept in `MIXER_STATE_DIR/media`¹ |
+| `MIXER_MEDIA_PLAYERS` | `2` | Media players, sources `mp-1` … showing a still with its alpha as key¹ |
 | `MIXER_CLEAN_FEED` | `true` | Clean feed output of ME 1 |
-| `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2–4 |
+| `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2 and up |
 | `MIXER_LABEL_PREFIX` | `VM` | Prefix of every receiver and sender label |
 | `MIXER_AUDIO` | `afv` | `afv`, `passthrough` or `off` |
 | `MIXER_AUDIO_CHANNELS` | `2` | Programme audio channels |

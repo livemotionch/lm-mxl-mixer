@@ -73,8 +73,12 @@ sources list follows. Nothing restarts and nothing else on air moves.
 - Ids never move: an element is added as the next number (`in-9`, `me-3`,
   `mp-3`, ME 1's keyer 3) and the one removed is the last. A bus, a keyer or a
   SuperSource box keeps showing its source when other sources are added.
-- Limits: inputs 1–32, key inputs 0–8, MEs 1–4, keyers and DSKs 0–4 per ME,
-  SuperSources 0–2, media players 0–4, still slots 0–64, clip slots 0–8.
+- No limits of the mixer's own: at least one input and one ME, each count at
+  most 999 (a guard against a malformed request, `limits`). Nothing is sized
+  for a count; an input no output shows is not read; each ME is drawn every
+  frame, so how many MEs and keys a host carries is its CPU's to say (missed
+  grains in the engine's numbers). The preview mosaic shows the first 32
+  sources.
 - Taking away something on air is refused (409): a source on the programme of
   ME 1 (through re-entry, keyers and SuperSources: its tally), a keyer or DSK
   that is on, a source of a running transition. With `?force=true` it goes:
@@ -146,8 +150,8 @@ the wake-up doesn't change them.
 
 ### 2.3 Keyers
 
-Upstream keyers (`MIXER_KEYERS_PER_ME`, 0–4, ids `me-<m>-key-<k>`) are over the
-background, under the DSKs. Downstream keyers (`MIXER_DSKS`, 0–4,
+Upstream keyers (`MIXER_KEYERS_PER_ME`, ids `me-<m>-key-<k>`) are over the
+background, under the DSKs. Downstream keyers (`MIXER_DSKS`,
 `me-<m>-dsk-<k>`) are over the upstream keyers, under FTB. Each has:
 
 - `mode`: `luma` (a self key: transparent below `clip`, opaque `soft` above it,
@@ -165,7 +169,7 @@ chroma sample takes the mean level of its two pixels.
 
 ### 2.3a SuperSource
 
-`MIXER_SUPERSOURCES` (0–2, default 1) SuperSources, sources `ssrc-<n>` after the
+`MIXER_SUPERSOURCES` (default 1) SuperSources, sources `ssrc-<n>` after the
 ME sources, labelled `SuperSource` (`SuperSource <n>` with two). Any ME bus and any
 keyer can take one. A SuperSource is drawn (into a frame of its own, before the
 MEs) only in the frames some output shows it. Bottom up:
@@ -218,7 +222,7 @@ thumbnail (at most 320 × 180) and `{name, width, height, alpha, bytes,
 uploaded}` are kept in `MIXER_STATE_DIR/media` (`still-<n>.*`) and loaded at
 start-up (a frame of another format is made again from the upload).
 
-`MIXER_MEDIA_PLAYERS` (0–4, default 2) media players, sources `mp-<n>` labelled
+`MIXER_MEDIA_PLAYERS` (default 2) media players, sources `mp-<n>` labelled
 `MP <n>`. Each shows one still slot (`still`, 1-based, or `null`); an empty slot
 shows nothing (no picture: a bus shows black, a keyer nothing). A media player
 is a v210a source: a linear keyer keys it with the still's alpha, a bus shows
@@ -226,7 +230,7 @@ its fill. It can be on any bus, any keyer's source, and a SuperSource's art or
 box source. What each player shows is saved (§3.2); the stills are not part of
 the state or the config export.
 
-**Clips** (`MIXER_CLIPS`, 0–8, default 4 slots): a video with or without
+**Clips** (`MIXER_CLIPS`, default 4 slots): a video with or without
 alpha (ProRes 4444, QuickTime Animation, VP9 WebM with alpha, animated PNG or
 GIF, anything ffmpeg reads; at most 4 GB, streamed to disk) or an **image
 sequence** (a ZIP or TAR of numbered frames: TGA, PNG, TIFF, DPX, EXR, JPEG,
@@ -292,7 +296,7 @@ during a transition).
 | --- | --- | --- |
 | `GET /state` (`/console`) | | `topology` and `limits` (§1.5), sources with tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
 | `GET /topology` | | `{topology: {inputs, key_inputs, mes: [{keyers, dsks}], super_sources, media_players, stills, clips}, limits}` |
-| `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the limits, 409 when it takes away something on air (unless `force=true`) or a media slot that holds something |
+| `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the guard (999 of each), 409 when it takes away something on air (unless `force=true`) or a media slot that holds something |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
 | `POST /mixer/preview` | `{me, source}` | Preview bus (`source`: an id or `black`) |
 | `POST /mixer/program` | `{me, source}` | Programme bus (a cut from the programme bus) |

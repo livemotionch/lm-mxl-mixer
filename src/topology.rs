@@ -42,7 +42,10 @@ pub struct Topology {
     pub clips: usize,
 }
 
-/// The most of each (what the engine is sized and tested for).
+/// The most of each the API takes. Not a limit of the mixer: nothing is sized
+/// for a count, an input no output shows is not read, and what an ME costs
+/// depends on the host (the engine counts missed grains). Only a guard against
+/// a malformed request (thousands of NMOS receivers from a typo).
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Limits {
     pub inputs: usize,
@@ -56,16 +59,19 @@ pub struct Limits {
     pub clips: usize,
 }
 
+/// The guard for every count.
+pub const MAX_EACH: usize = 999;
+
 pub const LIMITS: Limits = Limits {
-    inputs: 32,
-    key_inputs: 8,
-    mes: 4,
-    keyers: 4,
-    dsks: 4,
-    super_sources: 2,
-    media_players: 4,
-    stills: 64,
-    clips: 8,
+    inputs: MAX_EACH,
+    key_inputs: MAX_EACH,
+    mes: MAX_EACH,
+    keyers: MAX_EACH,
+    dsks: MAX_EACH,
+    super_sources: MAX_EACH,
+    media_players: MAX_EACH,
+    stills: MAX_EACH,
+    clips: MAX_EACH,
 };
 
 impl Topology {
@@ -346,7 +352,9 @@ mod tests {
         assert!(base().check().is_ok());
         assert!(Topology { inputs: 0, ..base() }.check().is_err());
         assert!(Topology { mes: vec![], ..base() }.check().is_err());
-        assert!(Topology { mes: vec![MeShape { keyers: 5, dsks: 0 }], ..base() }.check().is_err());
+        // No limit of the mixer's own: 40 inputs, 6 MEs with 8 keys each.
+        assert!(Topology { inputs: 40, mes: vec![MeShape { keyers: 8, dsks: 6 }; 6], super_sources: 4, media_players: 8, ..base() }.check().is_ok());
+        assert!(Topology { inputs: MAX_EACH + 1, ..base() }.check().is_err());
         assert_eq!(
             base().source_ids(),
             ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "key-1", "key-2", "ssrc-1", "mp-1", "mp-2"]
