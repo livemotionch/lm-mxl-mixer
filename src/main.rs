@@ -122,15 +122,27 @@ async fn run(config: Config) -> ExitCode {
     let shared = Shared::new(control, config.inputs + config.key_inputs);
 
     // The media pool's stills, loaded in the background.
-    if config.stills > 0 {
+    if config.stills > 0 || config.clips > 0 {
         let store = lm_mxl_mixer::media::Store {
             dir: config.state_dir.join("media"),
             ffmpeg: config.ffmpeg.clone(),
             width: config.format.width as usize,
             height: config.format.height as usize,
+            rate_n: config.format.rate_n,
+            rate_d: config.format.rate_d,
         };
-        let (shared, slots) = (shared.clone(), config.stills);
+        let (shared, slots, clip_slots) = (shared.clone(), config.stills, config.clips);
         std::thread::spawn(move || {
+            let clips = store.load_clips(clip_slots);
+            let n = clips.iter().filter(|s| s.is_some()).count();
+            for (slot, c) in clips.into_iter().enumerate() {
+                if let Some(c) = c {
+                    shared.control().set_clip(slot, Some(std::sync::Arc::new(c)));
+                }
+            }
+            if n > 0 {
+                tracing::info!("media: {n} clips loaded");
+            }
             let stills = store.load(slots);
             let n = stills.iter().filter(|s| s.is_some()).count();
             let mut c = shared.control();

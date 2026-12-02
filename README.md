@@ -30,7 +30,7 @@ its audio bars from "VM PGM Audio") and preview.*
   `MIXER_HOLD_MAX_S`), and the output never waits for an input.
 - **MEs** (1–4): programme and preview buses, cut, auto, T-bar, transitions
   `mix`, `dip`, `wipe` (7 patterns, soft edge, reverse), `push`, `slide`, with a
-  duration; fade to black; re-entry of higher MEs. Transitions are computed per
+  duration, and `stinger` (an uploaded clip with alpha over the cut); fade to black; re-entry of higher MEs. Transitions are computed per
   output frame inside the mixer, frame accurate.
 - **Keyers**: upstream keyers per ME (luma key, linear key from a v210a source,
   PiP; DME box with position, size, crop and border), tied to the next
@@ -114,6 +114,7 @@ The mixer's:
 | `MIXER_DSKS` | `2` | Downstream keyers per ME (0–4) |
 | `MIXER_SUPERSOURCES` | `1` | SuperSources (0–2), sources `ssrc-1`, `ssrc-2` |
 | `MIXER_STILLS` | `20` | Still slots of the media pool (0–64), kept in `MIXER_STATE_DIR/media` |
+| `MIXER_CLIPS` | `4` | Clip slots of the media pool (0–8): stingers, at most 10 s each, kept in `MIXER_STATE_DIR/media` |
 | `MIXER_MEDIA_PLAYERS` | `2` | Media players (0–4), sources `mp-1` … showing a still with its alpha as key |
 | `MIXER_CLEAN_FEED` | `true` | Clean feed output of ME 1 |
 | `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2–4 |
@@ -148,6 +149,8 @@ curl -X PATCH $U/keyers/me-1-dsk-1 -H "$J" -d '{"mode":"linear","source":"key-1"
 curl -X POST $U/mixer/fade-to-black -H "$J" -d '{"me":1}'
 curl -X PUT "$U/media/stills/1?name=logo.png" --data-binary @logo.png   # media pool
 curl -X PATCH $U/media/players/mp-1 -H "$J" -d '{"still":1}'
+curl -X PUT "$U/media/clips/1?name=sting.mov" --data-binary @sting.mov   # a stinger clip
+curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":{"clip":1}}'
 curl $U/state; curl http://HOST:8180/metrics
 ```
 
@@ -288,7 +291,7 @@ The UI is one file, `web/index.html`, embedded at build time (no Node build).
 
 ## Not done yet
 
-- Clips and stingers (the media pool has stills only), frame grabs, snapshots, keyframed DME moves and drop
+- Media players play stills only (clips are for stingers), frame grabs, snapshots, keyframed DME moves and drop
   shadows (FlowXer has them).
 - Wipe patterns: 7 instead of SMPTE's 23; no wipe border.
 - Scaled linear keys are filtered straight, not premultiplied (fringes at box

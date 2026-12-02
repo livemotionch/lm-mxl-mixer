@@ -174,11 +174,35 @@ impl KeyerConfig {
 /// The frame of each source this output frame (by source index).
 pub type Frames<'a> = dyn Fn(usize) -> Option<Source10<'a>> + 'a;
 
+/// A frame of a clip of the media pool (clip, frame; 0-based).
+pub type Clips<'a> = dyn Fn(usize, usize) -> Option<Source10<'a>> + 'a;
+
+/// A clip's frame as a layer: full frame, keyed with its alpha.
+pub fn clip_layer(src: Source10<'_>) -> Layer10<'_> {
+    let keying = match src.key {
+        Some(_) => Keying::Linear(KeyShape::linear(0.0, 1.0, false)),
+        None => Keying::None,
+    };
+    Layer10 {
+        source: Some(src),
+        layer: CompositionLayer {
+            fit: LayerFit::Stretch,
+            alpha: 1.0,
+            ..Default::default()
+        },
+        fill: None,
+        clip: None,
+        keying,
+        mask: None,
+    }
+}
+
 /// Compositor layers for a scene. `keyers`/`dsks`: the ME's keyer settings
 /// and each one's source index.
 pub fn layers<'a>(
     scene: &[SceneLayer],
     frames: &Frames<'a>,
+    clips: &Clips<'a>,
     keyers: &[(KeyerConfig, Option<usize>)],
     dsks: &[(KeyerConfig, Option<usize>)],
     width: u32,
@@ -220,6 +244,11 @@ pub fn layers<'a>(
                 });
             }
             SceneLayer::Fill { argb, alpha } => out.push(Layer10::color(*argb, *alpha)),
+            SceneLayer::Clip { clip, frame } => {
+                if let Some(src) = clips(*clip, *frame) {
+                    out.push(clip_layer(src));
+                }
+            }
             SceneLayer::Keyer { keyer, alpha } => {
                 if let Some((cfg, Some(s))) = keyers.get(*keyer) {
                     if let Some(src) = frames(*s) {
@@ -251,7 +280,7 @@ pub fn sources_of(
             SceneLayer::Input { input, .. } => Some(*input),
             SceneLayer::Keyer { keyer, .. } => keyers.get(*keyer).and_then(|k| k.1),
             SceneLayer::Dsk { dsk, .. } => dsks.get(*dsk).and_then(|k| k.1),
-            SceneLayer::Fill { .. } => None,
+            SceneLayer::Fill { .. } | SceneLayer::Clip { .. } => None,
         };
         if let Some(s) = s {
             if !out.contains(&s) {

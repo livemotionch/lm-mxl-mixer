@@ -1,6 +1,7 @@
 //! lm-mxl-mixer: a CPU vision mixer for MXL. See README.md and SPECIFICATION.md.
 
 pub mod api;
+pub mod clips;
 pub mod config;
 pub mod control;
 pub mod engine;

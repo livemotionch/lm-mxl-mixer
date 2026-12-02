@@ -1,6 +1,6 @@
 [package]
 name = "lm-mxl-mixer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.97"
 description = "CPU vision mixer for MXL"
@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query", "ws"] }
+http-body-util = "0.1"
 libc = "0.2"
 # Official MXL Rust bindings at the platform pin (release/v1.1 218ddaa), as the
 # mxl-stack functions use them. libmxl itself is loaded at run time
@@ -28,7 +29,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "process", "io-util"] }
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "process", "io-util", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.23", features = ["v4", "v5", "serde"] }

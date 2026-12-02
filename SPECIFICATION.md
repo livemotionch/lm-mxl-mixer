@@ -72,7 +72,8 @@ players (`mp-n`, §2.3b).
 
 ### 2.2 Transitions
 
-Kinds: `cut`, `mix`, `dip` (through `dip_color`), `wipe`, `push`, `slide`;
+Kinds: `cut`, `mix`, `dip` (through `dip_color`), `wipe`, `push`, `slide`,
+`stinger` (`stinger.clip`, below);
 `duration_ms`; `direction` for push and slide; for wipes `pattern`
 (`horizontal`, `vertical`, `barn-door-vertical`, `barn-door-horizontal`, `box`,
 `iris`, `diagonal`), `soft` (edge width, a fraction of the travel) and
@@ -91,6 +92,16 @@ Kinds: `cut`, `mix`, `dip` (through `dip_color`), `wipe`, `push`, `slide`;
   keyers taken along: on → off, off → on, faded or wiped with the transition;
   cut with a cut). Background off is a key-only transition; with nothing in it,
   cut and auto are refused.
+- **Stinger** (`type: stinger`, `stinger: {clip: n}`, a clip slot of the
+  media pool, §2.3b): the clip plays over the ME, one clip frame per output
+  frame (frame k of the transition shows clip frame k − 1; the transition is
+  the clip's length plus one frame, `duration_ms` is not used), keyed with
+  its alpha, above the background and the upstream keyers, below the DSKs
+  (also on the clean feed). The background and the tied keyers cut on the
+  clip's `cut_frame`, or mix over its `mix_frames` from there. The T-bar
+  scrubs through the clip. A stinger on an empty slot cuts. The clip's cut
+  frame and mix are the clip's (`PATCH /media/clips/{n}`), so every ME using
+  it takes a change at once.
 - **FTB** fades the whole programme to black (over `ftb.rate_ms`) and back;
   the clean feed stays.
 
@@ -163,8 +174,16 @@ its fill. It can be on any bus, any keyer's source, and a SuperSource's art or
 box source. What each player shows is saved (§3.2); the stills are not part of
 the state or the config export.
 
-Next: clip slots (a sequence of frames with alpha, from a video file) played by
-a media player, and a stinger transition that runs a clip over the cut.
+**Clips** (`MIXER_CLIPS`, 0–8, default 4 slots): a video with or without
+alpha (ProRes 4444, QuickTime Animation, VP9 WebM with alpha, animated PNG or
+GIF, anything ffmpeg reads; at most 1 GB, streamed to disk) is decoded at the
+house rate (frames dropped or repeated) and size (shape kept, transparent
+around it) into v210a frames, at most 10 s, kept as
+`MIXER_STATE_DIR/media/clip-<n>.v210a` and mapped into memory (read ahead:
+the frames are in the page cache, 8.3 MB per 1080p frame). `{name, frames,
+width, height, alpha, bytes, uploaded, cut_frame, mix_frames}`; the cut frame
+starts at the middle, the mix at 0. A clip is played by a stinger (§2.2);
+media players show stills only.
 
 ### 2.4 Pixels
 
@@ -232,11 +251,14 @@ during a transition).
 | `GET /supersources` | | SuperSources: `{id, config, moving}` |
 | `PATCH /supersources/{ssrc-n}` | partial SuperSource settings (§2.3a); `boxes` whole | SuperSource settings |
 | `PATCH /supersources/{ssrc-n}/boxes/{n}` | partial box (§2.3a) | One box (1-based) |
-| `GET /media` | | `{stills: [{index, still: {name, width, height, alpha, bytes, uploaded} \| null}], players: [{id, config: {still}}]}` |
+| `GET /media` | | `{stills: [{index, still: {name, width, height, alpha, bytes, uploaded} \| null}], clips: [{index, clip: {…} \| null}], players: [{id, config: {still}}]}` |
 | `PUT /media/stills/{n}?name=` | the picture (any content type) | Upload a still into slot n (§2.3b); 422 if it isn't a picture |
 | `PATCH /media/stills/{n}` | `{name}` | Rename a still |
 | `DELETE /media/stills/{n}` | | Empty a slot |
 | `GET /media/stills/{n}/thumb` | | The still's thumbnail (PNG) |
+| `PUT /media/clips/{n}?name=` | the video (any content type) | Upload a clip into slot n (§2.3b); 422 if it isn't a video or is longer than 10 s |
+| `PATCH /media/clips/{n}` | `{name?, cut_frame?, mix_frames?}` | A clip's name and stinger cut |
+| `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Empty a clip slot; its thumbnail (the cut frame, PNG) |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters, output counters and mix times |

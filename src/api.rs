@@ -215,6 +215,11 @@ pub fn router(app: App) -> Router {
         )
         .route("/api/v1/media/stills/{n}/thumb", get(still_thumb))
         .route("/api/v1/media/players/{id}", patch(player_patch))
+        .route(
+            "/api/v1/media/clips/{n}",
+            put(clip_upload).patch(clip_patch).delete(clip_delete).layer(DefaultBodyLimit::max(crate::clips::MAX_UPLOAD)),
+        )
+        .route("/api/v1/media/clips/{n}/thumb", get(clip_thumb))
         .route("/api/v1/tally", get(tally))
         .route("/api/v1/tally/receivers", put(tally_receivers))
         .route("/api/v1/config", get(config))
@@ -531,6 +536,8 @@ fn media_store(app: &App) -> crate::media::Store {
         ffmpeg: app.config.ffmpeg.clone(),
         width: app.config.format.width as usize,
         height: app.config.format.height as usize,
+        rate_n: app.config.format.rate_n,
+        rate_d: app.config.format.rate_d,
     }
 }
 
@@ -618,6 +625,88 @@ async fn still_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Res
         .into_response())
 }
 
+/// Upload a clip into slot `n` (1-based): the request body is the video
+/// (streamed to disk), `?name=` its name. Decoding takes a while (a few
+/// seconds per second of 1080p); a stinger on that slot takes the new clip.
+async fn clip_upload(State(app): State<App>, Path(n): Path<usize>, Query(q): Query<UploadQuery>, body: axum::body::Body) -> ApiResult {
+    use http_body_util::BodyExt;
+    use tokio::io::AsyncWriteExt;
+    let slot = app.shared.control().clip_index(n)?;
+    let store = media_store(&app);
+    let name = q.name.unwrap_or_else(|| format!("Clip {n}"));
+    let _one = UPLOADS.lock().await;
+    let path = store.clip_upload_path(slot);
+    let internal = |e: String| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e);
+    tokio::fs::create_dir_all(&store.dir).await.map_err(|e| internal(e.to_string()))?;
+    let mut file = tokio::fs::File::create(&path).await.map_err(|e| internal(format!("{}: {e}", path.display())))?;
+    let mut body = body;
+    let mut size = 0usize;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            bad(format!("upload: {e}"))
+        })?;
+        if let Ok(data) = frame.into_data() {
+            size += data.len();
+            file.write_all(&data).await.map_err(|e| internal(e.to_string()))?;
+        }
+    }
+    file.flush().await.map_err(|e| internal(e.to_string()))?;
+    drop(file);
+    if size == 0 {
+        let _ = std::fs::remove_file(&path);
+        return Err(bad("the request body is the video"));
+    }
+    let clip = tokio::task::spawn_blocking(move || store.import_clip(slot, &name))
+        .await
+        .map_err(|e| internal(e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    tracing::info!("media: clip {n} {:?} ({} frames, cut at {})", clip.info.name, clip.info.frames, clip.info.cut_frame);
+    command(&app, |c| {
+        c.set_clip(slot, Some(Arc::new(clip)));
+        Ok(())
+    })
+}
+
+#[derive(Deserialize)]
+struct ClipPatch {
+    name: Option<String>,
+    cut_frame: Option<u32>,
+    mix_frames: Option<u32>,
+}
+
+/// Rename a clip, set its cut frame or mix.
+async fn clip_patch(State(app): State<App>, Path(n): Path<usize>, Json(b): Json<ClipPatch>) -> ApiResult {
+    let (slot, info) = {
+        let mut c = app.shared.control();
+        let slot = c.clip_index(n)?;
+        (slot, c.edit_clip(slot, b.name.as_deref(), b.cut_frame, b.mix_frames)?)
+    };
+    media_store(&app).save_clip_info(slot, &info).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(me_json(&app))
+}
+
+/// Empty a clip slot.
+async fn clip_delete(State(app): State<App>, Path(n): Path<usize>) -> ApiResult {
+    let slot = app.shared.control().clip_index(n)?;
+    let _one = UPLOADS.lock().await;
+    let store = media_store(&app);
+    let _ = tokio::task::spawn_blocking(move || store.remove_clip(slot)).await;
+    command(&app, |c| {
+        c.set_clip(slot, None);
+        Ok(())
+    })
+}
+
+/// A clip's thumbnail (its cut frame, PNG).
+async fn clip_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Response, ApiError> {
+    let c = app.shared.control();
+    let slot = c.clip_index(n)?;
+    let clip = c.clips[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
+    drop(c);
+    Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")], clip.thumb.to_vec()).into_response())
+}
+
 /// Set what a media player (`mp-<n>`) shows: `{"still": n}` (1-based) or
 /// `{"still": null}`.
 async fn player_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
@@ -670,7 +759,7 @@ async fn config(State(app): State<App>) -> Json<Value> {
         "format": c.format, "format_name": c.format.name(),
         "inputs": c.inputs, "key_inputs": c.key_inputs, "mes": c.mes,
         "keyers_per_me": c.keyers_per_me, "dsks": c.dsks, "super_sources": c.super_sources,
-        "stills": c.stills, "media_players": c.media_players,
+        "stills": c.stills, "media_players": c.media_players, "clips": c.clips,
         "clean_feed": c.clean_feed, "me_outputs": c.me_outputs,
         "audio": c.audio, "threads": c.threads,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),

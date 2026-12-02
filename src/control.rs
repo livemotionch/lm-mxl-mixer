@@ -12,9 +12,10 @@ use crate::config::Config;
 use crate::engine::scene::{self, KeyerConfig};
 use crate::engine::supersource::{self, SsFrame, SsRuntime, SuperSourceConfig};
 use crate::compositor::config::parse_color;
+use crate::clips::{ClipInfo, ClipRef};
 use crate::media::{PlayerConfig, StillInfo, StillRef};
 use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
-use crate::vision::transition::{Direction, TransitionKind, WipeParams};
+use crate::vision::transition::{Direction, StingerSpec, TransitionKind, WipeParams};
 
 /// What a source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -91,6 +92,16 @@ pub struct TransitionSettings {
     pub wipe: WipeParams,
     /// `#RRGGBB`
     pub dip_color: String,
+    /// The clip of a stinger (its length, cut frame and mix are the clip's)
+    pub stinger: StingerSettings,
+}
+
+/// A stinger's clip.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StingerSettings {
+    /// Clip slot, 1-based
+    pub clip: Option<usize>,
 }
 
 impl Default for TransitionSettings {
@@ -101,12 +112,15 @@ impl Default for TransitionSettings {
             direction: Direction::LeftToRight,
             wipe: WipeParams::default(),
             dip_color: "#000000".into(),
+            stinger: StingerSettings::default(),
         }
     }
 }
 
 impl TransitionSettings {
-    fn spec(&self) -> Result<TransitionSpec, CommandError> {
+    /// The ME's spec; a stinger takes its clip's length and cut from `clips`
+    /// (an empty slot: no length, AUTO cuts).
+    fn spec(&self, clips: &[Option<ClipRef>]) -> Result<TransitionSpec, CommandError> {
         let dip = parse_color(&self.dip_color)
             .ok_or_else(|| CommandError::bad(format!("dip_color {:?}: expected #RRGGBB", self.dip_color)))?;
         if self.duration_ms > 60_000 {
@@ -121,6 +135,31 @@ impl TransitionSettings {
                 ..self.wipe
             },
             dip_argb: dip | 0xFF00_0000,
+            stinger: self.stinger_spec(clips)?,
+        })
+    }
+
+    fn stinger_spec(&self, clips: &[Option<ClipRef>]) -> Result<StingerSpec, CommandError> {
+        let Some(n) = self.stinger.clip else {
+            if self.kind == TransitionKind::Stinger {
+                return Err(CommandError::bad("stinger.clip: a stinger needs a clip"));
+            }
+            return Ok(StingerSpec::default());
+        };
+        if n == 0 || n > clips.len() {
+            return Err(CommandError::not_found(format!("stinger.clip: no clip {n} (1–{})", clips.len())));
+        }
+        Ok(match &clips[n - 1] {
+            Some(c) => StingerSpec {
+                clip: n - 1,
+                frames: c.info.frames,
+                cut_frame: c.info.cut_frame,
+                mix_frames: c.info.mix_frames,
+            },
+            None => StingerSpec {
+                clip: n - 1,
+                ..Default::default()
+            },
         })
     }
 }
@@ -166,6 +205,15 @@ pub struct MeOut {
     pub dsks: Vec<(KeyerConfig, Option<usize>)>,
 }
 
+/// What the engine draws a frame from: the MEs, the SuperSources, the
+/// stills on the media players, the clips (stingers).
+pub struct FrameAll {
+    pub mes: Vec<MeOut>,
+    pub super_sources: Vec<SsFrame>,
+    pub players: Vec<Option<StillRef>>,
+    pub clips: Vec<Option<ClipRef>>,
+}
+
 pub struct Control {
     pub sources: Vec<SourceDef>,
     pub mes: Vec<Me>,
@@ -177,6 +225,8 @@ pub struct Control {
     /// The media pool's still slots
     pub stills: Vec<Option<StillRef>>,
     pub players: Vec<PlayerConfig>,
+    /// The media pool's clip slots
+    pub clips: Vec<Option<ClipRef>>,
     /// Bumped on every change (the UI's WebSocket pushes then)
     pub revision: u64,
 }
@@ -257,6 +307,7 @@ impl Control {
             super_sources: (0..config.super_sources).map(|_| SuperSourceConfig::default()).collect(),
             stills: (0..config.stills).map(|_| None).collect(),
             players: (0..config.media_players).map(|_| PlayerConfig::default()).collect(),
+            clips: (0..config.clips).map(|_| None).collect(),
             revision: 1,
         }
     }
@@ -370,7 +421,7 @@ impl Control {
 
     pub fn set_transition(&mut self, me: usize, t: TransitionSettings) -> CmdResult {
         let m = self.me_index(me)?;
-        self.mes[m].spec = t.spec()?;
+        self.mes[m].spec = t.spec(&self.clips)?;
         self.settings[m].transition = t;
         self.changed();
         Ok(())
@@ -579,12 +630,81 @@ impl Control {
         Ok(info)
     }
 
+    /// A clip slot (1-based): its index.
+    pub fn clip_index(&self, n: usize) -> Result<usize, CommandError> {
+        if n >= 1 && n <= self.clips.len() {
+            Ok(n - 1)
+        } else {
+            Err(CommandError::not_found(format!("no clip {n} (1–{})", self.clips.len())))
+        }
+    }
+
+    /// Put a clip into a slot (0-based) or empty it; stingers on it follow.
+    pub fn set_clip(&mut self, slot: usize, clip: Option<ClipRef>) {
+        if let Some(c) = self.clips.get_mut(slot) {
+            *c = clip;
+            self.refresh_stingers();
+            self.changed();
+        }
+    }
+
+    /// Change a clip's name, cut frame or mix (0-based slot): its new info.
+    pub fn edit_clip(&mut self, slot: usize, name: Option<&str>, cut_frame: Option<u32>, mix_frames: Option<u32>) -> Result<ClipInfo, CommandError> {
+        let clip = self
+            .clips
+            .get(slot)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| CommandError::not_found(format!("clip {} is empty", slot + 1)))?;
+        let mut info = clip.info.clone();
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 64 {
+                return Err(CommandError::bad("name: 1–64 characters"));
+            }
+            info.name = name.to_string();
+        }
+        if let Some(c) = cut_frame {
+            if c >= info.frames {
+                return Err(CommandError::bad(format!("cut_frame: 0–{}", info.frames - 1)));
+            }
+            info.cut_frame = c;
+        }
+        if let Some(m) = mix_frames {
+            info.mix_frames = m;
+        }
+        if info.mix_frames > info.frames - info.cut_frame {
+            return Err(CommandError::bad(format!("mix_frames: at most {} (to the clip's end)", info.frames - info.cut_frame)));
+        }
+        self.clips[slot] = Some(std::sync::Arc::new(crate::clips::Clip {
+            info: info.clone(),
+            frames: clip.frames.clone(),
+            thumb: clip.thumb.clone(),
+        }));
+        self.refresh_stingers();
+        self.changed();
+        Ok(info)
+    }
+
+    /// The MEs' stinger specs from the clips as they are now.
+    fn refresh_stingers(&mut self) {
+        for m in 0..self.mes.len() {
+            if let Ok(s) = self.settings[m].transition.stinger_spec(&self.clips) {
+                self.mes[m].spec.stinger = s;
+            }
+        }
+    }
+
     /// The media pool for the API and the UI.
     pub fn media_json(&self) -> Value {
         json!({
             "stills": self.stills.iter().enumerate().map(|(i, s)| json!({
                 "index": i + 1,
                 "still": s.as_ref().map(|s| &s.info),
+            })).collect::<Vec<_>>(),
+            "clips": self.clips.iter().enumerate().map(|(i, c)| json!({
+                "index": i + 1,
+                "clip": c.as_ref().map(|c| &c.info),
             })).collect::<Vec<_>>(),
             "players": self.players.iter().enumerate().map(|(j, p)| json!({
                 "id": format!("mp-{}", j + 1),
@@ -610,11 +730,11 @@ impl Control {
     /// programme another ME takes come first in the result's order (the
     /// last ME first); tally is updated.
     pub fn frame(&mut self, time: u64) -> Vec<MeOut> {
-        self.frame_all(time).0
+        self.frame_all(time).mes
     }
 
     /// [`Control::frame`] and the SuperSources of the frame.
-    pub fn frame_all(&mut self, time: u64) -> (Vec<MeOut>, Vec<SsFrame>, Vec<Option<StillRef>>) {
+    pub fn frame_all(&mut self, time: u64) -> FrameAll {
         let mut ss = Vec::with_capacity(self.super_sources.len());
         let mut moved = false;
         for (j, cfg) in self.super_sources.iter().enumerate() {
@@ -700,7 +820,12 @@ impl Control {
             .iter()
             .map(|p| p.still.and_then(|n| self.stills.get(n.checked_sub(1)?).cloned().flatten()))
             .collect();
-        (outs, ss, players)
+        FrameAll {
+            mes: outs,
+            super_sources: ss,
+            players,
+            clips: self.clips.clone(),
+        }
     }
 
     /// Audio follows video: each video input's level in the programme of
@@ -883,6 +1008,7 @@ mod tests {
         c.dsks = 1;
         c.stills = 3;
         c.media_players = 1;
+        c.clips = 2;
         c
     }
 
@@ -998,10 +1124,10 @@ mod tests {
         assert_eq!(c.set_player(0, PlayerConfig { still: Some(4) }).unwrap_err().status, 404);
         // A slot that is still empty: nothing shown.
         c.set_player(0, PlayerConfig { still: Some(2) }).unwrap();
-        assert!(c.frame_all(0).2[0].is_none());
+        assert!(c.frame_all(0).players[0].is_none());
         let info = StillInfo { name: "Logo".into(), width: 4, height: 2, alpha: true, bytes: 9, uploaded: 1 };
         c.set_still(1, Some(std::sync::Arc::new(Still { info: info.clone(), frame: vec![1u8; 8].into(), thumb: vec![].into() })));
-        assert_eq!(c.frame_all(0).2[0].as_ref().unwrap().info, info);
+        assert_eq!(c.frame_all(0).players[0].as_ref().unwrap().info, info);
         assert_eq!(c.rename_still(1, " Bug ").unwrap().name, "Bug");
         assert_eq!(c.rename_still(0, "x").unwrap_err().status, 404);
         assert_eq!(c.media_json()["stills"][1]["still"]["name"], "Bug");
@@ -1014,5 +1140,40 @@ mod tests {
         let mut d = Control::new(&config());
         assert!(d.apply(&c.saved()).is_empty());
         assert_eq!(d.players[0].still, Some(2));
+    }
+
+    #[test]
+    fn stinger_takes_its_clip() {
+        use crate::clips::{Clip, ClipInfo, Frames};
+        let mut c = Control::new(&config());
+        let sting = |clip: Option<usize>| TransitionSettings {
+            kind: TransitionKind::Stinger,
+            stinger: StingerSettings { clip },
+            ..Default::default()
+        };
+        assert_eq!(c.set_transition(1, sting(None)).unwrap_err().status, 400);
+        assert_eq!(c.set_transition(1, sting(Some(3))).unwrap_err().status, 404);
+        // An empty slot: no length yet.
+        c.set_transition(1, sting(Some(2))).unwrap();
+        assert_eq!(c.mes[0].spec.stinger.frames, 0);
+        // A clip arrives: the stinger takes its length and cut.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.v210a");
+        std::fs::write(&path, vec![0u8; 3 * 16]).unwrap();
+        let info = ClipInfo { name: "Sting".into(), frames: 3, width: 8, height: 2, alpha: true, bytes: 1, uploaded: 1, cut_frame: 1, mix_frames: 0 };
+        let clip = Clip { info, frames: std::sync::Arc::new(Frames::open(&path, 16).unwrap()), thumb: vec![].into() };
+        c.set_clip(1, Some(std::sync::Arc::new(clip)));
+        assert_eq!(c.mes[0].spec.stinger, StingerSpec { clip: 1, frames: 3, cut_frame: 1, mix_frames: 0 });
+        assert_eq!(c.edit_clip(1, None, Some(3), None).unwrap_err().status, 400);
+        assert_eq!(c.edit_clip(1, None, Some(2), Some(2)).unwrap_err().status, 400);
+        c.edit_clip(1, Some("Logo sting"), Some(2), Some(1)).unwrap();
+        assert_eq!(c.mes[0].spec.stinger.cut_frame, 2);
+        assert_eq!(c.media_json()["clips"][1]["clip"]["name"], "Logo sting");
+        // Saved with the ME: the clip is found again.
+        let mut d = Control::new(&config());
+        assert!(d.apply(&c.saved()).is_empty());
+        assert_eq!(d.settings[0].transition.stinger.clip, Some(2));
+        c.set_clip(1, None);
+        assert_eq!(c.mes[0].spec.stinger.frames, 0);
     }
 }

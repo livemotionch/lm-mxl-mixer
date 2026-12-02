@@ -215,7 +215,12 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 input.set_route(routes.get(i).cloned().flatten());
             }
         }
-        let (me_outs, ss_frames, mp_frames) = lock(&shared.control).frame_all(t_n);
+        let crate::control::FrameAll {
+            mes: me_outs,
+            super_sources: ss_frames,
+            players: mp_frames,
+            clips,
+        } = lock(&shared.control).frame_all(t_n);
 
         // The sources the outputs draw.
         let mut needed: Vec<usize> = Vec::new();
@@ -282,6 +287,10 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             let higher: &[Vec<u8>] = higher;
             let ss_ref: &[Vec<u8>] = &ss_buf;
             let mp_ref = &mp_frames;
+            let clips_ref = &clips;
+            let clip_src = move |c: usize, i: usize| -> Option<Source10<'_>> {
+                Source10::new(clips_ref.get(c)?.as_ref()?.frames.frame(i)?, width, height, true)
+            };
             let frames_ref = &frames;
             let sources_ref = &sources;
             let src = move |i: usize| -> Option<Source10<'_>> {
@@ -300,7 +309,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                     SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
                 }
             };
-            let pgm_layers = scene::layers(&o.frame.program, &src, &o.keyers, &o.dsks, f.width, f.height);
+            let pgm_layers = scene::layers(&o.frame.program, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
             let budget = interval / drawings;
             let mut out_stats: Vec<(usize, f64, bool, bool)> = Vec::new();
             if m > 0 {
@@ -323,7 +332,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 let on_top = clean_idx.is_some() && prog.len() >= clean.len() && prog[..clean.len()] == clean[..];
                 let mut clean_grain: Option<(*const u8, usize)> = None;
                 if let Some(ci) = clean_idx {
-                    let layers = scene::layers(clean, &src, &o.keyers, &o.dsks, f.width, f.height);
+                    let layers = scene::layers(clean, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
                     let mixer = &mut mixers[ci];
                     let r = outputs.list[ci].writer.write_grain(n, |c| {
                         let s = mixer.draw(c, width, height, &layers, Some(BLACK10), Some(&pool), budget);
@@ -344,7 +353,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                                 // SAFETY: the clean grain was just committed to
                                 // our own ring; it is overwritten a history later.
                                 copy_frame(p, unsafe { std::slice::from_raw_parts(ptr, len) });
-                                let top = scene::layers(&prog[clean.len()..], &src, &o.keyers, &o.dsks, f.width, f.height);
+                                let top = scene::layers(&prog[clean.len()..], &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
                                 let mut s = mixer.draw(p, width, height, &top, None, Some(&pool), budget);
                                 s.seconds = t.elapsed().as_secs_f64();
                                 s
@@ -366,7 +375,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 }
             }
             if let Some(vi) = outputs.find(m, OutputKind::Preview) {
-                let pvw_layers = scene::layers(&o.frame.preview, &src, &o.keyers, &o.dsks, f.width, f.height);
+                let pvw_layers = scene::layers(&o.frame.preview, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
                 let mixer = &mut mixers[vi];
                 let r = outputs.list[vi].writer.write_grain(n, |p| {
                     let s = mixer.draw(p, width, height, &pvw_layers, Some(BLACK10), Some(&pool), budget);

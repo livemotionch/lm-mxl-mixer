@@ -16,7 +16,7 @@
 //! Sources are indices (the engine's source list: inputs, key inputs, other
 //! MEs); `None` is black.
 
-use super::transition::{self, Direction, SceneLayer, TransitionKind, WipeParams};
+use super::transition::{self, Direction, SceneLayer, StingerSpec, TransitionKind, WipeParams};
 
 /// Transition settings: kind, length and the kind's parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,6 +28,8 @@ pub struct TransitionSpec {
     pub wipe: WipeParams,
     /// ARGB of a dip
     pub dip_argb: u32,
+    /// A stinger's clip, length and cut (its length is the transition's)
+    pub stinger: StingerSpec,
 }
 
 impl Default for TransitionSpec {
@@ -38,6 +40,37 @@ impl Default for TransitionSpec {
             direction: Direction::LeftToRight,
             wipe: WipeParams::default(),
             dip_argb: 0xFF00_0000,
+            stinger: StingerSpec::default(),
+        }
+    }
+}
+
+impl TransitionSpec {
+    /// Frames an AUTO takes: a stinger's clip length, else the duration.
+    pub fn frames(&self, frame_ns: u64) -> u32 {
+        if self.kind == TransitionKind::Stinger {
+            self.stinger.transition_frames()
+        } else {
+            frames_for(self.duration_ms, frame_ns)
+        }
+    }
+
+    /// An AUTO of this is a cut: a cut, no time, a stinger without a clip.
+    fn cuts(&self) -> bool {
+        match self.kind {
+            TransitionKind::Cut => true,
+            TransitionKind::Stinger => self.stinger.frames == 0,
+            _ => self.duration_ms == 0,
+        }
+    }
+
+    /// How far the background has changed at `progress` (a stinger's
+    /// changes at its cut frame).
+    pub fn background(&self, progress: f64) -> f64 {
+        if self.kind == TransitionKind::Stinger {
+            self.stinger.background(progress)
+        } else {
+            progress
         }
     }
 }
@@ -436,7 +469,7 @@ impl Me {
                     unreachable!()
                 };
                 let left = 1.0 - progress;
-                let frames = ((frames_for(a.spec.duration_ms, self.frame_ns) as f64) * left)
+                let frames = ((a.spec.frames(self.frame_ns) as f64) * left)
                     .ceil()
                     .max(1.0) as u32;
                 a.drive = Drive::Auto(Ramp {
@@ -448,9 +481,9 @@ impl Me {
                 self.active = Some(a);
                 Ok(())
             }
-            None if self.spec.kind == TransitionKind::Cut || self.spec.duration_ms == 0 => self.cut(),
+            None if self.spec.cuts() => self.cut(),
             None => {
-                let frames = frames_for(self.spec.duration_ms, self.frame_ns);
+                let frames = self.spec.frames(self.frame_ns);
                 let a = self.start(
                     Drive::Auto(Ramp {
                         from: 0.0,
@@ -546,6 +579,7 @@ impl Me {
 
         // Tied keyers' levels during a transition.
         let mut tied: Vec<(usize, f64)> = Vec::new();
+        let mut clip_layer: Option<SceneLayer> = None;
         let mut layers = match self.active.clone() {
             None => transition::layers(
                 TransitionKind::Cut,
@@ -569,7 +603,10 @@ impl Me {
                     }
                 };
                 a.progress = progress;
-                let layers = if a.background {
+                let stinger = a.spec.kind == TransitionKind::Stinger;
+                let mut layers = if a.background && stinger {
+                    transition::stinger_layers(&a.spec.stinger, a.from, a.to, progress)
+                } else if a.background {
                     transition::layers(
                         a.spec.kind,
                         a.spec.direction,
@@ -590,8 +627,17 @@ impl Me {
                         0.0,
                     )
                 };
+                // A stinger's clip goes over the upstream keyers.
+                if stinger && progress < 1.0 && a.spec.stinger.frames > 0 {
+                    layers.retain(|l| !matches!(l, SceneLayer::Clip { .. }));
+                    clip_layer = Some(SceneLayer::Clip {
+                        clip: a.spec.stinger.clip,
+                        frame: a.spec.stinger.frame(progress),
+                    });
+                }
+                let kp = a.spec.background(progress);
                 for &(k, was_on) in &a.keys {
-                    tied.push((k, if was_on { 1.0 - progress } else { progress }));
+                    tied.push((k, if was_on { 1.0 - kp } else { kp }));
                 }
                 if progress >= 1.0 {
                     self.finish(&a);
@@ -617,6 +663,7 @@ impl Me {
                 layers.push(SceneLayer::Keyer { keyer: i, alpha: level });
             }
         }
+        layers.extend(clip_layer);
         let clean = layers.clone();
         for (i, k) in self.dsks.iter_mut().enumerate() {
             let moving = k.moving();
@@ -666,7 +713,11 @@ impl Me {
             Drive::Manual(p) => *p,
             Drive::Auto(r) => r.level_smooth(time, self.frame_ns),
         };
-        let (wa, wb) = transition::audio_weights(a.spec.kind, progress);
+        let (wa, wb) = if a.spec.kind == TransitionKind::Stinger {
+            transition::audio_weights(TransitionKind::Mix, a.spec.background(progress))
+        } else {
+            transition::audio_weights(a.spec.kind, progress)
+        };
         let mut w = 0.0;
         if a.from == Some(input) {
             w += wa;
@@ -840,6 +891,52 @@ mod tests {
         assert_eq!(frames, 5);
         assert_eq!((m.program(), m.preview()), (Some(1), Some(0)));
         assert_eq!(m.tbar_position(), 0.0);
+    }
+
+    #[test]
+    fn a_stinger_runs_its_clip_and_cuts_on_its_cut_frame() {
+        let mut m = me();
+        m.spec.kind = TransitionKind::Stinger;
+        m.spec.stinger = StingerSpec {
+            clip: 2,
+            frames: 10,
+            cut_frame: 4,
+            mix_frames: 0,
+        };
+        m.ties = vec![true, false];
+        m.frame(Some(0));
+        m.auto().unwrap();
+        let mut seen = Vec::new();
+        for k in 1..=11 {
+            let f = m.frame(Some(k * FRAME));
+            // Background, then the tied keyer, then the clip on top.
+            let bg = f.program.iter().find_map(|l| match l {
+                SceneLayer::Input { input, .. } => Some(*input),
+                _ => None,
+            });
+            let clip = f.program.iter().find_map(|l| match l {
+                SceneLayer::Clip { clip, frame } => Some((*clip, *frame)),
+                _ => None,
+            });
+            if let Some(SceneLayer::Clip { .. }) = f.program.last() {
+            } else {
+                assert!(clip.is_none(), "the clip is the top layer");
+            }
+            seen.push((bg, clip, keyers(&f.program)));
+        }
+        // Every clip frame, one per output frame, then the end.
+        let clip: Vec<_> = seen.iter().map(|s| s.1.map(|c| c.1)).collect();
+        assert_eq!(clip, vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), None]);
+        // The background and the tied keyer change with clip frame 4.
+        assert_eq!(seen[3].0, Some(0));
+        assert_eq!(seen[3].2, vec![]);
+        assert_eq!(seen[4].0, Some(1));
+        assert_eq!(seen[4].2, vec![(0, 1.0)]);
+        assert_eq!(m.program(), Some(1));
+        // A stinger without a clip cuts.
+        m.spec.stinger.frames = 0;
+        m.auto().unwrap();
+        assert_eq!(m.program(), Some(0));
     }
 
     #[test]

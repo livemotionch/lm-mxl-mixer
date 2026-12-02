@@ -67,6 +67,9 @@ pub struct Store {
     pub ffmpeg: String,
     pub width: usize,
     pub height: usize,
+    /// The mixer's frame rate (clips)
+    pub rate_n: u32,
+    pub rate_d: u32,
 }
 
 impl Store {
@@ -217,7 +220,7 @@ pub fn decode_rgba(bin: &str, file: &Path, w: usize, h: usize) -> Result<(Vec<u8
 }
 
 /// The input's picture size from ffmpeg's log (`Video: png, rgba(pc), 1920x1080`).
-fn source_size(log: &str) -> Option<(u32, u32)> {
+pub(crate) fn source_size(log: &str) -> Option<(u32, u32)> {
     let line = log.lines().find(|l| l.contains("Stream #0") && l.contains("Video:"))?;
     line.split([',', ' ']).find_map(|t| {
         let (a, b) = t.split_once('x')?;
@@ -369,6 +372,8 @@ mod tests {
             ffmpeg: "ffmpeg".into(),
             width: 96,
             height: 54,
+            rate_n: 25,
+            rate_d: 1,
         };
         std::fs::create_dir_all(&store.dir).unwrap();
         // A 4:3 red picture: pillarboxed (transparent at the sides).
