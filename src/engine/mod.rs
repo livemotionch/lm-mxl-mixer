@@ -214,9 +214,9 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 (ids, kinds, c.topology().clone())
             };
             sources = kinds;
-            // Inputs and key inputs come first in the source list; a kept
-            // one keeps its reader.
-            let n_inputs = t.inputs.len() + t.key_inputs.len();
+            // Inputs come first in the source list; a kept one keeps its
+            // reader.
+            let n_inputs = t.inputs.len();
             let mut old: HashMap<String, VideoInput> = inputs.drain(..).map(|i| (i.name.clone(), i)).collect();
             inputs = ids[..n_inputs]
                 .iter()
@@ -271,6 +271,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             super_sources: ss_frames,
             scenes: scene_frames,
             players: mp_frames,
+            stills,
             clips,
         } = lock(&shared.control).frame_all(t_n);
         // A topology changed since the check above: next frame.
@@ -323,10 +324,15 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             }
             let frames_ref = &frames;
             let sources_ref = &sources;
+            let stills_ref = &stills;
             let mp_ref = &mp_frames;
             let src = move |i: usize| -> Option<Source10<'_>> {
-                match sources_ref.get(i)? {
-                    SourceKind::Input(_) | SourceKind::Key(_) => {
+                let Some(kind) = sources_ref.get(i) else {
+                    // A still of the media pool, straight (past the sources).
+                    return Source10::new(&stills_ref.get(i - sources_ref.len())?.as_ref()?.frame, width, height, true);
+                };
+                match kind {
+                    SourceKind::Input(_) => {
                         let fr = frames_ref.get(i)?.as_ref()?;
                         // SAFETY: the grain's reader is open for this frame.
                         let data = unsafe { fr.grain.data() };
@@ -345,11 +351,16 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             let Some(buf) = scene_buf.get_mut(j) else { continue };
             let frames_ref = &frames;
             let sources_ref = &sources;
+            let stills_ref = &stills;
             let mp_ref = &mp_frames;
             let ss_ref: &[Vec<u8>] = &ss_buf;
             let src = move |i: usize| -> Option<Source10<'_>> {
-                match sources_ref.get(i)? {
-                    SourceKind::Input(_) | SourceKind::Key(_) => {
+                let Some(kind) = sources_ref.get(i) else {
+                    // A still of the media pool, straight (past the sources).
+                    return Source10::new(&stills_ref.get(i - sources_ref.len())?.as_ref()?.frame, width, height, true);
+                };
+                match kind {
+                    SourceKind::Input(_) => {
                         let fr = frames_ref.get(i)?.as_ref()?;
                         // SAFETY: the grain's reader is open for this frame.
                         let data = unsafe { fr.grain.data() };
@@ -391,9 +402,14 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             };
             let frames_ref = &frames;
             let sources_ref = &sources;
+            let stills_ref = &stills;
             let src = move |i: usize| -> Option<Source10<'_>> {
-                match sources_ref.get(i)? {
-                    SourceKind::Input(_) | SourceKind::Key(_) => {
+                let Some(kind) = sources_ref.get(i) else {
+                    // A still of the media pool, straight (past the sources).
+                    return Source10::new(&stills_ref.get(i - sources_ref.len())?.as_ref()?.frame, width, height, true);
+                };
+                match kind {
+                    SourceKind::Input(_) => {
                         let fr = frames_ref.get(i)?.as_ref()?;
                         // SAFETY: the grain's reader is open for this frame.
                         let data = unsafe { fr.grain.data() };

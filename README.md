@@ -19,8 +19,8 @@ its audio bars from "VM PGM Audio") and preview.*
 
 ## What it does
 
-- **MXL in and out at 10 bits.** Video inputs and key inputs are IS-05
-  receivers (`video/v210`, or `video/v210a` fill + key). Outputs: PGM, PVW and
+- **MXL in and out at 10 bits.** Video inputs are IS-05 receivers
+  (`video/v210`, or `video/v210a`: video with a key, a browser graphic). Outputs: PGM, PVW and
   clean feed of ME 1, PGM and PVW of every further ME, as v210 flows with NMOS
   senders, and programme audio. The house format comes from `MIXER_FORMAT`
   (default 1080p50; 720p, 1080p, 2160p at 23.98–60). Inputs of other sizes and
@@ -51,7 +51,11 @@ its audio bars from "VM PGM Audio") and preview.*
 - **Audio**: audio follows video (equal-power through transitions, silent with
   FTB) or one input passed through. A full audio mixer is
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
-- **Topology at run time**: inputs, key inputs, MEs (each with its own
+- **Keys straight from what has alpha**: a key's type is Auto by default (the
+  source's alpha when it has one, else its luma), and a key, DSK, scene layer
+  or SuperSource box takes a still of the media pool straight (`still-<n>`),
+  without a media player.
+- **Topology at run time**: inputs, MEs (each with its own
   keyers and DSKs), SuperSources, media players and scenes are added and removed
   over the API (`PUT /api/v1/topology`, lists of numbers: any one goes, not
   only the last) while it runs: receivers, senders and sources follow,
@@ -81,8 +85,8 @@ cd mxl-stack/compose/single-host
 docker compose -f compose.yaml -f /path/to/lm-mxl-mixer/deploy/compose.single-host.yaml up -d vision-mixer
 ```
 
-Then route sources into `VM In n Video` (and `VM In n Audio`), key sources into
-`VM Key n Video`, and `VM PGM Video` / `VM PGM Audio` onwards, in the NMOS
+Then route sources into `VM In n Video` (and `VM In n Audio`; a graphic with
+a key as v210a into any input), and `VM PGM Video` / `VM PGM Audio` onwards, in the NMOS
 crosspoint or with IS-05. The UI is on `http://HOST:8180/`.
 
 **Ports** (host network, free in mxl-stack's port plan): web, API and metrics
@@ -120,7 +124,6 @@ The mixer's:
 | --- | --- | --- |
 | `MIXER_FORMAT` | `1080p50` | House format |
 | `MIXER_INPUTS` | `8` | Video inputs (at least 1)¹ |
-| `MIXER_KEY_INPUTS` | `2` | Key inputs¹ |
 | `MIXER_MES` | `1` | MEs (at least 1)¹ |
 | `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME¹ |
 | `MIXER_DSKS` | `2` | Downstream keyers per ME¹ |

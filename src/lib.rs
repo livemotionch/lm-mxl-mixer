@@ -7,6 +7,7 @@ pub mod control;
 pub mod engine;
 pub mod media;
 pub mod compositor;
+pub mod migrate;
 pub mod mxlio;
 pub mod nmos;
 pub mod preview;

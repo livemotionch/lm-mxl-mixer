@@ -23,10 +23,8 @@ use crate::vision::transition::{Direction, StingerSpec, TransitionKind, WipePara
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "index")]
 pub enum SourceKind {
-    /// Video input (0-based)
+    /// Video input (0-based): video, or video with a key (v210a)
     Input(usize),
-    /// Key input (fill + key), 0-based
-    Key(usize),
     /// The programme of ME `index` (0-based; ME 2 is 1)
     Me(usize),
     /// SuperSource `index` (0-based)
@@ -235,6 +233,9 @@ pub struct FrameAll {
     /// Every scene (each is an output: drawn every frame)
     pub scenes: Vec<SceneFrame>,
     pub players: Vec<Option<StillRef>>,
+    /// The media pool's stills (still `n` at `n - 1`): a source index past
+    /// the sources (`sources.len() + n - 1`) is one of them ([`Control::resolve`])
+    pub stills: Vec<Option<StillRef>>,
     pub clips: Vec<Option<ClipRef>>,
 }
 
@@ -294,7 +295,6 @@ impl Control {
             revision: 1,
             topology: Topology {
                 inputs: Ids::default(),
-                key_inputs: Ids::default(),
                 mes: Vec::new(),
                 super_sources: Ids::default(),
                 media_players: Ids::default(),
@@ -313,7 +313,6 @@ impl Control {
         let n = id.rsplit('-').next().unwrap_or("");
         match id.split('-').next() {
             Some("in") => format!("In {n}"),
-            Some("key") => format!("Key {n}"),
             Some("me") => format!("ME {n}"),
             Some("ssrc") if t.super_sources.len() == 1 => "SuperSource".into(),
             Some("ssrc") => format!("SuperSource {n}"),
@@ -331,7 +330,6 @@ impl Control {
         let at = |ids: &Ids| ids.position(n).unwrap_or(0);
         match prefix {
             "in" => SourceKind::Input(at(&t.inputs)),
-            "key" => SourceKind::Key(at(&t.key_inputs)),
             "me" => SourceKind::Me(n.saturating_sub(1)),
             "ssrc" => SourceKind::SuperSource(at(&t.super_sources)),
             "scene" => SourceKind::Scene(at(&t.scenes)),
@@ -349,14 +347,43 @@ impl Control {
 
     /// A new DSK, number `n`, the `k`-th of its ME: on the `k`-th key input,
     /// if there is one.
-    fn default_dsk(n: usize, k: usize, key_inputs: &Ids) -> KeyerConfig {
+    /// A new DSK, number `n`: no source yet, its key type Auto (the
+    /// source's alpha when it has one).
+    fn default_dsk(n: usize) -> KeyerConfig {
         KeyerConfig {
             label: format!("DSK {n}"),
-            mode: scene::KeyMode::Linear,
-            source: key_inputs.0.get(k).map(|i| format!("key-{i}")),
-            clip: 0.0,
             ..Default::default()
         }
+    }
+
+    /// Still `n` of the media pool as a source id (`still-<n>`), its number.
+    pub fn still_number(id: &str) -> Option<usize> {
+        id.strip_prefix("still-")?.parse().ok().filter(|n| (1..=MAX_NUMBER).contains(n))
+    }
+
+    /// What the engine draws for a source id: a source's index, or for a
+    /// still of the media pool (`still-<n>`, 1.2: a key, a DSK, a scene
+    /// layer or a SuperSource box shows it straight, no media player
+    /// needed) the index after the sources (`sources.len() + n - 1`, see
+    /// [`FrameAll::stills`]). None: no such source, or a still that isn't
+    /// there (nothing is drawn).
+    pub fn resolve(&self, id: &str) -> Option<usize> {
+        if let Some(n) = Self::still_number(id) {
+            return self.stills.get(n - 1)?.as_ref().map(|_| self.sources.len() + n - 1);
+        }
+        self.source_index(id)
+    }
+
+    /// A still id is valid when its number is (it may be uploaded later, or
+    /// was deleted: nothing is drawn then).
+    fn still_ok(field: &str, id: &str) -> Option<CmdResult> {
+        if !id.starts_with("still-") {
+            return None;
+        }
+        Some(match Self::still_number(id) {
+            Some(_) => Ok(()),
+            None => Err(CommandError::bad(format!("{field}: still-<n>, n 1–{MAX_NUMBER}"))),
+        })
     }
 
     /// Keyer number `n` (a DSK when `dsk`) of ME `me` (1-based): its index
@@ -466,7 +493,7 @@ impl Control {
         }
         let n = self.sources.len();
         let map = |i: usize| -> Option<usize> { old.get(i).and_then(|id| ids.iter().position(|x| x == id)) };
-        let gone = |id: &Option<String>| id.as_deref().is_some_and(|s| s != "black" && !ids.iter().any(|x| x == s));
+        let gone = |id: &Option<String>| id.as_deref().is_some_and(|s| s != "black" && !s.starts_with("still-") && !ids.iter().any(|x| x == s));
 
         // MEs.
         self.mes.truncate(t.mes.len());
@@ -520,8 +547,7 @@ impl Control {
                     .dsks
                     .iter()
                     .zip(&map)
-                    .enumerate()
-                    .map(|(k, (n, o))| o.and_then(|i| old.get(i).cloned()).unwrap_or_else(|| Self::default_dsk(n, k, &t.key_inputs)))
+                    .map(|(n, o)| o.and_then(|i| old.get(i).cloned()).unwrap_or_else(|| Self::default_dsk(n)))
                     .collect();
                 for (k, c) in st.dsks.iter().enumerate() {
                     me.dsk_ms[k] = c.rate_ms;
@@ -745,7 +771,12 @@ impl Control {
 
     fn check_keyer(&self, m: usize, cfg: &KeyerConfig, upstream: bool) -> CmdResult {
         if let Some(s) = &cfg.source {
-            self.bus_source(m, Some(s))?;
+            match Self::still_ok("source", s) {
+                Some(r) => r?,
+                None => {
+                    self.bus_source(m, Some(s))?;
+                }
+            }
         }
         if !upstream && cfg.mode == scene::KeyMode::Pip {
             return Err(CommandError::bad("a DSK can't be a PiP"));
@@ -801,12 +832,15 @@ impl Control {
     /// player.
     fn ss_source(&self, field: &str, id: &Option<String>) -> CmdResult {
         let Some(id) = id.as_deref() else { return Ok(()) };
+        if let Some(r) = Self::still_ok(field, id) {
+            return r;
+        }
         let i = self
             .source_index(id)
             .ok_or_else(|| CommandError::not_found(format!("{field}: no source {id:?}")))?;
         match self.sources[i].kind {
-            SourceKind::Input(_) | SourceKind::Key(_) | SourceKind::MediaPlayer(_) => Ok(()),
-            _ => Err(CommandError::bad(format!("{field}: a SuperSource shows inputs, key inputs and media players, not {id:?}"))),
+            SourceKind::Input(_) | SourceKind::MediaPlayer(_) => Ok(()),
+            _ => Err(CommandError::bad(format!("{field}: a SuperSource shows inputs, stills and media players, not {id:?}"))),
         }
     }
 
@@ -972,13 +1006,15 @@ impl Control {
         }
         for (i, l) in cfg.layers.iter().enumerate() {
             let n = i + 1;
-            if let Some(id) = l.source.as_deref() {
+            if let Some(r) = l.source.as_deref().and_then(|id| Self::still_ok(&format!("layers[{n}].source"), id)) {
+                r?;
+            } else if let Some(id) = l.source.as_deref() {
                 let s = self
                     .source_index(id)
                     .ok_or_else(|| CommandError::not_found(format!("layers[{n}].source: no source {id:?}")))?;
                 match self.sources[s].kind {
-                    SourceKind::Input(_) | SourceKind::Key(_) | SourceKind::MediaPlayer(_) | SourceKind::SuperSource(_) => {}
-                    _ => return Err(CommandError::bad(format!("layers[{n}].source: a layer shows inputs, key inputs, media players and SuperSources, not {id:?}"))),
+                    SourceKind::Input(_) | SourceKind::MediaPlayer(_) | SourceKind::SuperSource(_) => {}
+                    _ => return Err(CommandError::bad(format!("layers[{n}].source: a layer shows inputs, stills, media players and SuperSources, not {id:?}"))),
                 }
             }
             if !(0.0..=1.0).contains(&l.opacity) {
@@ -1260,7 +1296,7 @@ impl Control {
             let was = self.ss_runtime[j].moving.is_some();
             let moving = self.ss_runtime[j].advance(cfg, time);
             moved |= was != moving;
-            let idx = |s: &Option<String>| s.as_deref().and_then(|s| self.source_index(s));
+            let idx = |s: &Option<String>| s.as_deref().and_then(|s| self.resolve(s));
             ss.push(SsFrame {
                 config: cfg.clone(),
                 geometry: self.ss_runtime[j].drawn.clone(),
@@ -1273,7 +1309,7 @@ impl Control {
             let was = self.scene_runtime[j].busy();
             let busy = self.scene_runtime[j].advance(cfg, time);
             moved |= was != busy;
-            scenes.push(SceneFrame::of(cfg, &self.scene_runtime[j], |s| self.source_index(s)));
+            scenes.push(SceneFrame::of(cfg, &self.scene_runtime[j], |s| self.resolve(s)));
         }
         if moved {
             self.changed();
@@ -1285,7 +1321,7 @@ impl Control {
             changed |= frame.events.changed;
             let resolve = |cfgs: &[KeyerConfig]| {
                 cfgs.iter()
-                    .map(|c| (c.clone(), c.source.as_deref().and_then(|s| self.source_index(s))))
+                    .map(|c| (c.clone(), c.source.as_deref().and_then(|s| self.resolve(s))))
                     .collect::<Vec<_>>()
             };
             outs.push(MeOut {
@@ -1315,7 +1351,9 @@ impl Control {
             while k < s.len() {
                 let i = s[k];
                 k += 1;
-                match self.sources[i].kind {
+                // A still (past the sources) has no tally.
+                let Some(src) = self.sources.get(i) else { continue };
+                match src.kind {
                     SourceKind::Me(j) => todo.push(j),
                     // What a SuperSource on air shows is on air too.
                     SourceKind::SuperSource(j) => {
@@ -1358,6 +1396,7 @@ impl Control {
             super_sources: ss,
             scenes,
             players,
+            stills: self.stills.clone(),
             clips: self.clips.clone(),
         }
     }
@@ -1590,9 +1629,15 @@ fn check_box(n: usize, border: &crate::engine::scene::Border, c: &crate::engine:
 
 /// Load `state.json` (missing or invalid: defaults, the invalid file kept
 /// as `.bad`).
-pub fn load_saved(path: &Path) -> Option<Saved> {
+/// The saved state, made current ([`crate::migrate`]); also the key inputs
+/// it moved to inputs (their connections follow).
+pub fn load_saved(path: &Path) -> Option<(Saved, Vec<(String, String)>)> {
     let text = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str(&text) {
+    let parsed = serde_json::from_str::<Value>(&text).and_then(|mut v| {
+        let moved = crate::migrate::key_inputs(&mut v);
+        serde_json::from_value::<Saved>(v).map(|s| (s, moved))
+    });
+    match parsed {
         Ok(s) => Some(s),
         Err(e) => {
             tracing::error!("{} is not valid ({e}); starting with defaults", path.display());
@@ -1619,7 +1664,6 @@ mod tests {
         // Defaults from an empty environment, with 2 MEs.
         let mut c = Config::from_env().unwrap();
         c.inputs = 4;
-        c.key_inputs = 1;
         c.mes = 2;
         c.keyers_per_me = 2;
         c.dsks = 1;
@@ -1638,11 +1682,10 @@ mod tests {
         let mut c = Control::new(&config());
         c.set_label("mp-1", "Logo").unwrap();
         c.program(1, Some("mp-1")).unwrap();
-        c.preview(1, Some("key-1")).unwrap();
+        c.preview(1, Some("in-3")).unwrap();
         c.program(2, Some("in-4")).unwrap();
         let mut t = c.topology().clone();
         t.inputs = Ids::upto(6);
-        t.key_inputs = Ids::upto(2);
         t.mes.push(MeShape { keyers: Ids::upto(1), dsks: Ids::upto(0) });
         t.media_players = Ids::upto(2);
         let rev = c.topology_rev;
@@ -1650,13 +1693,13 @@ mod tests {
         assert!(c.topology_rev > rev);
         assert_eq!(
             ids(&c),
-            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "key-1", "key-2", "me-2", "me-3", "ssrc-1", "mp-1", "mp-2"]
+            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "me-2", "me-3", "ssrc-1", "mp-1", "mp-2"]
         );
         // Buses follow their sources' new places.
         assert_eq!(c.settings[0].program.as_deref(), Some("mp-1"));
-        assert_eq!(c.settings[0].preview.as_deref(), Some("key-1"));
+        assert_eq!(c.settings[0].preview.as_deref(), Some("in-3"));
         assert_eq!(c.settings[1].program.as_deref(), Some("in-4"));
-        assert_eq!(c.sources[11].label, "Logo");
+        assert_eq!(c.sources[9].label, "Logo");
         // The new ME works and re-enters.
         assert_eq!(c.mes.len(), 3);
         c.preview(3, Some("in-6")).unwrap();
@@ -1720,7 +1763,7 @@ mod tests {
         assert_eq!(c.settings[0].keyers[0].source, None);
         assert_eq!(c.super_sources[0].boxes[0].source, None);
         assert!(c.players.is_empty());
-        assert_eq!(ids(&c), ["in-1", "in-2", "in-3", "key-1", "ssrc-1"]);
+        assert_eq!(ids(&c), ["in-1", "in-2", "in-3", "ssrc-1"]);
         // Added again: empty.
         let mut t = c.topology().clone();
         t.keyers_and_dsks(0, 3, 2);
@@ -1728,7 +1771,8 @@ mod tests {
         c.set_topology(t, false).unwrap();
         assert_eq!(c.players[0].still, None);
         assert_eq!(c.settings[0].keyers.len(), 3);
-        assert_eq!(c.settings[0].dsks[1].source, None, "no key-2 for DSK 2");
+        assert_eq!(c.settings[0].dsks[1].source, None, "a new DSK has no source");
+        assert_eq!(c.settings[0].dsks[1].mode, scene::KeyMode::Auto, "its key: the source's alpha, else its luma");
         assert_eq!(c.set_keyer(1, 2, false, Control::default_keyer(3)), Ok(()));
         assert_eq!(c.set_topology(Topology { inputs: Ids::upto(0), ..c.topology().clone() }, false).unwrap_err().status, 400);
     }
@@ -1754,7 +1798,7 @@ mod tests {
     fn sources_and_buses() {
         let mut c = Control::new(&config());
         let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2", "ssrc-1", "mp-1"]);
+        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "me-2", "ssrc-1", "mp-1"]);
         c.preview(1, Some("in-3")).unwrap();
         c.cut(1).unwrap();
         assert_eq!(c.settings[0].program.as_deref(), Some("in-3"));
@@ -1771,10 +1815,10 @@ mod tests {
     fn order_of_the_buttons_is_kept_and_followed() {
         let mut c = Control::new(&config());
         let ids = |c: &Control| c.snapshot()["sources"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(ids(&c), vec!["in-1", "in-2", "in-3", "in-4", "key-1", "me-2", "ssrc-1", "mp-1"]);
+        assert_eq!(ids(&c), vec!["in-1", "in-2", "in-3", "in-4", "me-2", "ssrc-1", "mp-1"]);
         // Given ids first, the rest after in their order; a gone id left out; twice refused.
         c.set_order(&["mp-1".into(), "in-3".into(), "nope".into()]).unwrap();
-        assert_eq!(ids(&c), vec!["mp-1", "in-3", "in-1", "in-2", "in-4", "key-1", "me-2", "ssrc-1"]);
+        assert_eq!(ids(&c), vec!["mp-1", "in-3", "in-1", "in-2", "in-4", "me-2", "ssrc-1"]);
         assert_eq!(c.set_order(&["in-1".into(), "in-1".into()]).unwrap_err().status, 400);
         // The engine's order does not move.
         assert_eq!(c.sources[0].id, "in-1");
@@ -1783,10 +1827,10 @@ mod tests {
         t.inputs = Ids::upto(5);
         t.media_players = Ids::upto(2);
         c.set_topology(t.clone(), true).unwrap();
-        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-3", "in-1", "in-2", "in-4", "in-5", "key-1", "me-2", "ssrc-1"]);
+        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-3", "in-1", "in-2", "in-4", "in-5", "me-2", "ssrc-1"]);
         t.inputs = Ids::upto(2);
         c.set_topology(t, true).unwrap();
-        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-1", "in-2", "key-1", "me-2", "ssrc-1"]);
+        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-1", "in-2", "me-2", "ssrc-1"]);
         // Saved and applied.
         let saved = c.saved();
         let mut d = Control::new(&config());
@@ -1818,7 +1862,7 @@ mod tests {
         c.preview(1, Some("in-2")).unwrap();
         c.frame(0);
         let t: Vec<(bool, bool)> = c.tally.iter().map(|t| (t.program, t.preview)).collect();
-        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (false, false), (true, false), (false, false), (false, false)]);
+        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (true, false), (false, false), (false, false)]);
     }
 
     #[test]
@@ -1953,9 +1997,9 @@ mod tests {
         cfg.boxes[0].source = Some("in-2".into());
         cfg.boxes[1].source = Some("in-3".into());
         cfg.boxes[2].source = Some("in-4".into()); // disabled: not on air
-        cfg.art.source = Some("key-1".into());
+        cfg.art.source = Some("in-1".into());
         c.set_super_source(0, cfg.clone()).unwrap();
-        // A SuperSource shows inputs and key inputs only.
+        // A SuperSource shows inputs, stills and media players only.
         let mut bad = cfg.clone();
         bad.boxes[3].source = Some("me-2".into());
         assert_eq!(c.set_super_source(0, bad).unwrap_err().status, 400);
@@ -1968,7 +2012,7 @@ mod tests {
         c.program(1, Some("ssrc-1")).unwrap();
         c.frame(0);
         let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
-        assert_eq!(on, vec!["in-2", "in-3", "key-1", "ssrc-1"]);
+        assert_eq!(on, vec!["in-1", "in-2", "in-3", "ssrc-1"]);
         // Saved and restored.
         let saved = c.saved();
         let mut d = Control::new(&config());
@@ -2033,6 +2077,54 @@ mod tests {
         // A state of 1.0 (no scenes) loads.
         let old: Saved = serde_json::from_value(json!({"topology": {"inputs": [1], "key_inputs": [], "mes": [{"keyers": [], "dsks": []}], "super_sources": [], "media_players": []}})).unwrap();
         assert!(old.topology.unwrap().scenes.is_empty());
+    }
+
+    #[test]
+    fn a_still_straight_on_a_key_a_layer_and_a_box() {
+        use crate::engine::scenes::{LayerConfig, SceneConfig};
+        use crate::media::{Still, StillInfo};
+        let mut c = Control::new(&config());
+        let info = StillInfo { name: "Bug".into(), width: 4, height: 2, alpha: true, bytes: 9, uploaded: 1 };
+        c.set_still(2, Some(std::sync::Arc::new(Still { info, frame: vec![1u8; 8].into(), thumb: vec![].into() })));
+        // A key on a still: no media player; its type Auto (the still's alpha).
+        let mut k = c.settings[0].dsks[0].clone();
+        assert_eq!(k.mode, scene::KeyMode::Auto);
+        k.source = Some("still-3".into());
+        c.set_keyer(1, 0, true, k).unwrap();
+        let n = c.sources.len();
+        assert_eq!(c.resolve("still-3"), Some(n + 2));
+        assert_eq!(c.resolve("still-1"), None, "not uploaded: nothing drawn");
+        let f = c.frame_all(0);
+        assert_eq!(f.mes[0].dsks[0].1, Some(n + 2));
+        assert!(f.stills[2].is_some());
+        // A still number, not anything else.
+        let mut bad = c.settings[0].dsks[0].clone();
+        bad.source = Some("still-x".into());
+        assert_eq!(c.set_keyer(1, 0, true, bad).unwrap_err().status, 400);
+        // A layer and a SuperSource box too.
+        let mut t = c.topology().clone();
+        t.scenes = Ids(vec![1]);
+        c.set_topology(t, false).unwrap();
+        c.set_scene(0, SceneConfig { layers: vec![LayerConfig { source: Some("still-3".into()), ..Default::default() }], ..Default::default() }, false).unwrap();
+        let mut ss = c.super_sources[0].clone();
+        ss.boxes[0].source = Some("still-3".into());
+        c.set_super_source(0, ss).unwrap();
+        let f = c.frame_all(0);
+        assert_eq!(f.scenes[0].layers[0].2, Some(n + 1 + 2), "a scene adds a source: the stills come after it");
+        // On air, the still has no tally (it is no button), its key has.
+        c.key_onair(1, 0, true, Some(true), true).unwrap();
+        c.frame(0);
+        assert_eq!(c.tally.len(), c.sources.len());
+        // A topology change keeps the references to stills.
+        let mut t = c.topology().clone();
+        t.inputs = Ids(vec![1, 2]);
+        c.set_topology(t, true).unwrap();
+        assert_eq!(c.settings[0].dsks[0].source.as_deref(), Some("still-3"));
+        assert_eq!(c.scenes[0].layers[0].source.as_deref(), Some("still-3"));
+        // A deleted still: the key keeps it, nothing is drawn.
+        c.set_still(2, None);
+        assert_eq!(c.frame_all(0).mes[0].dsks[0].1, None);
+        assert_eq!(c.settings[0].dsks[0].source.as_deref(), Some("still-3"));
     }
 
     #[test]

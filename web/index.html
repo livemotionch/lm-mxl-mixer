@@ -283,7 +283,7 @@ function keyerCards(target, list, upstream) {
     const num = (label, value, onchange, attrs) => el("label", {}, label, el("input", Object.assign({ type: "number", value, onfocus: () => editing = k.id, onblur: () => editing = null, onchange: (e) => onchange(parseFloat(e.target.value)) }, attrs || {})));
     const srcSel = el("select", { onchange: (e) => set({ source: e.target.value || null }) }, el("option", { value: "" }, "—"),
       sources().map(s => el("option", { value: s.id, selected: c.source === s.id }, `${s.label} (${s.id})`)));
-    const modes = upstream ? ["luma", "linear", "pip"] : ["luma", "linear"];
+    const modes = upstream ? ["auto", "luma", "linear", "pip"] : ["auto", "luma", "linear"];
     const card = el("div", { class: "keyer" + (k.on ? " on" : ""), "data-keyer": k.id },
       el("div", { class: "head" }, el("b", {}, c.label || k.id),
         el("button", { class: "btn" + (k.on ? " red" : ""), onclick: () => post(`/keyers/${k.id}/cut`) }, k.on ? "ON" : "OFF"),
@@ -293,7 +293,7 @@ function keyerCards(target, list, upstream) {
         el("label", {}, "Mode", el("select", { onchange: (e) => set({ mode: e.target.value }) }, modes.map(md => el("option", { value: md, selected: c.mode === md }, md)))),
         el("label", {}, "Source", srcSel),
         c.mode !== "pip" ? num("Clip", c.clip, (v) => set({ clip: v }), { min: 0, max: 1, step: 0.01 }) : null,
-        c.mode === "luma" ? num("Soft", c.soft, (v) => set({ soft: v }), { min: 0, max: 1, step: 0.01 }) : null,
+        c.mode === "luma" || c.mode === "auto" ? num("Soft", c.soft, (v) => set({ soft: v }), { min: 0, max: 1, step: 0.01 }) : null,
         c.mode === "linear" ? num("Gain", c.gain, (v) => set({ gain: v }), { min: 0.1, max: 10, step: 0.1 }) : null,
         c.mode !== "pip" ? el("label", {}, el("input", { type: "checkbox", checked: c.invert, onchange: (e) => set({ invert: e.target.checked }) }), "Invert") : null));
     if (upstream) {

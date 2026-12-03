@@ -1068,8 +1068,11 @@ async fn export(State(app): State<App>) -> Response {
         .into_response()
 }
 
-async fn import(State(app): State<App>, Json(saved): Json<Saved>) -> ApiResult {
-    let (old, warnings, new) = {
+async fn import(State(app): State<App>, Json(mut v): Json<Value>) -> ApiResult {
+    // An export of an older mixer: its key inputs are inputs now.
+    let moved = crate::migrate::key_inputs(&mut v);
+    let saved: Saved = serde_json::from_value(v).map_err(|e| bad(e.to_string()))?;
+    let (old, mut warnings, new) = {
         let mut c = app.shared.control();
         let old = c.topology().clone();
         let w = c.apply(&saved);
@@ -1078,6 +1081,7 @@ async fn import(State(app): State<App>, Json(saved): Json<Saved>) -> ApiResult {
     if old != new {
         crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
     }
+    warnings.extend(moved.iter().map(|(o, n)| format!("{o} is input {n} now (every input takes video with a key)")));
     let mut v = me_json(&app).0;
     v["warnings"] = json!(warnings);
     Ok(Json(v))

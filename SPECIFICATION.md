@@ -29,10 +29,13 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 
 ### 1.3 Inputs
 
-- Video receivers `in-1` … (`VM In n Video`) and key receivers `key-1` …
-  (`VM Key n Video`), as many as the topology has (§1.5). Both accept
-  `video/v210` and `video/v210a`; a v210a source can drive a linear key, a v210
-  source on a key receiver is opaque for a linear key (or used as a luma key).
+- Video receivers `in-1` … (`VM In n Video`), as many as the topology has
+  (§1.5). Each accepts `video/v210` and `video/v210a` (video with a key: a
+  browser graphic, a playout with alpha, …); a key on a v210a input uses its
+  alpha (§2.3). 1.2: there are no key inputs of their own (`key-n`, `VM Key n
+  Video`): a saved state, its saved IS-05 connections and a config import of
+  an older mixer turn each key input into the next input (after the highest),
+  with every reference to it and its route.
 - With `MIXER_AUDIO=afv` an audio receiver per video input (`VM In n Audio`);
   with `passthrough` one (`VM Audio In`). The audio receivers are those of the
   inputs at start: inputs added later have no audio until a restart.
@@ -64,7 +67,7 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 
 ### 1.5 Topology
 
-Which inputs, key inputs, MEs (each with its own upstream keyers and DSKs),
+Which inputs, MEs (each with its own upstream keyers and DSKs),
 SuperSources, media players and scenes the mixer has. It is
 part of the saved state (§3.2) and changes at run time (`PUT /topology`, §3.1):
 between two frames the engine opens and closes the readers and the output
@@ -72,7 +75,7 @@ flows, the NMOS node registers and removes the receivers and senders, and the
 sources list follows. Nothing restarts and nothing else on air moves.
 
 - Each kind is a list of the numbers it has (1.0): `{"inputs": [1, 2, 5],
-  "key_inputs": [1], "mes": [{"keyers": [1, 3], "dsks": []}],
+  "mes": [{"keyers": [1, 3], "dsks": []}],
   "super_sources": [1], "media_players": [1, 2], "scenes": [1]}` has `in-1`, `in-2`,
   `in-5`, ME 1's keys `me-1-key-1` and `me-1-key-3`, … Any one is taken away,
   not only the last; one added is the next number after the highest (`in-6`),
@@ -101,7 +104,7 @@ sources list follows. Nothing restarts and nothing else on air moves.
   output's flow stays in the output domain until the domain is removed.
 - TSL numbers sources by their place in the list: adding a source moves the
   numbers of those after it.
-- The `MIXER_INPUTS`, `MIXER_KEY_INPUTS`, `MIXER_MES`, `MIXER_KEYERS_PER_ME`,
+- The `MIXER_INPUTS`, `MIXER_MES`, `MIXER_KEYERS_PER_ME`,
   `MIXER_DSKS`, `MIXER_SUPERSOURCES` and `MIXER_MEDIA_PLAYERS` of the
   environment give only the first start's topology (no saved state). A saved
   state of 0.6.0 or older (no topology in it) gives it from what it holds: an
@@ -114,7 +117,7 @@ sources list follows. Nothing restarts and nothing else on air moves.
 ### 2.1 MEs, buses, sources
 
 The topology's MEs (§1.5). Each has a programme and a preview bus. The sources are
-the inputs (`in-n`), the key inputs (`key-n`), `black`, the programmes of
+the inputs (`in-n`), `black`, the programmes of
 higher MEs (`me-n`): ME m can take ME n for n > m (re-entry; drawn the same
 frame, the highest ME first), the SuperSources (`ssrc-n`, §2.3a) and the media
 players (`mp-n`, §2.3b).
@@ -164,11 +167,15 @@ Upstream keyers (`MIXER_KEYERS_PER_ME`, ids `me-<m>-key-<k>`) are over the
 background, under the DSKs. Downstream keyers (`MIXER_DSKS`,
 `me-<m>-dsk-<k>`) are over the upstream keyers, under FTB. Each has:
 
-- `mode`: `luma` (a self key: transparent below `clip`, opaque `soft` above it,
-  fractions of the video range), `linear` (the key plane of a v210a source,
-  video range 64 → transparent, 940 → opaque; `clip` lifts the start, `gain`
-  steepens it), `pip` (upstream only: the source opaque in a box); `invert`;
-- `source`: a source id;
+- `mode`: `auto` (1.2, the default of a new keyer or DSK: the source's alpha
+  as it is when it has one, a still, a browser graphic or another v210a input,
+  else its luma with `clip` and `soft`), `luma` (a self key: transparent below
+  `clip`, opaque `soft` above it, fractions of the video range), `linear` (the
+  key plane of a v210a source, video range 64 → transparent, 940 → opaque;
+  `clip` lifts the start, `gain` steepens it; a source without one is opaque),
+  `pip` (upstream only: the source opaque in a box); `invert`;
+- `source`: a source id, or a still of the media pool straight (`still-<n>`,
+  1.2, §2.3b: no media player needed);
 - `dme` (upstream only; always used by `pip`): `enabled`, the box `x`, `y`, `w`,
   `h` (canvas fractions), `crop` (`left`, `right`, `top`, `bottom`, source
   fractions) and an outside `border` (`width` px, `color`);
@@ -194,9 +201,8 @@ MEs) only in the frames some output shows it. Bottom up:
   `luma` (`clip`, `soft`, `invert`) or `linear` (the key plane of a v210a
   source; `clip`, `gain`, `invert`).
 
-Art and box sources are inputs, key inputs and media players (not ME
-programmes, not SuperSources): an uploaded still on a media player is the
-usual background or foreground art. A change of the boxes' geometry (`x`, `y`, `w`, `h`, `crop`) moves
+Art and box sources are inputs, stills (`still-<n>`, 1.2) and media players
+(not ME programmes, not SuperSources). A change of the boxes' geometry (`x`, `y`, `w`, `h`, `crop`) moves
 them there over `rate_ms` (0–10000, eased in and out; 0 jumps), measured from
 the first frame after the change; `jump: true` in a patch puts them there at
 once (a box dragged by hand). A SuperSource on the programme of ME 1 puts its
@@ -234,11 +240,11 @@ A scene has a `background` (`#RRGGBB`, default black) and `layers` (at most
 - `id`: its own number in the scene, given by the mixer (a new layer: the
   next after the highest); a reordered or changed list keeps each layer's
   fade and move by it;
-- `source`: an input, a key input, a media player or a SuperSource (not an ME,
+- `source`: an input, a still (`still-<n>`), a media player or a SuperSource (not an ME,
   not a scene); none: nothing;
 - `on` (default true) and `opacity` (0–1, default 1);
 - `key`: `alpha` (default: the source's key plane, a still's or clip's
-  transparency, a fill + key input; a source without one is opaque; `clip`
+  transparency, a v210a input; a source without one is opaque; `clip`
   lifts its start, `gain` 1–100 steepens it), `luma` (`clip`, `soft`) or
   `none` (opaque); `invert`;
 - the box `x`, `y`, `w`, `h` (canvas fractions, default full frame), `crop`
@@ -274,7 +280,10 @@ start-up (a frame of another format is made again from the upload).
 `MP <n>`. Each shows one still (`still`: its number, or `null`); a number
 without a still (yet: the pool loads after the state) shows nothing (no picture: a bus shows black, a keyer nothing). A media player
 is a v210a source: a linear keyer keys it with the still's alpha, a bus shows
-its fill. It can be on any bus, any keyer's source, and a SuperSource's art or
+its fill. A keyer, a DSK, a scene layer and a SuperSource box or art take a
+still straight too (`still-<n>`, 1.2; with its alpha, key type `auto` or
+`linear`): a media player is what puts a still on the buses. A still that is
+deleted, or not uploaded yet, shows nothing; the reference stays. It can be on any bus, any keyer's source, and a SuperSource's art or
 box source. What each player shows is saved (§3.2); the stills are not part of
 the state or the config export.
 
@@ -343,7 +352,7 @@ during a transition).
 | Method, path | Body | What |
 | --- | --- | --- |
 | `GET /state` (`/console`) | | `topology` and `limits` (§1.5), sources in the buses' order (`ordered`: true) with label, own `name` and tally, MEs (buses, transition, T-bar `tbar` and the end it rests at `tbar_rest`, keyers, DSKs, FTB), `super_sources`, engine numbers, inputs, preview, audio |
-| `GET /topology` | | `{topology: {inputs, key_inputs, mes: [{keyers, dsks}], super_sources, media_players}, limits}`, each a list of numbers (§1.5) |
+| `GET /topology` | | `{topology: {inputs, mes: [{keyers, dsks}], super_sources, media_players, scenes}, limits}`, each a list of numbers (§1.5) |
 | `PUT /topology?force=` | the topology (`PATCH`: some of its fields; `mes` whole) | Change the topology at once (§1.5): `{topology, warnings}`; 400 beyond the guard (999 of each, numbers 1–9999, ascending), 409 when it takes away something on air (unless `force=true`) |
 | `GET /api/v1/ws` (WebSocket) | | The state on every change, at least once a second |
 | `POST /mixer/preview` | `{me, source}` | Preview bus (`source`: an id or `black`) |

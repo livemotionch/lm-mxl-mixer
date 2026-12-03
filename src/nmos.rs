@@ -23,7 +23,7 @@ pub const DEVICE: &str = "mixer";
 
 /// Whether a receiver key is a video or key input's (`in-<n>`, `key-<n>`).
 fn video_key(key: &str) -> bool {
-    let n = key.strip_prefix("in-").or_else(|| key.strip_prefix("key-"));
+    let n = key.strip_prefix("in-");
     n.is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
@@ -37,14 +37,10 @@ fn hint(tags: &mut mxl_nmos::Tags, label: &str) {
     mxl_nmos::add_group_hint(tags, group, role);
 }
 
-fn receiver(key: &str, label: String, key_input: bool) -> Receiver {
+fn receiver(key: &str, label: String) -> Receiver {
     let types = vec![media_types::VIDEO_V210.to_string(), media_types::VIDEO_V210A.to_string()];
     let mut r = Receiver::mxl(key, DEVICE, Format::Video, types.clone());
-    r.description = if key_input {
-        format!("{label}: fill and key (video/v210a) for linear keys")
-    } else {
-        format!("{label}: video input (video/v210, or v210a for a linear key)")
-    };
+    r.description = format!("{label}: video (video/v210), or video with a key (v210a: a browser graphic, …) for keys");
     r.label = label.clone();
     r.caps = ReceiverCaps {
         media_types: types,
@@ -193,15 +189,11 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
     Ok(node)
 }
 
-/// The receiver of video or key input `key` (`in-<n>`, `key-<n>`).
+/// The receiver of video input `key` (`in-<n>`): video, or video with a
+/// key (v210a).
 fn insert_input(node: &Node, config: &Config, key: &str) -> Result<(), String> {
     let n = key.rsplit('-').next().unwrap_or("");
-    let (label, key_input) = if key.starts_with("key-") {
-        (format!("{} Key {n} Video", config.label), true)
-    } else {
-        (format!("{} In {n} Video", config.label), false)
-    };
-    node.insert_receiver(receiver(key, label, key_input)).map_err(|e| e.to_string())
+    node.insert_receiver(receiver(key, format!("{} In {n} Video", config.label))).map_err(|e| e.to_string())
 }
 
 /// An output's source, flow and sender (always active: the flow is

@@ -18,7 +18,7 @@ clean-feed flows with `mxl-grab`:
 Exit status 0 when every check passes. Needs libmxl (LD_LIBRARY_PATH) and a
 tmpfs (the default is a directory below /dev/shm).
 """
-import json, os, shutil, signal, subprocess, sys, time, urllib.request
+import json, os, shutil, signal, struct, subprocess, sys, time, urllib.request, zlib
 
 BIN = os.environ.get("BIN", "target/release")
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "/dev/shm/lm-mxl-mixer-e2e"
@@ -73,6 +73,20 @@ def mid(a, b):
     return tuple((x + y) / 2 for x, y in zip(a, b))
 
 
+def png(w, h, rgba_of):
+    """An RGBA PNG (no imaging library): rgba_of(x, y) -> (r, g, b, a)."""
+    rows = b"".join(b"\x00" + b"".join(bytes(rgba_of(x, y)) for x in range(w)) for y in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def upload(url, data):
+    req = urllib.request.Request(url, data, {"content-type": "image/png"}, method="PUT")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
 def labels_of(node, kind):
     return {r["label"] for r in call("GET", f"{node}/x-nmos/node/v1.3/{kind}")}
 
@@ -101,6 +115,15 @@ def main():
         "MIXER_KEYERS_PER_ME": "2", "MIXER_DSKS": "1", "NMOS_SEED": "e2e-mixer",
         "WEB_PORT": str(WEB), "NMOS_PORT": str(NMOS), "MIXER_THREADS": "2", "LOG_LEVEL": "info",
     })
+    # A mixer of 1.1 with a key input routed to the key source: 1.2 makes it
+    # input 4 and keeps its route.
+    key_domain = json.load(open(f"{ROOT}/keysrc/domain_def.json"))["id"]
+    json.dump({"topology": {"inputs": [1, 2, 3], "key_inputs": [1], "mes": [{"keyers": [1, 2], "dsks": [1]}] * 2,
+                            "super_sources": [1], "media_players": [1, 2]},
+               "labels": {"key-1": "Key 1"}},
+              open(f"{ROOT}/state/state.json", "w"))
+    json.dump([{"role": "receiver", "key": "key-1", "master_enable": True, "peer_id": None,
+                "mxl_domain_id": key_domain, "mxl_flow_id": key_flow}], open(f"{ROOT}/state/connections.json", "w"))
     for k in ["NMOS_REGISTRY_ADDRESS", "NMOS_REGISTRY_PORT", "PREVIEW_PUBLISH_URL"]:
         env.pop(k, None)
     mixer = subprocess.Popen([f"{BIN}/lm-mxl-mixer"], env=env, stderr=open(f"{ROOT}/mixer.log", "w"))
@@ -118,11 +141,11 @@ def main():
     node = f"http://127.0.0.1:{NMOS}"
     receivers = {r["label"]: r for r in call("GET", f"{node}/x-nmos/node/v1.3/receivers")}
     senders = {s["label"]: s for s in call("GET", f"{node}/x-nmos/node/v1.3/senders")}
-    check("NMOS receivers", {"VM In 1 Video", "VM In 4 Video", "VM Key 1 Video"} <= set(receivers), sorted(receivers))
+    check("NMOS receivers: the key input of 1.1 is input 4", {"VM In 1 Video", "VM In 4 Video"} <= set(receivers)
+          and not any(r.startswith("VM Key") for r in receivers), sorted(receivers))
     check("NMOS senders", {"VM PGM Video", "VM PVW Video", "VM Clean Video", "VM ME2 PGM Video"} <= set(senders),
           sorted(senders))
     pattern_domain = json.load(open(f"{ROOT}/pattern/domain_def.json"))["id"]
-    key_domain = json.load(open(f"{ROOT}/keysrc/domain_def.json"))["id"]
 
     def route(label, domain, flow):
         r = receivers[label]
@@ -132,7 +155,6 @@ def main():
 
     for i in range(3):
         route(f"VM In {i + 1} Video", pattern_domain, flows[i])
-    route("VM Key 1 Video", key_domain, key_flow)
     for i in range(3):
         route(f"VM In {i + 1} Audio", pattern_domain, audio_flows[i])
     out = {}
@@ -190,14 +212,29 @@ def main():
     check("auto mix runs and ends on input 3", near(pgm(c)[0], C[2]) and st["mes"][0]["program"] == "in-3"
           and not near(during, C[1]) and not near(during, C[2]), f"during {during}")
 
-    # DSK: linear key from the v210a source; on PGM, not on the clean feed.
-    call("PATCH", f"{API}/keyers/me-1-dsk-1", {"mode": "linear", "source": "key-1", "clip": 0, "gain": 1})
+    # DSK: the v210a source (a browser graphic) on input 4, its route kept from
+    # 1.1; the key type Auto (its alpha), nothing else set; on PGM, not on the clean feed.
+    st = call("GET", f"{API}/state")
+    check("the key input's route kept on input 4", next(i for i in st["engine"]["inputs"] if i["id"] == "in-4")["state"] == "ok",
+          str([(i["id"], i["state"]) for i in st["engine"]["inputs"]]))
+    check("a new DSK is Auto", st["mes"][0]["dsks"][0]["config"]["mode"] == "auto", str(st["mes"][0]["dsks"][0]["config"]))
+    call("PATCH", f"{API}/keyers/me-1-dsk-1", {"source": "in-4"})
     call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": True}); settle()
     third = (W // 2, H * 4 // 5)
     p_third, p_c = pgm(third, c)
     cl_third = clean(third)[0]
     check("DSK keyed in the lower third", near(p_third, C[0]) and near(p_c, C[2]), f"{p_third} {p_c}")
     check("clean feed without the DSK", near(cl_third, C[2]), f"{cl_third}")
+    call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": False}); settle()
+
+    # A still straight on a key (no media player): left half opaque yellow, right half transparent.
+    yellow = COLOURS[3]
+    data = png(W // 4, H // 4, lambda x, y: (yellow >> 16, (yellow >> 8) & 255, yellow & 255, 255 if x < W // 8 else 0))
+    upload(f"{API}/media/stills/3?name=half.png", data)
+    call("PATCH", f"{API}/keyers/me-1-dsk-1", {"source": "still-3"})
+    call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": True}); settle()
+    l, r = pgm(left, right)
+    check("a still keyed straight with its alpha (Auto)", near(l, C[3], 4) and near(r, C[2]), f"{l} {r}")
     call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": False}); settle()
 
     # Upstream keyer as a PiP box (input 1, top right quarter).
@@ -222,7 +259,7 @@ def main():
     call("POST", f"{API}/mixer/fade-to-black", {"me": 1, "on": False, "cut": True})
 
     # Scenes (1.1): layers keyed with their alpha; every scene is an output.
-    sc = call("POST", f"{API}/scenes", {"layers": [{"source": "in-3", "key": "none"}, {"source": "key-1"}]})
+    sc = call("POST", f"{API}/scenes", {"layers": [{"source": "in-3", "key": "none"}, {"source": "in-4"}]})
     check("scene: made", sc["id"] == "scene-1" and [l["id"] for l in sc["config"]["layers"]] == [1, 2], str(sc))
     time.sleep(1.0)
     senders = {s["label"]: s for s in call("GET", f"{node}/x-nmos/node/v1.3/senders")}
@@ -237,7 +274,7 @@ def main():
     call("POST", f"{API}/mixer/program", {"me": 1, "source": "scene-1"}); settle()
     tally = {t["id"]: t for t in call("GET", f"{API}/tally")}
     check("scene on PGM, its layers on air", near(pgm(third)[0], C[0]) and near(pgm(c)[0], C[2])
-          and tally["scene-1"]["program"] and tally["key-1"]["program"] and tally["in-3"]["program"], f"{pgm(third, c)}")
+          and tally["scene-1"]["program"] and tally["in-4"]["program"] and tally["in-3"]["program"], f"{pgm(third, c)}")
     try:
         call("DELETE", f"{API}/scenes/scene-1")
         check("scene: on air is not taken away", False)
@@ -291,7 +328,7 @@ def main():
     # Any input goes, not only the last: one that is on no bus.
     st = call("GET", f"{API}/state")
     used = {m[b] for m in st["mes"] for b in ("program", "preview")}
-    spare = next(s["id"] for s in st["sources"] if s["id"].startswith("in-") and s["id"] not in used and s["id"] != "in-5")
+    spare = next(s["id"] for s in st["sources"] if s["id"].startswith("in-") and s["id"] not in used and s["id"] not in ("in-4", "in-5"))
     n = int(spare.split("-")[1])
     keep = [i for i in r["topology"]["inputs"] if i != n]
     r = call("PATCH", f"{API}/topology", {"inputs": keep})

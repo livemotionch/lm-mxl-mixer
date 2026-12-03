@@ -13,8 +13,12 @@ use crate::vision::transition::SceneLayer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyMode {
-    /// The source's luma: transparent below `clip`, opaque `soft` above
+    /// 1.2, the default: the source's own alpha as it is when it has one (a
+    /// still, a browser graphic or other v210a input), else its luma
+    /// (`clip`, `soft`)
     #[default]
+    Auto,
+    /// The source's luma: transparent below `clip`, opaque `soft` above
     Luma,
     /// The key plane of a v210a source (fill + key)
     Linear,
@@ -110,7 +114,7 @@ impl Default for KeyerConfig {
     fn default() -> Self {
         Self {
             label: String::new(),
-            mode: KeyMode::Luma,
+            mode: KeyMode::Auto,
             source: None,
             clip: 0.5,
             soft: 0.1,
@@ -125,7 +129,8 @@ impl Default for KeyerConfig {
 impl KeyerConfig {
     fn keying(&self, has_key: bool) -> Keying {
         match self.mode {
-            KeyMode::Luma => Keying::Luma(KeyShape::luma(self.clip, self.soft, self.invert)),
+            KeyMode::Auto if has_key => Keying::Linear(KeyShape::linear(0.0, 1.0, self.invert)),
+            KeyMode::Auto | KeyMode::Luma => Keying::Luma(KeyShape::luma(self.clip, self.soft, self.invert)),
             KeyMode::Linear if has_key => Keying::Linear(KeyShape::linear(self.clip, self.gain, self.invert)),
             // A linear key on a source without a key plane: opaque.
             KeyMode::Linear | KeyMode::Pip => Keying::None,
@@ -289,3 +294,21 @@ pub fn sources_of(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_keys_with_the_alpha_else_the_luma() {
+        let k = KeyerConfig::default();
+        assert_eq!(k.mode, KeyMode::Auto);
+        // A source with a key plane (a still, a browser graphic): its alpha as it is.
+        assert!(matches!(k.keying(true), Keying::Linear(s) if s == KeyShape::linear(0.0, 1.0, false)));
+        // Without: its luma.
+        assert!(matches!(k.keying(false), Keying::Luma(s) if s == KeyShape::luma(0.5, 0.1, false)));
+        let lin = KeyerConfig { mode: KeyMode::Linear, ..Default::default() };
+        assert!(matches!(lin.keying(false), Keying::None));
+    }
+}
+

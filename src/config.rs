@@ -25,7 +25,6 @@ pub enum AudioMode {
 pub struct Config {
     pub format: VideoFormat,
     pub inputs: usize,
-    pub key_inputs: usize,
     pub mes: usize,
     pub keyers_per_me: usize,
     pub dsks: usize,
@@ -135,7 +134,10 @@ impl Config {
         let label = var("MIXER_LABEL_PREFIX").unwrap_or_else(|| "VM".into());
         let l = crate::topology::LIMITS;
         let inputs = ranged("MIXER_INPUTS", 8, 1, l.inputs)?;
-        let key_inputs = ranged("MIXER_KEY_INPUTS", 2, 0, l.key_inputs)?;
+        if is_set("MIXER_KEY_INPUTS") {
+            // 1.2: every input takes a fill + key (v210a); there are no key inputs of their own.
+            tracing::warn!("MIXER_KEY_INPUTS is not used any more: every input takes video with a key (v210a)");
+        }
         let mes = ranged("MIXER_MES", 1, 1, l.mes)?;
         let keyers_per_me = ranged("MIXER_KEYERS_PER_ME", 2, 0, l.keyers)?;
         let dsks = ranged("MIXER_DSKS", 2, 0, l.dsks)?;
@@ -146,7 +148,6 @@ impl Config {
         let set = |name: &str, v: usize| is_set(name).then_some(v);
         let env_sizes = crate::topology::EnvSizes {
             inputs: set("MIXER_INPUTS", inputs),
-            key_inputs: set("MIXER_KEY_INPUTS", key_inputs),
             mes: set("MIXER_MES", mes),
             keyers_per_me: set("MIXER_KEYERS_PER_ME", keyers_per_me),
             dsks: set("MIXER_DSKS", dsks),
@@ -158,7 +159,6 @@ impl Config {
         Ok(Config {
             format,
             inputs,
-            key_inputs,
             mes,
             keyers_per_me,
             dsks,

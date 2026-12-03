@@ -1,4 +1,4 @@
-//! The mixer's topology: how many inputs, key inputs, MEs (each with its
+//! The mixer's topology: how many inputs, MEs (each with its
 //! own upstream keyers and DSKs), SuperSources, media players and media
 //! pool slots it has. It is kept in the saved state and changed at run time
 //! (`PUT /api/v1/topology`): the engine, the NMOS node and the sources
@@ -96,10 +96,10 @@ pub struct MeShape {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {
-    /// Video inputs `in-<n>` (at least one)
+    /// Video inputs `in-<n>` (at least one); each takes video with a key
+    /// (v210a) too. 1.2: the key inputs of before (`key_inputs`) are inputs
+    /// ([`crate::migrate`]).
     pub inputs: Ids,
-    /// Fill + key inputs `key-<n>`
-    pub key_inputs: Ids,
     /// MEs `me-1`… in order (at least one), each with its keyers
     pub mes: Vec<MeShape>,
     /// SuperSources `ssrc-<n>`
@@ -118,7 +118,6 @@ pub struct Topology {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Limits {
     pub inputs: usize,
-    pub key_inputs: usize,
     pub mes: usize,
     pub keyers: usize,
     pub dsks: usize,
@@ -137,7 +136,6 @@ pub const MAX_NUMBER: usize = 9999;
 
 pub const LIMITS: Limits = Limits {
     inputs: MAX_EACH,
-    key_inputs: MAX_EACH,
     mes: MAX_EACH,
     keyers: MAX_EACH,
     dsks: MAX_EACH,
@@ -155,7 +153,6 @@ impl Topology {
     pub fn from_config(c: &Config) -> Topology {
         Topology {
             inputs: Ids::upto(c.inputs),
-            key_inputs: Ids::upto(c.key_inputs),
             mes: vec![MeShape { keyers: Ids::upto(c.keyers_per_me), dsks: Ids::upto(c.dsks) }; c.mes],
             super_sources: Ids::upto(c.super_sources),
             media_players: Ids::upto(c.media_players),
@@ -173,7 +170,6 @@ impl Topology {
     /// Within the guard (at least one input and one ME), each list ascending.
     pub fn check(&self) -> Result<(), String> {
         self.inputs.check("inputs", 1)?;
-        self.key_inputs.check("key_inputs", 0)?;
         if self.mes.is_empty() || self.mes.len() > MAX_EACH {
             return Err(format!("mes: 1–{MAX_EACH}, not {}", self.mes.len()));
         }
@@ -227,7 +223,6 @@ impl Topology {
         let or_saved = |env: Option<usize>, saved: usize, default: usize| env.unwrap_or(if saved > 0 { saved } else { default });
         let t = Topology {
             inputs: Ids::upto(or_saved(env.inputs, count("in-"), defaults.inputs.len())),
-            key_inputs: Ids::upto(env.key_inputs.unwrap_or_else(|| count("key-"))),
             mes,
             super_sources: Ids::upto(env.super_sources.unwrap_or(saved.super_sources.len())),
             media_players: Ids::upto(env.media_players.unwrap_or(saved.media_players.len())),
@@ -249,7 +244,6 @@ impl Topology {
         if self.inputs.is_empty() {
             self.inputs = Ids::upto(1);
         }
-        fix(&mut self.key_inputs);
         if self.mes.is_empty() {
             self.mes.push(MeShape::default());
         }
@@ -264,7 +258,7 @@ impl Topology {
         self
     }
 
-    /// The source ids, in the source list's order: inputs, key inputs, MEs
+    /// The source ids, in the source list's order: inputs, MEs
     /// 2… (re-entry), SuperSources, media players, scenes.
     pub fn source_ids(&self) -> Vec<String> {
         let mut v = self.receiver_keys();
@@ -275,13 +269,9 @@ impl Topology {
         v
     }
 
-    /// The NMOS receiver keys of the video and key inputs.
+    /// The NMOS receiver keys of the video inputs.
     pub fn receiver_keys(&self) -> Vec<String> {
-        self.inputs
-            .iter()
-            .map(|n| format!("in-{n}"))
-            .chain(self.key_inputs.iter().map(|n| format!("key-{n}")))
-            .collect()
+        self.inputs.iter().map(|n| format!("in-{n}")).collect()
     }
 
     /// The id of keyer number `n` (DSK when `dsk`) of ME `m` (1-based).
@@ -303,7 +293,6 @@ impl Topology {
             }
         };
         ids("inputs", &self.inputs, &new.inputs);
-        ids("key inputs", &self.key_inputs, &new.key_inputs);
         for (m, (a, b)) in self.mes.iter().zip(&new.mes).enumerate() {
             ids(&format!("ME {} keyers", m + 1), &a.keyers, &b.keyers);
             ids(&format!("ME {} DSKs", m + 1), &a.dsks, &b.dsks);
@@ -326,7 +315,6 @@ impl Topology {
 #[derive(Debug, Clone, Default)]
 pub struct EnvSizes {
     pub inputs: Option<usize>,
-    pub key_inputs: Option<usize>,
     pub mes: Option<usize>,
     pub keyers_per_me: Option<usize>,
     pub dsks: Option<usize>,
@@ -340,7 +328,6 @@ impl EnvSizes {
     pub fn any(&self) -> bool {
         [
             self.inputs,
-            self.key_inputs,
             self.mes,
             self.keyers_per_me,
             self.dsks,
@@ -380,7 +367,6 @@ mod tests {
     fn base() -> Topology {
         Topology {
             inputs: Ids::upto(8),
-            key_inputs: Ids::upto(2),
             mes: vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(2) }],
             super_sources: Ids::upto(1),
             media_players: Ids::upto(2),
@@ -406,7 +392,6 @@ mod tests {
         std::fs::write(dir.join("still-31.json"), "{}").unwrap();
         let t = Topology::infer(&saved, &EnvSizes::default(), &base(), &dir);
         assert_eq!(t.inputs, Ids::upto(3));
-        assert_eq!(t.key_inputs, Ids::upto(1));
         assert_eq!(t.mes, vec![MeShape { keyers: Ids::upto(3), dsks: Ids::upto(1) }, MeShape { keyers: Ids::upto(1), dsks: Ids::upto(0) }]);
         assert_eq!(t.super_sources, Ids::upto(0));
         assert_eq!(t.media_players, Ids::upto(1));
@@ -425,7 +410,7 @@ mod tests {
         assert_eq!(t.inputs, Ids(vec![1, 2, 3]));
         assert_eq!(t.mes[0].keyers, Ids(vec![1, 3]));
         assert!(t.check().is_ok());
-        assert_eq!(t.source_ids(), ["in-1", "in-2", "in-3", "key-2", "mp-1", "mp-2"]);
+        assert_eq!(t.source_ids(), ["in-1", "in-2", "in-3", "mp-1", "mp-2"]);
         assert_eq!(serde_json::to_value(&t).unwrap()["inputs"], serde_json::json!([1, 2, 3]));
         assert_eq!(t.mes[0].keyers.next(), 4);
         assert_eq!(Ids::default().next(), 1);
@@ -446,7 +431,7 @@ mod tests {
         assert!(Topology { inputs: Ids::upto(MAX_EACH + 1), ..base() }.check().is_err());
         assert_eq!(
             base().source_ids(),
-            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "key-1", "key-2", "ssrc-1", "mp-1", "mp-2"]
+            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "ssrc-1", "mp-1", "mp-2"]
         );
     }
 }

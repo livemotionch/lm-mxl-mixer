@@ -106,13 +106,18 @@ async fn run(config: Config) -> ExitCode {
 
     // The operator state of the last run.
     let state_path = config.state_dir.join("state.json");
-    let saved = control::load_saved(&state_path);
+    let (saved, moved) = match control::load_saved(&state_path) {
+        Some((s, moved)) => (Some(s), moved),
+        None => (None, Vec::new()),
+    };
+    for (old, new) in &moved {
+        tracing::info!("{old} is input {new} now (1.2: every input takes video with a key)");
+    }
     let media_dir = config.state_dir.join("media");
     let (topology, from) = topology::at_start(saved.as_ref(), &config, &media_dir);
     tracing::info!(
-        "topology from {from}: {} inputs, {} key inputs, {} ME(s), {} SuperSource(s), {} media player(s), {} scene(s)",
+        "topology from {from}: {} inputs, {} ME(s), {} SuperSource(s), {} media player(s), {} scene(s)",
         topology.inputs.len(),
-        topology.key_inputs.len(),
         topology.mes.len(),
         topology.super_sources.len(),
         topology.media_players.len(),
@@ -178,7 +183,14 @@ async fn run(config: Config) -> ExitCode {
         Ok(n) => n,
         Err(e) => return abort(&config, EX_CONFIG, format!("NMOS: {e}")),
     };
-    let saved = nmos::load_connections(&connections_path);
+    let mut saved = nmos::load_connections(&connections_path);
+    if !moved.is_empty() {
+        // The routes of the key inputs of before go to the inputs they are now.
+        lm_mxl_mixer::migrate::connections(&mut saved, &moved);
+        if let Ok(b) = serde_json::to_vec_pretty(&saved) {
+            let _ = std::fs::write(&connections_path, b);
+        }
+    }
     if !saved.is_empty() {
         for (_, key, reason) in node.restore(saved).await {
             tracing::warn!("saved connection of {key} not restored: {reason}");
