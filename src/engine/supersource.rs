@@ -130,7 +130,7 @@ impl SsBox {
 }
 
 impl Geometry {
-    fn lerp(a: &Geometry, b: &Geometry, t: f64) -> Geometry {
+    pub(crate) fn lerp(a: &Geometry, b: &Geometry, t: f64) -> Geometry {
         let l = |x: f64, y: f64| x + (y - x) * t;
         Geometry {
             x: l(a.x, b.x),

@@ -39,6 +39,10 @@ its audio bars from "VM PGM Audio") and preview.*
 - **SuperSource**: up to 4 boxes over a background or art, moved eased;
   stored layouts (where the boxes are, not what they show) recalled on any
   SuperSource.
+- **Scenes**: layers of inputs, stills and SuperSources, bottom up, each
+  keyed with its alpha (or luma, or opaque) in a box, at an opacity, faded
+  on and off; every scene is also an output (`VM Scene n Video`) for the
+  multiview, an encoder or another function.
 - **Media pool**: stills uploaded over the API (PNG with alpha, JPEG, …),
   kept at the house format; media players `mp-n` show them as sources (key
   with the still's alpha, or a SuperSource background).
@@ -48,7 +52,7 @@ its audio bars from "VM PGM Audio") and preview.*
   FTB) or one input passed through. A full audio mixer is
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
 - **Topology at run time**: inputs, key inputs, MEs (each with its own
-  keyers and DSKs), SuperSources and media players are added and removed
+  keyers and DSKs), SuperSources, media players and scenes are added and removed
   over the API (`PUT /api/v1/topology`, lists of numbers: any one goes, not
   only the last) while it runs: receivers, senders and sources follow,
   nothing restarts, and nothing on air can be taken away. The media pool has
@@ -159,6 +163,8 @@ curl -X PATCH $U/keyers/me-1-dsk-1 -H "$J" -d '{"mode":"linear","source":"key-1"
 curl -X POST $U/mixer/fade-to-black -H "$J" -d '{"me":1}'
 curl -X PUT "$U/media/stills/1?name=logo.png" --data-binary @logo.png   # media pool
 curl -X PATCH $U/media/players/mp-1 -H "$J" -d '{"still":1}'
+curl -X POST $U/scenes -H "$J" -d '{"layers":[{"source":"in-1","key":"none"},{"source":"mp-1"}]}'   # camera + graphic
+curl -X PATCH $U/scenes/scene-1/layers/2 -H "$J" -d '{"on":false}'   # graphic fades out
 curl -X PUT "$U/media/clips/1?name=sting.mov" --data-binary @sting.mov   # a stinger clip
 curl -X PUT "$U/media/clips/2?name=sting&fps=25" --data-binary @sting_tga.zip   # TGA frames at 25 fps
 curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":{"clip":1}}'

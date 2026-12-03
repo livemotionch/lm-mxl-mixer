@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::engine::scene::{self, KeyerConfig};
+use crate::engine::scenes::{SceneConfig, SceneFrame, SceneRuntime, MAX_LAYERS};
 use crate::engine::supersource::{self, SsFrame, SsLayout, SsRuntime, SuperSourceConfig};
 use crate::compositor::config::parse_color;
 use crate::clips::{ClipInfo, ClipRef};
@@ -33,6 +34,8 @@ pub enum SourceKind {
     /// Media player `index` (0-based): a still of the media pool, its
     /// alpha as the key
     MediaPlayer(usize),
+    /// Scene `index` (0-based): layers, also an output
+    Scene(usize),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,6 +203,9 @@ pub struct Saved {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ss_layouts: Option<Vec<SsLayout>>,
     pub media_players: Vec<PlayerConfig>,
+    /// The scenes (missing before 1.1)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<SceneConfig>,
     pub tally_targets: Vec<String>,
 }
 
@@ -226,6 +232,8 @@ pub struct FrameAll {
     pub topology_rev: u64,
     pub mes: Vec<MeOut>,
     pub super_sources: Vec<SsFrame>,
+    /// Every scene (each is an output: drawn every frame)
+    pub scenes: Vec<SceneFrame>,
     pub players: Vec<Option<StillRef>>,
     pub clips: Vec<Option<ClipRef>>,
 }
@@ -244,6 +252,8 @@ pub struct Control {
     ss_runtime: Vec<SsRuntime>,
     /// The SuperSource layouts, for every SuperSource
     pub ss_layouts: Vec<SsLayout>,
+    pub scenes: Vec<SceneConfig>,
+    scene_runtime: Vec<SceneRuntime>,
     /// The media pool's still slots
     pub stills: Vec<Option<StillRef>>,
     pub players: Vec<PlayerConfig>,
@@ -276,6 +286,8 @@ impl Control {
             ss_runtime: Vec::new(),
             super_sources: Vec::new(),
             ss_layouts: SsLayout::presets(),
+            scenes: Vec::new(),
+            scene_runtime: Vec::new(),
             stills: Vec::new(),
             players: Vec::new(),
             clips: Vec::new(),
@@ -286,6 +298,7 @@ impl Control {
                 mes: Vec::new(),
                 super_sources: Ids::default(),
                 media_players: Ids::default(),
+                scenes: Ids::default(),
             },
             topology_rev: 0,
             rate: (f.rate_n, f.rate_d),
@@ -305,6 +318,7 @@ impl Control {
             Some("ssrc") if t.super_sources.len() == 1 => "SuperSource".into(),
             Some("ssrc") => format!("SuperSource {n}"),
             Some("mp") => format!("MP {n}"),
+            Some("scene") => format!("Scene {n}"),
             _ => id.to_string(),
         }
     }
@@ -320,6 +334,7 @@ impl Control {
             "key" => SourceKind::Key(at(&t.key_inputs)),
             "me" => SourceKind::Me(n.saturating_sub(1)),
             "ssrc" => SourceKind::SuperSource(at(&t.super_sources)),
+            "scene" => SourceKind::Scene(at(&t.scenes)),
             _ => SourceKind::MediaPlayer(at(&t.media_players)),
         }
     }
@@ -546,6 +561,29 @@ impl Control {
                 .iter()
                 .map(|n| self.topology.media_players.position(n).and_then(|i| old.get_mut(i)?.take()).unwrap_or_default())
                 .collect();
+        }
+        if self.topology.scenes != t.scenes {
+            let (old, old_rt) = (std::mem::take(&mut self.scenes), std::mem::take(&mut self.scene_runtime));
+            let mut old: Vec<Option<(SceneConfig, SceneRuntime)>> = old.into_iter().zip(old_rt).map(Some).collect();
+            for n in t.scenes.iter() {
+                let kept = self.topology.scenes.position(n).and_then(|i| old.get_mut(i)?.take());
+                let (cfg, rt) = kept.unwrap_or_else(|| (SceneConfig::default(), SceneRuntime::default()));
+                self.scenes.push(cfg);
+                self.scene_runtime.push(rt);
+            }
+        }
+        for (j, cfg) in self.scenes.iter_mut().enumerate() {
+            let n = t.scenes.0.get(j).copied().unwrap_or(j + 1);
+            let mut cleared = false;
+            for l in cfg.layers.iter_mut() {
+                if gone(&l.source) {
+                    warnings.push(format!("Scene {n} layer {}: {} is gone", l.id, l.source.take().unwrap_or_default()));
+                    cleared = true;
+                }
+            }
+            if cleared {
+                self.scene_runtime[j].changed(cfg, false);
+            }
         }
         for (j, cfg) in self.super_sources.iter_mut().enumerate() {
             if gone(&cfg.art.source) {
@@ -906,6 +944,66 @@ impl Control {
         self.set_super_source_with(j, cfg, animate)
     }
 
+    /// A scene by id (`scene-<n>`) or number: its index.
+    pub fn scene_index(&self, id: &str) -> Result<usize, CommandError> {
+        let n: Option<usize> = id.strip_prefix("scene-").unwrap_or(id).parse().ok();
+        n.and_then(|n| self.topology.scenes.position(n))
+            .ok_or_else(|| CommandError::not_found(format!("no scene {id:?}")))
+    }
+
+    /// The id of scene `j` (0-based).
+    pub fn scene_id(&self, j: usize) -> String {
+        format!("scene-{}", self.topology.scenes.0.get(j).copied().unwrap_or(j + 1))
+    }
+
+    /// Replace a scene's settings (index 0-based). Layers turned on or off
+    /// fade, changed boxes move, each over its rate (`animate` false: at
+    /// once). A layer shows an input, a key input, a media player or a
+    /// SuperSource; layers without a number get one.
+    pub fn set_scene(&mut self, j: usize, mut cfg: SceneConfig, animate: bool) -> CmdResult {
+        if j >= self.scenes.len() {
+            return Err(CommandError::not_found(format!("no scene {}", j + 1)));
+        }
+        if cfg.layers.len() > MAX_LAYERS {
+            return Err(CommandError::bad(format!("layers: at most {MAX_LAYERS}")));
+        }
+        if parse_color(&cfg.background).is_none() {
+            return Err(CommandError::bad("background: expected #RRGGBB"));
+        }
+        for (i, l) in cfg.layers.iter().enumerate() {
+            let n = i + 1;
+            if let Some(id) = l.source.as_deref() {
+                let s = self
+                    .source_index(id)
+                    .ok_or_else(|| CommandError::not_found(format!("layers[{n}].source: no source {id:?}")))?;
+                match self.sources[s].kind {
+                    SourceKind::Input(_) | SourceKind::Key(_) | SourceKind::MediaPlayer(_) | SourceKind::SuperSource(_) => {}
+                    _ => return Err(CommandError::bad(format!("layers[{n}].source: a layer shows inputs, key inputs, media players and SuperSources, not {id:?}"))),
+                }
+            }
+            if !(0.0..=1.0).contains(&l.opacity) {
+                return Err(CommandError::bad(format!("layers[{n}].opacity: 0–1")));
+            }
+            if l.rate_ms > 10_000 {
+                return Err(CommandError::bad(format!("layers[{n}].rate_ms: at most 10000")));
+            }
+            for (what, v) in [("clip", l.clip), ("soft", l.soft)] {
+                if !(0.0..=1.0).contains(&v) {
+                    return Err(CommandError::bad(format!("layers[{n}].{what}: 0–1")));
+                }
+            }
+            if !(1.0..=100.0).contains(&l.gain) {
+                return Err(CommandError::bad(format!("layers[{n}].gain: 1–100")));
+            }
+            check_box(n, &l.border, &l.crop, [l.x, l.y, l.w, l.h])?;
+        }
+        cfg.number_layers();
+        self.scene_runtime[j].changed(&cfg, animate);
+        self.scenes[j] = cfg;
+        self.changed();
+        Ok(())
+    }
+
     /// A media player by id (`mp-<n>`) or 1-based number: its index.
     pub fn player_index(&self, id: &str) -> Result<usize, CommandError> {
         let n: Option<usize> = id.strip_prefix("mp-").unwrap_or(id).parse().ok();
@@ -1170,6 +1268,13 @@ impl Control {
                 boxes: cfg.boxes.iter().map(|b| idx(&b.source)).collect(),
             });
         }
+        let mut scenes = Vec::with_capacity(self.scenes.len());
+        for (j, cfg) in self.scenes.iter().enumerate() {
+            let was = self.scene_runtime[j].busy();
+            let busy = self.scene_runtime[j].advance(cfg, time);
+            moved |= was != busy;
+            scenes.push(SceneFrame::of(cfg, &self.scene_runtime[j], |s| self.source_index(s)));
+        }
         if moved {
             self.changed();
         }
@@ -1218,6 +1323,12 @@ impl Control {
                             f.sources(&mut s);
                         }
                     }
+                    // And what a scene on air shows.
+                    SourceKind::Scene(j) => {
+                        if let Some(f) = scenes.get(j) {
+                            f.sources(&mut s);
+                        }
+                    }
                     _ => {}
                 }
                 if !program.contains(&i) {
@@ -1245,6 +1356,7 @@ impl Control {
             topology_rev: self.topology_rev,
             mes: outs,
             super_sources: ss,
+            scenes,
             players,
             clips: self.clips.clone(),
         }
@@ -1295,6 +1407,7 @@ impl Control {
             super_sources: self.super_sources.clone(),
             ss_layouts: Some(self.ss_layouts.clone()),
             media_players: self.players.clone(),
+            scenes: self.scenes.clone(),
             tally_targets: self.tally_targets.clone(),
         }
     }
@@ -1362,6 +1475,11 @@ impl Control {
                 self.super_sources[j].rate_ms = cfg.rate_ms;
             }
         }
+        for (j, cfg) in saved.scenes.iter().enumerate().take(self.scenes.len()) {
+            if let Err(e) = self.set_scene(j, cfg.clone(), false) {
+                warnings.push(format!("scene {}: {}", j + 1, e.message));
+            }
+        }
         for (j, cfg) in saved.media_players.iter().enumerate().take(self.players.len()) {
             if let Err(e) = self.set_player(j, cfg.clone()) {
                 warnings.push(format!("media player {}: {}", j + 1, e.message));
@@ -1425,9 +1543,31 @@ impl Control {
                 "layout_changed": c.layout.as_deref().and_then(|id| self.layout(id).ok()).is_some_and(|l| !l.matches(&c.boxes)),
             })).collect::<Vec<_>>(),
             "ss_layouts": self.ss_layouts,
+            "scenes": self.scenes_json(),
             "media": self.media_json(),
             "tally_targets": self.tally_targets,
         })
+    }
+}
+
+impl Control {
+    /// The scenes for the API: id, settings, each layer's level now.
+    pub fn scenes_json(&self) -> Value {
+        Value::Array(
+            self.scenes
+                .iter()
+                .enumerate()
+                .map(|(j, c)| {
+                    let rt = &self.scene_runtime[j];
+                    json!({
+                        "id": self.scene_id(j),
+                        "config": c,
+                        "levels": (0..c.layers.len()).map(|k| rt.level(k)).collect::<Vec<_>>(),
+                        "busy": rt.busy(),
+                    })
+                })
+                .collect(),
+        )
     }
 }
 
@@ -1834,6 +1974,65 @@ mod tests {
         let mut d = Control::new(&config());
         assert!(d.apply(&saved).is_empty());
         assert_eq!(d.super_sources[0], cfg);
+    }
+
+    #[test]
+    fn scenes() {
+        use crate::engine::scenes::{LayerConfig, SceneConfig};
+        let mut c = Control::new(&config());
+        assert!(c.scenes.is_empty());
+        // A scene is a source after the others, and an output.
+        let mut t = c.topology().clone();
+        t.scenes = Ids(vec![1, 4]);
+        c.set_topology(t, false).unwrap();
+        assert_eq!(c.scene_index("scene-4").unwrap(), 1);
+        assert_eq!(c.scene_index("scene-2").unwrap_err().status, 404);
+        let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(&ids[ids.len() - 2..], ["scene-1", "scene-4"]);
+        assert_eq!(c.sources.iter().find(|s| s.id == "scene-4").unwrap().label, "Scene 4");
+        let l = |id: u32, src: &str| LayerConfig { id, source: Some(src.into()), rate_ms: 0, ..Default::default() };
+        let cfg = SceneConfig {
+            layers: vec![l(0, "in-2"), l(0, "mp-1"), LayerConfig { on: false, ..l(0, "in-4") }],
+            ..Default::default()
+        };
+        c.set_scene(0, cfg, true).unwrap();
+        // Layers get numbers; a new one is on top, keyed with its alpha.
+        assert_eq!(c.scenes[0].layers.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(c.scenes[0].layers[1].key, crate::engine::scenes::LayerKey::Alpha);
+        // A layer shows inputs, key inputs, media players and SuperSources; not an ME or a scene.
+        for bad in ["me-2", "scene-4", "nope"] {
+            let mut b = c.scenes[0].clone();
+            b.layers[0].source = Some(bad.into());
+            assert!(c.set_scene(0, b, true).is_err(), "{bad}");
+        }
+        let mut b = c.scenes[0].clone();
+        b.layers[0].opacity = 1.5;
+        assert_eq!(c.set_scene(0, b, true).unwrap_err().status, 400);
+        // On air: its visible layers are on air too (not the one that is off).
+        c.program(1, Some("scene-1")).unwrap();
+        c.frame(0);
+        let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
+        assert_eq!(on, vec!["in-2", "mp-1", "scene-1"]);
+        // Every scene is in the frame (drawn as an output), shown or not.
+        assert_eq!(c.frame_all(0).scenes.len(), 2);
+        // On air: not taken away without force.
+        let mut t = c.topology().clone();
+        t.scenes = Ids(vec![4]);
+        assert_eq!(c.set_topology(t, false).unwrap_err().status, 409);
+        // Saved and restored.
+        let saved = c.saved();
+        let mut d = Control::new(&config());
+        assert!(d.apply(&saved).is_empty(), "{:?}", d.apply(&saved));
+        assert_eq!(d.scenes, c.scenes);
+        // A source that goes is cleared from the layers.
+        let mut t = c.topology().clone();
+        t.inputs = Ids(vec![1, 3, 4]);
+        let w = c.set_topology(t, true).unwrap();
+        assert!(w.iter().any(|w| w.contains("Scene 1 layer 1: in-2 is gone")), "{w:?}");
+        assert_eq!(c.scenes[0].layers[0].source, None);
+        // A state of 1.0 (no scenes) loads.
+        let old: Saved = serde_json::from_value(json!({"topology": {"inputs": [1], "key_inputs": [], "mes": [{"keyers": [], "dsks": []}], "super_sources": [], "media_players": []}})).unwrap();
+        assert!(old.topology.unwrap().scenes.is_empty());
     }
 
     #[test]

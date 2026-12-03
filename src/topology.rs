@@ -106,6 +106,9 @@ pub struct Topology {
     pub super_sources: Ids,
     /// Media players `mp-<n>`
     pub media_players: Ids,
+    /// Scenes `scene-<n>`, each also an output (missing before 1.1: none)
+    #[serde(default)]
+    pub scenes: Ids,
 }
 
 /// The most of each the API takes. Not a limit of the mixer: nothing is sized
@@ -123,6 +126,8 @@ pub struct Limits {
     pub media_players: usize,
     pub stills: usize,
     pub clips: usize,
+    pub scenes: usize,
+    pub scene_layers: usize,
 }
 
 /// The guard for every count.
@@ -140,6 +145,8 @@ pub const LIMITS: Limits = Limits {
     media_players: MAX_EACH,
     stills: MAX_EACH,
     clips: MAX_EACH,
+    scenes: MAX_EACH,
+    scene_layers: crate::engine::scenes::MAX_LAYERS,
 };
 
 impl Topology {
@@ -152,6 +159,7 @@ impl Topology {
             mes: vec![MeShape { keyers: Ids::upto(c.keyers_per_me), dsks: Ids::upto(c.dsks) }; c.mes],
             super_sources: Ids::upto(c.super_sources),
             media_players: Ids::upto(c.media_players),
+            scenes: Ids::default(),
         }
     }
 
@@ -175,6 +183,7 @@ impl Topology {
         }
         self.super_sources.check("super_sources", 0)?;
         self.media_players.check("media_players", 0)?;
+        self.scenes.check("scenes", 0)?;
         Ok(())
     }
 
@@ -222,6 +231,7 @@ impl Topology {
             mes,
             super_sources: Ids::upto(env.super_sources.unwrap_or(saved.super_sources.len())),
             media_players: Ids::upto(env.media_players.unwrap_or(saved.media_players.len())),
+            scenes: Ids::default(),
         };
         t.clamped()
     }
@@ -250,16 +260,18 @@ impl Topology {
         }
         fix(&mut self.super_sources);
         fix(&mut self.media_players);
+        fix(&mut self.scenes);
         self
     }
 
     /// The source ids, in the source list's order: inputs, key inputs, MEs
-    /// 2… (re-entry), SuperSources, media players.
+    /// 2… (re-entry), SuperSources, media players, scenes.
     pub fn source_ids(&self) -> Vec<String> {
         let mut v = self.receiver_keys();
         v.extend((2..=self.mes.len()).map(|n| format!("me-{n}")));
         v.extend(self.super_sources.iter().map(|n| format!("ssrc-{n}")));
         v.extend(self.media_players.iter().map(|n| format!("mp-{n}")));
+        v.extend(self.scenes.iter().map(|n| format!("scene-{n}")));
         v
     }
 
@@ -298,6 +310,7 @@ impl Topology {
         }
         ids("SuperSources", &self.super_sources, &new.super_sources);
         ids("media players", &self.media_players, &new.media_players);
+        ids("scenes", &self.scenes, &new.scenes);
         if self.mes.len() != new.mes.len() {
             parts.push(format!("MEs {}→{}", self.mes.len(), new.mes.len()));
         }
@@ -371,6 +384,7 @@ mod tests {
             mes: vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(2) }],
             super_sources: Ids::upto(1),
             media_players: Ids::upto(2),
+            scenes: Ids::default(),
         }
     }
 

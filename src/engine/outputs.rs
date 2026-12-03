@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::mxlio::{flowdef, Api, Instance, RawWriter};
+use crate::topology::Topology;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
@@ -14,6 +15,8 @@ pub enum OutputKind {
     Preview,
     /// The programme without DSKs and FTB
     Clean,
+    /// A scene (`me` is its index, 0-based)
+    Scene,
 }
 
 /// One output: a v210 flow and its NMOS sender.
@@ -38,9 +41,10 @@ pub struct Outputs {
     opened: Option<std::sync::mpsc::Receiver<Output>>,
 }
 
-/// The outputs a configuration with `mes` MEs has: `(key, me, kind, label,
-/// description)`.
-pub fn plan(config: &Config, mes: usize) -> Vec<(String, usize, OutputKind, String, String)> {
+/// The outputs of a configuration and topology: `(key, me, kind, label,
+/// description)` (for a scene, `me` is the scene's index).
+pub fn plan(config: &Config, t: &Topology) -> Vec<(String, usize, OutputKind, String, String)> {
+    let mes = t.mes.len();
     let p = &config.label;
     let mut v = vec![
         ("pgm".to_string(), 0, OutputKind::Program, format!("{p} PGM Video"), "Programme of ME 1".to_string()),
@@ -73,6 +77,10 @@ pub fn plan(config: &Config, mes: usize) -> Vec<(String, usize, OutputKind, Stri
             ));
         }
     }
+    // Every scene is an output.
+    for (j, n) in t.scenes.iter().enumerate() {
+        v.push((format!("scene-{n}"), j, OutputKind::Scene, format!("{p} Scene {n} Video"), format!("Scene {n}")));
+    }
     v
 }
 
@@ -82,8 +90,8 @@ pub fn flow_id(seed: &str, key: &str) -> Uuid {
 }
 
 impl Outputs {
-    /// Create (or open) every output flow of `mes` MEs in the output domain.
-    pub fn new(api: &Api, config: &Config, domain: &Path, mes: usize) -> Result<Outputs, String> {
+    /// Create (or open) every output flow of the topology in the output domain.
+    pub fn new(api: &Api, config: &Config, domain: &Path, t: &Topology) -> Result<Outputs, String> {
         let instance = Instance::new(api, domain)?;
         let mut o = Outputs {
             list: Vec::new(),
@@ -92,7 +100,7 @@ impl Outputs {
             want: Vec::new(),
             opened: None,
         };
-        for p in plan(config, mes) {
+        for p in plan(config, t) {
             let out = o.open(config, p)?;
             o.want.push(out.key.clone());
             o.list.push(out);
@@ -119,13 +127,13 @@ impl Outputs {
         })
     }
 
-    /// The outputs of `mes` MEs, without holding up the engine: those of
+    /// The outputs of a topology, without holding up the engine: those of
     /// removed MEs leave the list at once and are closed on another thread,
     /// those of new MEs are opened on another thread and join the list at a
     /// later [`Outputs::take_opened`] (creating a flow takes longer than a
     /// frame). Their flows stay in the domain until it is removed.
-    pub fn sync(&mut self, config: &Config, mes: usize) {
-        let want = plan(config, mes);
+    pub fn sync(&mut self, config: &Config, t: &Topology) {
+        let want = plan(config, t);
         let (keep, gone): (Vec<Output>, Vec<Output>) = self.list.drain(..).partition(|o| want.iter().any(|w| w.0 == o.key));
         self.list = keep;
         self.want = want.iter().map(|w| w.0.clone()).collect();

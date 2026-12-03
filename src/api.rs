@@ -14,6 +14,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::extract::{DefaultBodyLimit, Query};
 use axum::routing::{get, patch, post, put};
+use crate::engine::scenes::{LayerConfig, SceneConfig};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -226,6 +227,10 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/supersources/{id}/layout", post(super_source_layout))
         .route("/api/v1/supersources/layouts", get(layouts).post(layout_create))
         .route("/api/v1/supersources/layouts/{id}", patch(layout_patch).delete(layout_delete))
+        .route("/api/v1/scenes", get(scenes).post(scene_add))
+        .route("/api/v1/scenes/{id}", get(scene_get).patch(scene_patch).delete(scene_delete))
+        .route("/api/v1/scenes/{id}/layers", put(scene_layers).post(scene_layer_add))
+        .route("/api/v1/scenes/{id}/layers/{layer}", patch(scene_layer_patch).delete(scene_layer_delete))
         .route("/api/v1/media", get(media))
         .route(
             "/api/v1/media/stills/{n}",
@@ -897,6 +902,144 @@ async fn topology_put(State(app): State<App>, Query(q): Query<ForceQuery>, Json(
         crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
     }
     Ok(Json(json!({"topology": new, "warnings": warnings})))
+}
+
+async fn scenes(State(app): State<App>) -> Json<Value> {
+    Json(app.shared.control().scenes_json())
+}
+
+/// One scene of [`Control::scenes_json`].
+fn scene_json(c: &Control, j: usize) -> Value {
+    c.scenes_json().get(j).cloned().unwrap_or(Value::Null)
+}
+
+async fn scene_get(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
+    let c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    Ok(Json(scene_json(&c, j)))
+}
+
+/// A new scene, the next number after the highest (its output and NMOS
+/// sender with it); the body, if any, its settings (`background`, `layers`).
+async fn scene_add(State(app): State<App>, body: Option<Json<Value>>) -> ApiResult {
+    let (old, new, j) = {
+        let mut c = app.shared.control();
+        let cfg: SceneConfig = match body {
+            Some(Json(v)) if !v.is_null() => merge(&SceneConfig::default(), v)?,
+            _ => SceneConfig::default(),
+        };
+        let old = c.topology().clone();
+        let mut t = old.clone();
+        let n = t.scenes.next();
+        t.scenes.0.push(n);
+        c.set_topology(t, false)?;
+        let j = c.topology().scenes.position(n).unwrap_or(0);
+        if let Err(e) = c.set_scene(j, cfg, false) {
+            // Not made: the topology as it was.
+            let _ = c.set_topology(old.clone(), true);
+            return Err(e.into());
+        }
+        (old, c.topology().clone(), j)
+    };
+    crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
+    let c = app.shared.control();
+    Ok(Json(scene_json(&c, j)))
+}
+
+/// Take a scene away (409 when it is on air; `?force=true`).
+async fn scene_delete(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ForceQuery>) -> ApiResult {
+    let (old, new, warnings) = {
+        let mut c = app.shared.control();
+        let j = c.scene_index(&id)?;
+        let old = c.topology().clone();
+        let mut t = old.clone();
+        t.scenes.0.remove(j);
+        let warnings = c.set_topology(t, q.force)?;
+        (old, c.topology().clone(), warnings)
+    };
+    crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
+    Ok(Json(json!({"topology": new, "warnings": warnings})))
+}
+
+/// Patch a scene: the fields given are merged in; `layers`, when given, is
+/// the whole list (patch one layer with `/layers/{id}`). `jump: true`: no
+/// fades or moves.
+async fn scene_patch(State(app): State<App>, Path(id): Path<String>, Json(mut patch): Json<Value>) -> ApiResult {
+    let jump = take_jump(&mut patch);
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    let cfg = merge(&c.scenes[j], patch)?;
+    c.set_scene(j, cfg, !jump)?;
+    Ok(Json(scene_json(&c, j)))
+}
+
+/// The whole list of layers, bottom first (a layer keeps its state by its
+/// `id`; one without gets a new one).
+async fn scene_layers(State(app): State<App>, Path(id): Path<String>, Json(layers): Json<Vec<Value>>) -> ApiResult {
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    let mut cfg = c.scenes[j].clone();
+    cfg.layers = layers
+        .into_iter()
+        .map(|v| {
+            // A layer given by id keeps what isn't given.
+            let id = v.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let base = c.scenes[j].layers.iter().find(|l| id != 0 && l.id == id).cloned().unwrap_or_default();
+            merge(&base, v)
+        })
+        .collect::<Result<_, _>>()?;
+    c.set_scene(j, cfg, true)?;
+    Ok(Json(scene_json(&c, j)))
+}
+
+/// A new layer on top (or at `index`, 0-based from the bottom, in the body).
+async fn scene_layer_add(State(app): State<App>, Path(id): Path<String>, body: Option<Json<Value>>) -> ApiResult {
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    let mut v = body.map(|b| b.0).filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+    let at = v.as_object_mut().and_then(|o| o.remove("index")).and_then(|i| i.as_u64());
+    if let Some(o) = v.as_object_mut() {
+        o.remove("id");
+    }
+    let layer: LayerConfig = merge(&LayerConfig::default(), v)?;
+    let mut cfg = c.scenes[j].clone();
+    let at = at.map_or(cfg.layers.len(), |i| (i as usize).min(cfg.layers.len()));
+    cfg.layers.insert(at, layer);
+    c.set_scene(j, cfg, true)?;
+    Ok(Json(scene_json(&c, j)))
+}
+
+fn layer_at(c: &Control, j: usize, layer: u32) -> Result<usize, ApiError> {
+    c.scenes[j]
+        .layers
+        .iter()
+        .position(|l| l.id == layer)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no layer {layer}")))
+}
+
+/// Patch one layer (by its `id`): `{"on": true}` fades it in over its rate.
+async fn scene_layer_patch(State(app): State<App>, Path((id, layer)): Path<(String, u32)>, Json(mut patch): Json<Value>) -> ApiResult {
+    let jump = take_jump(&mut patch);
+    if let Some(o) = patch.as_object_mut() {
+        o.remove("id");
+    }
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    let k = layer_at(&c, j, layer)?;
+    let mut cfg = c.scenes[j].clone();
+    cfg.layers[k] = merge(&cfg.layers[k], patch)?;
+    c.set_scene(j, cfg, !jump)?;
+    Ok(Json(scene_json(&c, j)))
+}
+
+async fn scene_layer_delete(State(app): State<App>, Path((id, layer)): Path<(String, u32)>) -> ApiResult {
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    let k = layer_at(&c, j, layer)?;
+    let mut cfg = c.scenes[j].clone();
+    cfg.layers.remove(k);
+    c.set_scene(j, cfg, true)?;
+    Ok(Json(scene_json(&c, j)))
 }
 
 async fn config(State(app): State<App>) -> Json<Value> {

@@ -9,7 +9,8 @@ clean-feed flows with `mxl-grab`:
   cut, mix (T-bar halfway), hard wipe (T-bar), auto mix to the end, DSK (linear
   key from the v210a source) on PGM but not on the clean feed, FTB, the
   programme of a second ME re-entered into ME 1, a PiP box, an input and an
-  ME added and removed at run time (receivers, senders, pictures), no missed
+  ME added and removed at run time (receivers, senders, pictures), a scene
+  (layers keyed with their alpha, its own output, on PGM, tally), no missed
   output grains, metrics, NMOS resources, config export/import.
 
     BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py [/Volumes/mxl/lmtest]
@@ -70,6 +71,10 @@ def near(a, b, tol=3):
 
 def mid(a, b):
     return tuple((x + y) / 2 for x, y in zip(a, b))
+
+
+def labels_of(node, kind):
+    return {r["label"] for r in call("GET", f"{node}/x-nmos/node/v1.3/{kind}")}
 
 
 def settle():
@@ -216,6 +221,34 @@ def main():
     check("FTB: silence", lv is not None and all(abs(v) < 1e-4 for v in lv), str(lv))
     call("POST", f"{API}/mixer/fade-to-black", {"me": 1, "on": False, "cut": True})
 
+    # Scenes (1.1): layers keyed with their alpha; every scene is an output.
+    sc = call("POST", f"{API}/scenes", {"layers": [{"source": "in-3", "key": "none"}, {"source": "key-1"}]})
+    check("scene: made", sc["id"] == "scene-1" and [l["id"] for l in sc["config"]["layers"]] == [1, 2], str(sc))
+    time.sleep(1.0)
+    senders = {s["label"]: s for s in call("GET", f"{node}/x-nmos/node/v1.3/senders")}
+    check("scene: sender VM Scene 1 Video", "VM Scene 1 Video" in senders, sorted(senders))
+    scene_flow = call("GET", f"{node}/x-nmos/connection/v1.2/single/senders/{senders['VM Scene 1 Video']['id']}/active")["transport_params"][0]["mxl_flow_id"]
+    scene = lambda *p: grab(mixer_dir, scene_flow, *p)
+    s_third, s_c = scene(third, c)
+    check("scene output: the key source's alpha over input 3", near(s_third, C[0]) and near(s_c, C[2]), f"{s_third} {s_c}")
+    call("PATCH", f"{API}/scenes/scene-1/layers/2", {"on": False, "jump": True}); settle()
+    check("scene output: layer off", near(scene(third)[0], C[2]), f"{scene(third)}")
+    call("PATCH", f"{API}/scenes/scene-1/layers/2", {"on": True, "rate_ms": 0}); settle()
+    call("POST", f"{API}/mixer/program", {"me": 1, "source": "scene-1"}); settle()
+    tally = {t["id"]: t for t in call("GET", f"{API}/tally")}
+    check("scene on PGM, its layers on air", near(pgm(third)[0], C[0]) and near(pgm(c)[0], C[2])
+          and tally["scene-1"]["program"] and tally["key-1"]["program"] and tally["in-3"]["program"], f"{pgm(third, c)}")
+    try:
+        call("DELETE", f"{API}/scenes/scene-1")
+        check("scene: on air is not taken away", False)
+    except RuntimeError as e:
+        check("scene: on air is not taken away", ": 409 " in str(e), str(e))
+    call("POST", f"{API}/mixer/program", {"me": 1, "source": "me-2"}); settle()
+    sc2 = call("POST", f"{API}/scenes", {})
+    r = call("DELETE", f"{API}/scenes/{sc2['id']}")
+    time.sleep(0.5)
+    check("scene: added and taken away", r["topology"]["scenes"] == [1] and "VM Scene 2 Video" not in labels_of(node, "senders"), str(r))
+
     # Output timing: every grain of PGM over 3 s.
     watch = subprocess.run([f"{BIN}/mxl-grab", mixer_dir, out["pgm"], "--watch", "3"], capture_output=True, text=True).stdout
     check("PGM: no missing grains in 3 s", "missing 0 " in watch, watch.strip())
@@ -284,6 +317,8 @@ def main():
     st = call("GET", f"{API}/state")
     check("restart restores state and routes", st["mes"][0]["program"] == "me-2" and near(pgm(c)[0], C[1]),
           f"{st['mes'][0]['program']} {pgm(c)}")
+    check("restart keeps the scene and its output", st["topology"]["scenes"] == [1]
+          and near(grab(mixer_dir, scene_flow, third)[0], C[0]), str(st["topology"]))
     check("restart keeps the topology (not MIXER_INPUTS)", st["topology"]["inputs"] == keep
           and "VM In 5 Video" in labels("receivers"), str(st["topology"]))
 

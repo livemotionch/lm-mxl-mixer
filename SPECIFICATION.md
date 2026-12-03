@@ -22,6 +22,7 @@ All outputs are v210 flows in the mixer's own MXL domain
 | `pvw` | `VM PVW Video` | Preview of ME 1: the preview bus source |
 | `clean` | `VM Clean Video` | Clean feed of ME 1: background and upstream keyers, no DSK, no FTB (`MIXER_CLEAN_FEED`) |
 | `me<n>-pgm`, `me<n>-pvw` | `VM ME<n> PGM Video`, … | Programme and preview of ME n ≥ 2 (`MIXER_ME_OUTPUTS`) |
+| `scene-<n>` | `VM Scene <n> Video` | Scene n (§2.3c): every scene is an output, drawn every frame |
 | `pgm-audio` | `VM PGM Audio` | Programme audio, float32 48 kHz, `MIXER_AUDIO_CHANNELS` channels (unless `MIXER_AUDIO=off`) |
 
 Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
@@ -64,7 +65,7 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 ### 1.5 Topology
 
 Which inputs, key inputs, MEs (each with its own upstream keyers and DSKs),
-SuperSources and media players the mixer has. It is
+SuperSources, media players and scenes the mixer has. It is
 part of the saved state (§3.2) and changes at run time (`PUT /topology`, §3.1):
 between two frames the engine opens and closes the readers and the output
 flows, the NMOS node registers and removes the receivers and senders, and the
@@ -72,7 +73,7 @@ sources list follows. Nothing restarts and nothing else on air moves.
 
 - Each kind is a list of the numbers it has (1.0): `{"inputs": [1, 2, 5],
   "key_inputs": [1], "mes": [{"keyers": [1, 3], "dsks": []}],
-  "super_sources": [1], "media_players": [1, 2]}` has `in-1`, `in-2`,
+  "super_sources": [1], "media_players": [1, 2], "scenes": [1]}` has `in-1`, `in-2`,
   `in-5`, ME 1's keys `me-1-key-1` and `me-1-key-3`, … Any one is taken away,
   not only the last; one added is the next number after the highest (`in-6`),
   at the end of its list. Each list is ascending, each number once (1–9999).
@@ -218,6 +219,39 @@ presets `side` (2-up), `side-crop` (2-up tall), `three` (3-up), `quad`,
 saved with the state and in the config export; a state of 0.7 or older gets
 the presets, each SuperSource in the one its boxes are in, if any.
 
+### 2.3c Scenes
+
+Scenes (1.1) are sources `scene-<n>` after the media players, labelled
+`Scene <n>`, made of layers, and each is also an output (`VM Scene <n>
+Video`, §1.2), so the multiview, an encoder or another function takes it
+without anything set up. A scene is drawn every frame (an output), after the
+SuperSources and before the MEs; any ME bus and any keyer can take it. A state
+of 1.0 has none (`"scenes": []`); `POST /scenes` adds one.
+
+A scene has a `background` (`#RRGGBB`, default black) and `layers` (at most
+32), bottom first. Each layer:
+
+- `id`: its own number in the scene, given by the mixer (a new layer: the
+  next after the highest); a reordered or changed list keeps each layer's
+  fade and move by it;
+- `source`: an input, a key input, a media player or a SuperSource (not an ME,
+  not a scene); none: nothing;
+- `on` (default true) and `opacity` (0–1, default 1);
+- `key`: `alpha` (default: the source's key plane, a still's or clip's
+  transparency, a fill + key input; a source without one is opaque; `clip`
+  lifts its start, `gain` 1–100 steepens it), `luma` (`clip`, `soft`) or
+  `none` (opaque); `invert`;
+- the box `x`, `y`, `w`, `h` (canvas fractions, default full frame), `crop`
+  (source fractions), `fit` (`letterbox`, default, or `stretch`) and an
+  outside `border` (`width` px ≤ 64, `color`);
+- `rate_ms` (0–10000, default 500): turned on or off, the layer fades over
+  it; a box or crop change moves there over it (eased). 0 cuts. `jump: true`
+  in a patch does it at once.
+
+A scene on the programme of ME 1 puts its visible layers' sources on air
+(tally). A scene on air is not taken away without `?force=true` (409). A source
+that goes (topology) is cleared from the layers showing it.
+
 ### 2.3b Media pool and media players
 
 The media pool holds pictures and clips uploaded to the mixer. It has no size
@@ -334,6 +368,15 @@ during a transition).
 | `POST /supersources/layouts` | `{id?, name, from?: ssrc-n, boxes?}` | Add a layout (`id` default `layout-<n>`; `from`: that SuperSource's boxes, it is then in the layout); answers the state with `layout`, the id |
 | `PATCH /supersources/layouts/{id}` | `{name?, boxes?}` or `{from: ssrc-n, name?}` | Rename a layout, set its boxes, or save a SuperSource's boxes into it |
 | `DELETE /supersources/layouts/{id}` | | Remove a layout |
+| `GET /scenes` | | Scenes: `[{id, config: {background, layers}, levels: [0–1 per layer], busy}]` (also `scenes` in the state) |
+| `POST /scenes` | `{background?, layers?}` or nothing | Add a scene (the next number; its output and sender with it); answers the scene |
+| `GET /scenes/{scene-n}` | | One scene |
+| `PATCH /scenes/{scene-n}` | partial settings (§2.3c); `layers` whole; `jump?` | A scene's settings; answers the scene |
+| `DELETE /scenes/{scene-n}?force=` | | Take a scene away (409 when on air) |
+| `PUT /scenes/{scene-n}/layers` | `[layer, …]` | The whole list, bottom first; a layer with an `id` keeps what it doesn't give |
+| `POST /scenes/{scene-n}/layers` | layer fields, `index?` (0-based from the bottom) | A new layer, on top by default |
+| `PATCH /scenes/{scene-n}/layers/{id}` | partial layer, `jump?` | One layer by its `id` (`{"on": false}` fades it out) |
+| `DELETE /scenes/{scene-n}/layers/{id}` | | Remove a layer |
 | `GET /media` | | `{stills: [{index, still: {name, width, height, alpha, bytes, uploaded} \| null}], clips: [{index, clip: {…} \| null}], players: [{id, config: {still}}]}` |
 | `PUT /media/stills/{n}?name=` | the picture (any content type) | Upload a still as number n (1–9999; a new one, or replacing it) (§2.3b); 422 if it isn't a picture |
 | `PATCH /media/stills/{n}` | `{name}` | Rename a still |
@@ -357,7 +400,7 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
 shutdown): the topology (§1.5), source labels and their order, per ME the buses, transition, ties, FTB time and the
-keyer settings, the SuperSources, what each media player shows, the TSL
+keyer settings, the SuperSources, the scenes, what each media player shows, the TSL
 receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.
 

@@ -187,7 +187,7 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
         )
         .map_err(err)?;
     }
-    for (key, _me, _kind, label, description) in outputs::plan(config, topology.mes.len()) {
+    for (key, _me, _kind, label, description) in outputs::plan(config, topology) {
         insert_output(&node, config, &key, label, description)?;
     }
     Ok(node)
@@ -279,7 +279,7 @@ pub fn sync(node: &Node, config: &Config, shared: &Shared, old: &Topology, new: 
             tracing::error!("NMOS: receiver {key}: {e}");
         }
     }
-    let (was, now) = (outputs::plan(config, old.mes.len()), outputs::plan(config, new.mes.len()));
+    let (was, now) = (outputs::plan(config, old), outputs::plan(config, new));
     for (key, ..) in was.iter().filter(|w| !now.iter().any(|n| n.0 == w.0)) {
         for typ in [ResourceType::Sender, ResourceType::Flow, ResourceType::Source] {
             if let Err(e) = node.erase(typ, key) {

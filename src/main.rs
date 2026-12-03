@@ -110,12 +110,13 @@ async fn run(config: Config) -> ExitCode {
     let media_dir = config.state_dir.join("media");
     let (topology, from) = topology::at_start(saved.as_ref(), &config, &media_dir);
     tracing::info!(
-        "topology from {from}: {} inputs, {} key inputs, {} ME(s), {} SuperSource(s), {} media player(s)",
+        "topology from {from}: {} inputs, {} key inputs, {} ME(s), {} SuperSource(s), {} media player(s), {} scene(s)",
         topology.inputs.len(),
         topology.key_inputs.len(),
         topology.mes.len(),
         topology.super_sources.len(),
-        topology.media_players.len()
+        topology.media_players.len(),
+        topology.scenes.len()
     );
     let mut control = Control::with_topology(&config, topology.clone());
     if let Some(saved) = &saved {
@@ -155,7 +156,7 @@ async fn run(config: Config) -> ExitCode {
         });
     }
 
-    let outputs = match Outputs::new(&api, &config, &config.output_domain_dir, topology.mes.len()) {
+    let outputs = match Outputs::new(&api, &config, &config.output_domain_dir, &topology) {
         Ok(o) => o,
         Err(e) => return abort(&config, EX_CONFIG, format!("MXL outputs: {e}")),
     };

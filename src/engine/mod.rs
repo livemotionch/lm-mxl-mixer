@@ -11,6 +11,7 @@ pub mod audio;
 pub mod inputs;
 pub mod outputs;
 pub mod scene;
+pub mod scenes;
 pub mod supersource;
 
 use std::collections::HashMap;
@@ -160,6 +161,9 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
     // SuperSources, drawn before the MEs in the frames they are used.
     let mut ss_buf: Vec<Vec<u8>> = Vec::new();
     let mut ss_mixers: Vec<Mixer10> = Vec::new();
+    // Scenes, drawn every frame after the SuperSources (each is an output).
+    let mut scene_buf: Vec<Vec<u8>> = Vec::new();
+    let mut scene_mixers: Vec<Mixer10> = Vec::new();
     let hold_max_ns = config.hold_max.as_nanos() as u64;
     let wait_ns = if config.read_offset == 0 { config.input_wait_ns } else { 0 };
     {
@@ -195,7 +199,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         let started = Instant::now();
         let now = clock.now();
         let parallel = config.parallel.unwrap_or_else(|| threading.parallel());
-        for m in mixers.iter_mut().chain(me_mixers.iter_mut()).chain(ss_mixers.iter_mut()) {
+        for m in mixers.iter_mut().chain(me_mixers.iter_mut()).chain(ss_mixers.iter_mut()).chain(scene_mixers.iter_mut()) {
             m.force_parallel = Some(parallel);
         }
 
@@ -227,7 +231,9 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             me_mixers.resize_with(mes, Mixer10::new);
             ss_buf.resize_with(t.super_sources.len(), || vec![0u8; frame_bytes]);
             ss_mixers.resize_with(t.super_sources.len(), Mixer10::new);
-            outputs.sync(&config, mes);
+            scene_buf.resize_with(t.scenes.len(), || vec![0u8; frame_bytes]);
+            scene_mixers.resize_with(t.scenes.len(), Mixer10::new);
+            outputs.sync(&config, &t);
             outputs_changed = true;
             tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());
         }
@@ -263,6 +269,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             topology_rev: frame_rev,
             mes: me_outs,
             super_sources: ss_frames,
+            scenes: scene_frames,
             players: mp_frames,
             clips,
         } = lock(&shared.control).frame_all(t_n);
@@ -278,6 +285,10 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             if outputs.has(m, OutputKind::Preview) {
                 scene::sources_of(&o.frame.preview, &o.keyers, &o.dsks, &mut needed);
             }
+        }
+        // Every scene is drawn (an output): its sources.
+        for f in &scene_frames {
+            f.sources(&mut needed);
         }
         // A SuperSource in use: its sources too.
         let mut ss_used = vec![false; ss_frames.len()];
@@ -329,12 +340,50 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             ss_mixers[j].draw(&mut ss_buf[j], width, height, &layers, Some(BLACK10), Some(&pool), interval);
         }
 
+        // Draw the scenes, each into its buffer (a source of the MEs) and its output.
+        for (j, f) in scene_frames.iter().enumerate() {
+            let Some(buf) = scene_buf.get_mut(j) else { continue };
+            let frames_ref = &frames;
+            let sources_ref = &sources;
+            let mp_ref = &mp_frames;
+            let ss_ref: &[Vec<u8>] = &ss_buf;
+            let src = move |i: usize| -> Option<Source10<'_>> {
+                match sources_ref.get(i)? {
+                    SourceKind::Input(_) | SourceKind::Key(_) => {
+                        let fr = frames_ref.get(i)?.as_ref()?;
+                        // SAFETY: the grain's reader is open for this frame.
+                        let data = unsafe { fr.grain.data() };
+                        Source10::new(data, fr.width, fr.height, fr.has_key)
+                    }
+                    SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
+                    SourceKind::SuperSource(j) => Source10::new(ss_ref.get(*j)?, width, height, false),
+                    _ => None,
+                }
+            };
+            let layers = f.layers(&src);
+            let s = scene_mixers[j].draw(buf, width, height, &layers, Some(BLACK10), Some(&pool), interval);
+            if let Some(idx) = outputs.find(j, OutputKind::Scene) {
+                let ok = outputs.list[idx].writer.write_grain(n, |p| copy_frame(p, buf)).is_ok();
+                let mut st = lock(&shared.stats);
+                if let Some(os) = st.outputs.get_mut(idx) {
+                    if ok {
+                        os.frames += 1;
+                        os.render.add(s.seconds * 1e3);
+                        os.parallel = s.parallel;
+                    } else {
+                        os.errors += 1;
+                    }
+                }
+            }
+        }
+
         // Draw the MEs, highest first.
         for m in (0..mes).rev() {
             let o = &me_outs[m];
             let (lower, higher) = me_buf.split_at_mut(m + 1);
             let higher: &[Vec<u8>] = higher;
             let ss_ref: &[Vec<u8>] = &ss_buf;
+            let scene_ref: &[Vec<u8>] = &scene_buf;
             let mp_ref = &mp_frames;
             let clips_ref = &clips;
             let clip_src = move |c: usize, i: usize| -> Option<Source10<'_>> {
@@ -356,6 +405,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                     }
                     SourceKind::SuperSource(j) => Source10::new(ss_ref.get(*j)?, width, height, false),
                     SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
+                    SourceKind::Scene(j) => Source10::new(scene_ref.get(*j)?, width, height, false),
                 }
             };
             let pgm_layers = scene::layers(&o.frame.program, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
