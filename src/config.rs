@@ -61,6 +61,10 @@ pub struct Config {
     pub threads: usize,
     /// `Some`: always (or never) draw in parallel strips
     pub parallel: Option<bool>,
+    /// The compositor (`MIXER_BACKEND`)
+    pub backend: Backend,
+    /// Which GPU (`MIXER_GPU`: an index or part of its name)
+    pub gpu: Option<String>,
     pub audio: AudioMode,
     pub audio_channels: usize,
     pub preview_publish_url: Option<String>,
@@ -74,6 +78,17 @@ pub struct Config {
     pub tsl_targets: Vec<String>,
     pub tsl_screen: u16,
     pub log_level: String,
+}
+
+/// Which compositor draws the frames (docs/gpu-backend.md §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Cpu,
+    Gpu,
+    /// The GPU when there is one (and it draws the test frame as the CPU),
+    /// else the CPU
+    Auto,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -123,6 +138,13 @@ impl Config {
             Some("on" | "true") => Some(true),
             Some("off" | "false") => Some(false),
             Some(v) => return Err(format!("MIXER_PARALLEL={v:?}: expected auto, on or off")),
+        };
+        let backend = match var("MIXER_BACKEND").as_deref() {
+            None | Some("auto") => Backend::Auto,
+            Some("cpu") => Backend::Cpu,
+            Some("gpu") if cfg!(feature = "gpu") => Backend::Gpu,
+            Some("gpu") => return Err("MIXER_BACKEND=gpu: this build has no GPU support (cargo feature gpu)".into()),
+            Some(v) => return Err(format!("MIXER_BACKEND={v:?}: expected auto, cpu or gpu")),
         };
         let audio = match var("MIXER_AUDIO").as_deref() {
             None | Some("afv") => AudioMode::Afv,
@@ -190,6 +212,8 @@ impl Config {
             hold_max: Duration::from_secs_f64(parse("MIXER_HOLD_MAX_S", 10.0)?),
             threads: ranged("MIXER_THREADS", default_threads, 1, 64)?,
             parallel,
+            backend,
+            gpu: var("MIXER_GPU"),
             audio,
             audio_channels: ranged("MIXER_AUDIO_CHANNELS", 2, 1, 64)?,
             preview_publish_url: var("PREVIEW_PUBLISH_URL"),
@@ -211,7 +235,7 @@ impl Config {
     /// The NMOS node's settings (`NMOS_*`).
     pub fn nmos_settings(&self) -> Result<mxl_nmos::Settings, String> {
         let mut s = mxl_nmos::Settings::new(self.nmos_label.clone(), self.nmos_port);
-        s.description = "CPU vision mixer (lm-mxl-mixer)".into();
+        s.description = "Vision mixer (lm-mxl-mixer)".into();
         s.service_name_prefix = "lm-mxl-mixer".into();
         s.apply_env().map_err(|e| e.to_string())?;
         if s.seed.is_none() {

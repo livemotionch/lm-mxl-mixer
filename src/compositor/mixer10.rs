@@ -16,11 +16,32 @@ use super::render10::{
     render10, Canvas10, Frame10, Keying, LayerInput10, LayerKey10, Prepared10, Source10, WipeMask,
 };
 
-/// One layer of a frame, bottom first.
+/// What a layer's source is to the plan: its size and whether it has a
+/// key. A frame in memory ([`Source10`]) or a handle a backend resolves
+/// (`super::job::JobSrc`).
+pub trait SourceInfo: Copy {
+    fn width(&self) -> usize;
+    fn height(&self) -> usize;
+    fn has_key(&self) -> bool;
+}
+
+impl SourceInfo for Source10<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn height(&self) -> usize {
+        self.height
+    }
+    fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+}
+
+/// One layer of a frame, bottom first, over a source `S`.
 #[derive(Clone)]
-pub struct Layer10<'a> {
+pub struct Layer<S> {
     /// The source's current frame; `None` with `fill`, or nothing to show
-    pub source: Option<Source10<'a>>,
+    pub source: Option<S>,
     /// Box, crop, fit, opacity and border (canvas fractions)
     pub layer: CompositionLayer,
     /// A solid colour (ARGB) over the box instead of a source
@@ -32,9 +53,12 @@ pub struct Layer10<'a> {
     pub mask: Option<WipeMask>,
 }
 
-impl<'a> Layer10<'a> {
+/// A layer over a frame in memory.
+pub type Layer10<'a> = Layer<Source10<'a>>;
+
+impl<S> Layer<S> {
     /// A source over the whole canvas.
-    pub fn full(source: Source10<'a>) -> Self {
+    pub fn full(source: S) -> Self {
         Self {
             source: Some(source),
             layer: CompositionLayer {
@@ -70,6 +94,19 @@ impl<'a> Layer10<'a> {
 
     fn has_alpha(&self) -> bool {
         !matches!(self.keying, Keying::None) || self.mask.is_some()
+    }
+
+    /// The same layer over another kind of source (`f` gives `None`: no
+    /// source).
+    pub fn map_source<T>(&self, f: impl FnOnce(&S) -> Option<T>) -> Layer<T> {
+        Layer {
+            source: self.source.as_ref().and_then(f),
+            layer: self.layer.clone(),
+            fill: self.fill,
+            clip: self.clip,
+            keying: self.keying.clone(),
+            mask: self.mask,
+        }
     }
 }
 
@@ -140,7 +177,7 @@ impl Mixer10 {
     }
 
     /// The plan for `layers` on a `width × height` canvas.
-    pub fn plan(layers: &[Layer10], width: usize, height: usize) -> Plan {
+    pub fn plan<S: SourceInfo>(layers: &[Layer<S>], width: usize, height: usize) -> Plan {
         let layout = MixerLayout {
             layers: layers
                 .iter()
@@ -160,8 +197,8 @@ impl Mixer10 {
             .iter()
             .map(|l| {
                 l.source.map(|s| SourceGeom {
-                    width: s.width as u32,
-                    height: s.height as u32,
+                    width: s.width() as u32,
+                    height: s.height() as u32,
                     par: 1.0,
                     has_alpha: l.has_alpha(),
                 })

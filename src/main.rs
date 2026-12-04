@@ -233,12 +233,18 @@ async fn run(config: Config) -> ExitCode {
 
     tally::spawn(shared.clone(), config.tsl_screen);
 
+    // The compositor: the CPU, or the GPU (MIXER_BACKEND).
+    let chosen = match engine::backend::choose(&config) {
+        Ok(c) => c,
+        Err(e) => return abort(&config, EX_CONFIG, e),
+    };
+
     let config = Arc::new(config);
     let engine_thread = {
         let (config, api, shared) = ((*config).clone(), api.clone(), shared.clone());
         std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || engine::run(config, api, shared, outputs, audio))
+            .spawn(move || engine::run(config, api, shared, outputs, audio, chosen))
             .expect("engine thread")
     };
 

@@ -1,13 +1,15 @@
 # lm-mxl-mixer
 
-A CPU-only live vision mixer for [MXL](https://github.com/dmf-mxl/mxl), the
+A live vision mixer for [MXL](https://github.com/dmf-mxl/mxl), drawn on the CPU
+or (2.3, `MIXER_BACKEND`) on a GPU through Vulkan, with the same features,
+API, state and UI and the same frames either way. MXL is the
 shared-memory media exchange of the EBU Dynamic Media Facility. It runs as an
 MXL media function next to the functions of
 [mxl-stack](https://github.com/LeeO86/mxl-stack), with the same conventions (one
 container, host network, uid 1000, the `/Volumes/mxl` tmpfs, NMOS IS-04/IS-05
 with the MXL transport, a web UI, Prometheus metrics, WebRTC previews through
 MediaMTX, TSL tally), and is a drop-in alternative to
-[FlowXer](https://github.com/firesh0ot/FlowXer) on hosts without an NVIDIA GPU.
+[FlowXer](https://github.com/firesh0ot/FlowXer), with or without a GPU.
 
 It mixes at 10 bits straight in v210 (see [How it works](#how-it-works)).
 
@@ -157,6 +159,8 @@ The mixer's:
 | `TSL_SCREEN` | `0` | TSL screen index |
 | `MIXER_DECIMATE` | on | `0`: strong downscales (7.5:1 and more) read every row (comparisons) |
 | `MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
+| `MIXER_BACKEND` | `auto` | The compositor: `cpu`, `gpu` (exit 78 without a usable GPU) or `auto` (the GPU when there is one and it draws the start-up test frame as the CPU does, else the CPU). See [docs/gpu-backend.md](docs/gpu-backend.md) |
+| `MIXER_GPU` | the first hardware GPU | Which GPU: an index or part of its name |
 
 ¹ Only the first start's topology (no `state.json` yet). After that the
 topology is part of the saved state and changes at run time
@@ -206,7 +210,8 @@ time), `lm_mixer_frame_seconds` (histogram, all outputs of a frame),
 `lm_mixer_parallel{output}`, `lm_mixer_threads`,
 `lm_mixer_input_frames_{late,held,missed}_total{input}`, `lm_mixer_input_ok`,
 `lm_mixer_tally{source}`, `lm_mixer_audio_*`, `lm_mixer_preview_*`,
-`lm_mixer_nmos_registered`.
+`lm_mixer_nmos_registered`, `lm_mixer_backend{backend}` (`cpu` or `gpu`),
+`lm_mixer_backend_fallbacks_total` (the GPU failed, the CPU took over).
 
 ## How it works
 
@@ -250,6 +255,31 @@ lists per progress, wipe patterns, audio weights) and the ME state machine
 (ramps over whole frames, auto, T-bar, cut, FTB, keyer fades, tied keyers,
 DSKs, clean feed, tally).
 
+### Two compositors: CPU and GPU
+
+Everything above the pixels is shared; each output frame is one frame job
+(every drawing of the frame, layers naming their sources) that a compositor
+draws (`src/compositor/job.rs`): the CPU's (`src/compositor/cpu.rs`, the
+renderer above) or, with `MIXER_BACKEND=gpu|auto`, the GPU's
+(`src/gpu/`, cargo feature `gpu`, in the image): Vulkan compute through
+`ash`, the kernels in WGSL (`src/gpu/compose.wgsl`, compiled by naga at
+start). The GPU uses the CPU's plan and filter tables and its integer
+arithmetic per v210 word, so it draws the same frames: the parity tests
+(`src/gpu/tests.rs`) find 0 of 532 800 samples off on an RTX 4000 Ada and on
+lavapipe. At start the GPU draws a test frame that must match the CPU's; a
+GPU that fails later hands over to the CPU between frames.
+
+In a container the GPU needs the NVIDIA Container Toolkit with
+`NVIDIA_DRIVER_CAPABILITIES` including `graphics` (the Vulkan driver); the
+image has the libraries that driver needs.
+
+Where it pays: the drawing itself takes 1.8 ms on the GPU for a frame that
+costs the CPU ~30 ms of one core (1080p, 16 inputs, 7 outputs); the rest is
+moving frames over PCIe and in and out of MXL's memory, which bounds it on a
+host like lm-ob1-io1 (PCIe 4.0 x8, a fast CPU) to ~20 ms a frame against
+the CPU's 8 ms on 4 threads. Measurements and what comes next:
+[docs/gpu-backend.md](docs/gpu-backend.md).
+
 ### 10 bits: native v210 kernels
 
 Cuts, mixes, fills and hard wipes run on the v210 words without unpacking them;
@@ -285,6 +315,9 @@ Per-scene costs on one thread are in [docs/v210.md](docs/v210.md).
 ```bash
 cargo test --release                       # unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL, IS-07 tally, premultiplied keys; tests/is07.rs
 cargo run --release --example bench10      # renderer benchmarks (scenes, grids of 4/8/16 sources, preview mosaic)
+cargo run --release --example bench_frame  # a whole frame of a realistic show, stage by stage (1080p, 2160p)
+MIXER_GPU_TEST=require cargo test --release --features gpu gpu::   # the GPU against the CPU (a GPU, or lavapipe)
+cargo run --release --features gpu --example bench_job -- 100 1080 gpu   # the same show end to end on the GPU
 BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mxl/e2e
 ```
 
@@ -315,6 +348,7 @@ BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mx
 ```bash
 scripts/build-mxl.sh /opt/mxl            # libmxl at the platform pin (vcpkg; needs sudo for /opt)
 cargo build --release                    # needs libclang (bindgen) and git (the mxl and mxl-nmos crates)
+cargo build --release --features gpu     # with the GPU compositor (Vulkan loaded at run time)
 LD_LIBRARY_PATH=/opt/mxl/lib target/release/lm-mxl-mixer
 ```
 

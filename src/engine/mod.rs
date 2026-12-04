@@ -8,6 +8,7 @@
 //! frame). A frame that can't be drawn in time is skipped, never waited for.
 
 pub mod audio;
+pub mod backend;
 pub mod inputs;
 pub mod outputs;
 pub mod scene;
@@ -22,11 +23,9 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::control::{Control, SourceKind};
+use crate::compositor::job::{Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target};
 use crate::compositor::kernels10::BLACK10;
-use crate::compositor::mixer10::Mixer10;
-use crate::compositor::pool::StripPool;
 use crate::compositor::render10::Source10;
-use crate::compositor::v210;
 use crate::mxlio::{self, Api, Clock};
 use inputs::{InputCounters, InputFrame, InputState, Instances, Route, VideoInput};
 use outputs::{OutputKind, Outputs};
@@ -98,6 +97,12 @@ pub struct EngineStats {
     pub frame: Histogram,
     pub threads: usize,
     pub simd: &'static str,
+    /// The compositor drawing the frames: `cpu` or `gpu`
+    pub backend: &'static str,
+    /// The GPU and its driver, when the GPU draws
+    pub adapter: Option<String>,
+    /// Times the GPU failed and the CPU took over
+    pub backend_fallbacks: u64,
     pub inputs: Vec<InputStatus>,
     pub outputs: Vec<OutputStatus>,
     pub index: u64,
@@ -142,14 +147,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Run the engine on this thread until `shared.stop`.
-pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, mut audio: Option<audio::AudioPath>) {
+pub fn run(
+    config: Config,
+    api: Api,
+    shared: Arc<Shared>,
+    mut outputs: Outputs,
+    mut audio: Option<audio::AudioPath>,
+    chosen: backend::Chosen,
+) {
     let clock = Clock::new(api.clone());
     let f = config.format;
     let rate = mxlio::rational(f.rate_n, f.rate_d);
     let (width, height) = (f.width as usize, f.height as usize);
-    let frame_bytes = v210::frame_bytes(width, height, false);
     let interval = config.interval();
-    let pool = StripPool::new(config.threads);
+    let mut compositor = chosen.compositor;
     // Sized by the topology; made again when it changes (between frames).
     let mut topology_rev = 0u64;
     let mut outputs_changed = true;
@@ -157,14 +168,9 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
     let mut inputs: Vec<VideoInput> = Vec::new();
     let mut instances = Instances::default();
     let mut mes = 0usize;
-    // Programmes of MEs 2.. (re-entry and their outputs).
-    let mut me_buf: Vec<Vec<u8>> = Vec::new();
-    let mut mixers: Vec<Mixer10> = Vec::new();
-    let mut me_mixers: Vec<Mixer10> = Vec::new();
     // Scenes, drawn every frame before the MEs (each is an output), a scene
     // in another first.
-    let mut scene_buf: Vec<Vec<u8>> = Vec::new();
-    let mut scene_mixers: Vec<Mixer10> = Vec::new();
+    let mut n_scenes = 0usize;
     let hold_max_ns = config.hold_max.as_nanos() as u64;
     let wait_ns = if config.read_offset == 0 { config.input_wait_ns } else { 0 };
     {
@@ -173,12 +179,13 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         st.format = f.name();
         st.threads = config.threads;
         st.simd = crate::compositor::kernels::simd_level();
+        st.backend = compositor.name();
+        st.adapter = chosen.adapter;
     }
     // One decision for the whole frame (on the time of
     // all drawings together): one thread while that takes under 70% of the
     // frame interval, parallel strips only to keep up.
     let mut threading = crate::compositor::mixer10::Threading::default();
-    let drawings = 1.0;
     let mut n = clock.index_now(&rate) + 1;
     tracing::info!(
         "engine: {} on {} threads ({})",
@@ -200,9 +207,6 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         let started = Instant::now();
         let now = clock.now();
         let parallel = config.parallel.unwrap_or_else(|| threading.parallel());
-        for m in mixers.iter_mut().chain(me_mixers.iter_mut()).chain(scene_mixers.iter_mut()) {
-            m.force_parallel = Some(parallel);
-        }
 
         // A new topology: inputs, MEs, scenes and outputs follow.
         let rev = lock(&shared.control).topology_rev;
@@ -225,13 +229,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                 .collect();
             drop(old);
             mes = t.mes.len();
-            me_buf.resize_with(mes, || vec![0u8; frame_bytes]);
-            if let Some(b) = me_buf.first_mut() {
-                *b = Vec::new();
-            }
-            me_mixers.resize_with(mes, Mixer10::new);
-            scene_buf.resize_with(t.scenes.len(), || vec![0u8; frame_bytes]);
-            scene_mixers.resize_with(t.scenes.len(), Mixer10::new);
+            n_scenes = t.scenes.len();
             outputs.sync(&config, &t);
             outputs_changed = true;
             tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());
@@ -240,7 +238,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         // Outputs opened (a new ME's) or closed: their mixers and counters.
         if outputs.take_opened() || outputs_changed {
             outputs_changed = false;
-            mixers = (0..outputs.list.len()).map(|_| Mixer10::new()).collect();
+            compositor.outputs_changed();
             let mut st = lock(&shared.stats);
             let mut kept: HashMap<String, OutputStatus> = st.outputs.drain(..).map(|o| (o.key.clone(), o)).collect();
             st.outputs = outputs
@@ -308,176 +306,148 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             })
             .collect();
 
-        // Draw the scenes, each into its buffer (a source of the MEs and of
-        // the scenes drawn after it) and its output.
-        for &j in &scene_order {
-            let Some(f) = scene_frames.get(j) else { continue };
-            let Some(mut buf) = scene_buf.get_mut(j).map(std::mem::take) else { continue };
-            let frames_ref = &frames;
-            let sources_ref = &sources;
-            let stills_ref = &stills;
-            let mp_ref = &mp_frames;
-            let scene_ref: &[Vec<u8>] = &scene_buf;
-            let src = move |i: usize| -> Option<Source10<'_>> {
-                let Some(kind) = sources_ref.get(i) else {
+        // The frame's drawings: the scenes (each also an output), the MEs
+        // highest first (ME 2 and up into their frames: re-entry), ME 1's
+        // clean feed, its programme over it, the previews.
+        let host = EngineSources {
+            frames: &frames,
+            stills: &stills,
+            players: &mp_frames,
+            clips: &clips,
+            width,
+            height,
+        };
+        let job = {
+            let host_src = |at: SrcRef| host.source(at).map(|s| JobSrc::of(at, &s));
+            // What source `i` is to a drawing of scene `scene` or ME `me`.
+            let info = |i: usize, scene: Option<usize>, me: Option<usize>| -> Option<JobSrc> {
+                let Some(kind) = sources.get(i) else {
                     // A still of the media pool, straight (past the sources).
-                    return Source10::new(&stills_ref.get(i - sources_ref.len())?.as_ref()?.frame, width, height, true);
+                    return host_src(SrcRef::Still(i - sources.len()));
                 };
                 match kind {
-                    SourceKind::Input(_) => {
-                        let fr = frames_ref.get(i)?.as_ref()?;
-                        // SAFETY: the grain's reader is open for this frame.
-                        let data = unsafe { fr.grain.data() };
-                        Source10::new(data, fr.width, fr.height, fr.has_key).map(|s| s.with_premultiplied(fr.premultiplied))
+                    SourceKind::Input(_) => host_src(SrcRef::Input(i)),
+                    SourceKind::MediaPlayer(j) => host_src(SrcRef::Player(*j)),
+                    // A scene: drawn before (not itself).
+                    SourceKind::Scene(k) => {
+                        (*k < n_scenes && scene != Some(*k)).then(|| JobSrc::drawn(SrcRef::Scene(*k), width, height))
                     }
-                    SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
-                    // A scene drawn before (itself is taken out: nothing).
-                    SourceKind::Scene(k) => Source10::new(scene_ref.get(*k)?, width, height, false),
-                    _ => None,
+                    // An ME after this one (re-entry); a scene shows none.
+                    SourceKind::Me(j) => me
+                        .filter(|m| *j > *m && *j < mes)
+                        .map(|_| JobSrc::drawn(SrcRef::Me(*j), width, height)),
                 }
             };
-            let layers = f.layers(&src);
-            let s = scene_mixers[j].draw(&mut buf, width, height, &layers, Some(BLACK10), Some(&pool), interval);
-            drop(layers);
-            if let Some(idx) = outputs.find(j, OutputKind::Scene) {
-                let ok = outputs.list[idx].writer.write_grain(n, |p| copy_frame(p, &buf)).is_ok();
-                let mut st = lock(&shared.stats);
-                if let Some(os) = st.outputs.get_mut(idx) {
-                    if ok {
-                        os.frames += 1;
-                        os.render.add(s.seconds * 1e3);
-                        os.parallel = s.parallel;
-                    } else {
-                        os.errors += 1;
-                    }
-                }
-            }
-            scene_buf[j] = buf;
-        }
-
-        // Draw the MEs, highest first.
-        for m in (0..mes).rev() {
-            let o = &me_outs[m];
-            let (lower, higher) = me_buf.split_at_mut(m + 1);
-            let higher: &[Vec<u8>] = higher;
-            let scene_ref: &[Vec<u8>] = &scene_buf;
-            let mp_ref = &mp_frames;
-            let clips_ref = &clips;
-            let clip_src = move |c: usize, i: usize| -> Option<Source10<'_>> {
-                Source10::new(clips_ref.get(c)?.as_ref()?.frames.frame(i)?, width, height, true)
-            };
-            let frames_ref = &frames;
-            let sources_ref = &sources;
-            let stills_ref = &stills;
-            let src = move |i: usize| -> Option<Source10<'_>> {
-                let Some(kind) = sources_ref.get(i) else {
-                    // A still of the media pool, straight (past the sources).
-                    return Source10::new(&stills_ref.get(i - sources_ref.len())?.as_ref()?.frame, width, height, true);
-                };
-                match kind {
-                    SourceKind::Input(_) => {
-                        let fr = frames_ref.get(i)?.as_ref()?;
-                        // SAFETY: the grain's reader is open for this frame.
-                        let data = unsafe { fr.grain.data() };
-                        Source10::new(data, fr.width, fr.height, fr.has_key).map(|s| s.with_premultiplied(fr.premultiplied))
-                    }
-                    SourceKind::Me(j) => {
-                        let buf = higher.get(j.checked_sub(m + 1)?)?;
-                        Source10::new(buf, width, height, false)
-                    }
-                    SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
-                    SourceKind::Scene(j) => Source10::new(scene_ref.get(*j)?, width, height, false),
-                }
-            };
-            let pgm_layers = scene::layers(&o.frame.program, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
-            let budget = interval / drawings;
-            let mut out_stats: Vec<(usize, f64, bool, bool)> = Vec::new();
-            if m > 0 {
-                // An ME's programme: into its buffer (re-entry), then its output.
-                let buf = &mut lower[m];
-                let s = me_mixers[m].draw(buf, width, height, &pgm_layers, Some(BLACK10), Some(&pool), budget);
-                if let Some(idx) = outputs.find(m, OutputKind::Program) {
-                    let ok = outputs.list[idx].writer.write_grain(n, |p| copy_frame(p, buf)).is_ok();
-                    out_stats.push((idx, s.seconds, s.parallel, ok));
-                }
-            } else {
-                // ME 1: programme and clean feed straight into the grains.
-                // The programme is the clean feed plus DSKs and FTB on top:
-                // the clean feed is drawn first, and the programme is a copy
-                // of it with only those layers drawn over it.
-                let clean_idx = outputs.find(0, OutputKind::Clean);
-                let pgm_idx = outputs.find(0, OutputKind::Program);
-                let prog = &o.frame.program;
-                let clean = &o.frame.clean;
-                let on_top = clean_idx.is_some() && prog.len() >= clean.len() && prog[..clean.len()] == clean[..];
-                let mut clean_grain: Option<(*const u8, usize)> = None;
-                if let Some(ci) = clean_idx {
-                    let layers = scene::layers(clean, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
-                    let mixer = &mut mixers[ci];
-                    let r = outputs.list[ci].writer.write_grain(n, |c| {
-                        let s = mixer.draw(c, width, height, &layers, Some(BLACK10), Some(&pool), budget);
-                        clean_grain = Some((c.as_ptr(), c.len()));
-                        s
-                    });
-                    match r {
-                        Ok(s) => out_stats.push((ci, s.seconds, s.parallel, true)),
-                        Err(_) => out_stats.push((ci, 0.0, false, false)),
-                    }
-                }
-                if let Some(pi) = pgm_idx {
-                    let mixer = &mut mixers[pi];
-                    let r = outputs.list[pi].writer.write_grain(n, |p| {
-                        let s = match clean_grain.filter(|_| on_top) {
-                            Some((ptr, len)) => {
-                                let t = Instant::now();
-                                // SAFETY: the clean grain was just committed to
-                                // our own ring; it is overwritten a history later.
-                                copy_frame(p, unsafe { std::slice::from_raw_parts(ptr, len) });
-                                let top = scene::layers(&prog[clean.len()..], &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
-                                let mut s = mixer.draw(p, width, height, &top, None, Some(&pool), budget);
-                                s.seconds = t.elapsed().as_secs_f64();
-                                s
-                            }
-                            None => mixer.draw(p, width, height, &pgm_layers, Some(BLACK10), Some(&pool), budget),
-                        };
-                        if let Some(tap) = lock(&shared.preview).as_mut() {
-                            tap.offer_program(p);
-                        }
-                        s
-                    });
-                    match r {
-                        Ok(s) => out_stats.push((pi, s.seconds, s.parallel, true)),
-                        Err(e) => {
-                            tracing::warn!("PGM grain {n}: {e}");
-                            out_stats.push((pi, 0.0, false, false));
-                        }
-                    }
-                }
-            }
-            if let Some(vi) = outputs.find(m, OutputKind::Preview) {
-                let pvw_layers = scene::layers(&o.frame.preview, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height);
-                let mixer = &mut mixers[vi];
-                let r = outputs.list[vi].writer.write_grain(n, |p| {
-                    let s = mixer.draw(p, width, height, &pvw_layers, Some(BLACK10), Some(&pool), budget);
-                    if m == 0 {
-                        if let Some(tap) = lock(&shared.preview).as_mut() {
-                            tap.offer_preview(p);
-                        }
-                    }
-                    s
+            let clip_src = |c: usize, i: usize| host_src(SrcRef::Clip { clip: c, frame: i });
+            let mut drawings = Vec::new();
+            for &j in &scene_order {
+                let Some(f) = scene_frames.get(j) else { continue };
+                drawings.push(Drawing {
+                    target: Target::Scene(j),
+                    output: outputs.find(j, OutputKind::Scene),
+                    background: Some(BLACK10),
+                    layers: f.layers(&|i| info(i, Some(j), None)),
+                    over: None,
                 });
-                match r {
-                    Ok(s) => out_stats.push((vi, s.seconds, s.parallel, true)),
-                    Err(_) => out_stats.push((vi, 0.0, false, false)),
+            }
+            for m in (0..mes).rev() {
+                let o = &me_outs[m];
+                let src = |i: usize| info(i, None, Some(m));
+                let layers = |scene: &[crate::vision::transition::SceneLayer]| {
+                    scene::layers(scene, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height)
+                };
+                if m > 0 {
+                    // An ME's programme: its frame (re-entry), its output.
+                    drawings.push(Drawing {
+                        target: Target::Me(m),
+                        output: outputs.find(m, OutputKind::Program),
+                        background: Some(BLACK10),
+                        layers: layers(&o.frame.program),
+                        over: None,
+                    });
+                } else {
+                    // ME 1: programme and clean feed straight into the
+                    // grains. The programme is the clean feed plus DSKs and
+                    // FTB on top: the clean feed is drawn first, and the
+                    // programme is a copy of it with only those layers drawn
+                    // over it.
+                    let clean_idx = outputs.find(0, OutputKind::Clean);
+                    let prog = &o.frame.program;
+                    let clean = &o.frame.clean;
+                    if let Some(ci) = clean_idx {
+                        drawings.push(Drawing {
+                            target: Target::Output(ci),
+                            output: None,
+                            background: Some(BLACK10),
+                            layers: layers(clean),
+                            over: None,
+                        });
+                    }
+                    if let Some(pi) = outputs.find(0, OutputKind::Program) {
+                        let on_top = prog.len() >= clean.len() && prog[..clean.len()] == clean[..];
+                        drawings.push(Drawing {
+                            target: Target::Output(pi),
+                            output: None,
+                            background: Some(BLACK10),
+                            layers: layers(prog),
+                            over: clean_idx
+                                .filter(|_| on_top)
+                                .map(|ci| (Target::Output(ci), layers(&prog[clean.len()..]))),
+                        });
+                    }
+                }
+                if let Some(vi) = outputs.find(m, OutputKind::Preview) {
+                    drawings.push(Drawing {
+                        target: Target::Output(vi),
+                        output: None,
+                        background: Some(BLACK10),
+                        layers: layers(&o.frame.preview),
+                        over: None,
+                    });
                 }
             }
+            FrameJob {
+                index: n,
+                width,
+                height,
+                interval,
+                parallel,
+                drawings,
+            }
+        };
+        let pgm = outputs.find(0, OutputKind::Program);
+        let pvw = outputs.find(0, OutputKind::Preview);
+        let drawn = compositor.render(
+            &job,
+            &host,
+            &mut EngineSink {
+                outputs: &mut outputs,
+                n,
+                preview: &shared.preview,
+                pgm,
+                pvw,
+            },
+        );
+        drop(job);
+        if compositor.failed() {
+            // The GPU can't draw: the CPU does from the next frame on (a
+            // restart tries the GPU again).
+            tracing::error!("engine: the GPU failed, drawing on the CPU from now on");
+            compositor = backend::Chosen::cpu(&config).compositor;
+            outputs_changed = true;
             let mut st = lock(&shared.stats);
-            for (idx, secs, par, ok) in out_stats {
-                let os = &mut st.outputs[idx];
-                if ok {
+            st.backend = compositor.name();
+            st.adapter = None;
+            st.backend_fallbacks += 1;
+        }
+        {
+            let mut st = lock(&shared.stats);
+            for d in drawn {
+                let Some(os) = st.outputs.get_mut(d.output) else { continue };
+                if d.ok {
                     os.frames += 1;
-                    os.render.add(secs * 1e3);
-                    os.parallel = par;
+                    os.render.add(d.seconds * 1e3);
+                    os.parallel = d.parallel;
                 } else {
                     os.errors += 1;
                 }
@@ -544,8 +514,84 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
     tracing::info!("engine stopped");
 }
 
-fn copy_frame(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    dst[..n].copy_from_slice(&src[..n]);
+/// The engine's host sources of a frame: the inputs' grains (read in
+/// place), the media pool's stills and clips, the media players.
+struct EngineSources<'a> {
+    frames: &'a [Option<InputFrame>],
+    stills: &'a [Option<crate::media::StillRef>],
+    players: &'a [Option<crate::media::StillRef>],
+    clips: &'a [Option<crate::clips::ClipRef>],
+    width: usize,
+    height: usize,
+}
+
+impl Sources for EngineSources<'_> {
+    fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
+        let (w, h) = (self.width, self.height);
+        match at {
+            SrcRef::Input(i) => {
+                let fr = self.frames.get(i)?.as_ref()?;
+                // SAFETY: the grain's reader is open for this frame.
+                let data = unsafe { fr.grain.data() };
+                Source10::new(data, fr.width, fr.height, fr.has_key).map(|s| s.with_premultiplied(fr.premultiplied))
+            }
+            SrcRef::Still(j) => Source10::new(&self.stills.get(j)?.as_ref()?.frame, w, h, true),
+            SrcRef::Player(j) => Source10::new(&self.players.get(j)?.as_ref()?.frame, w, h, true),
+            SrcRef::Clip { clip, frame } => Source10::new(self.clips.get(clip)?.as_ref()?.frames.frame(frame)?, w, h, true),
+            SrcRef::Scene(_) | SrcRef::Me(_) => None,
+        }
+    }
+
+    fn mapped(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        match at {
+            SrcRef::Input(i) => Some(self.frames.get(i)?.as_ref()?.mapped.clone()),
+            _ => None,
+        }
+    }
+
+    fn owner(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(match at {
+            SrcRef::Still(j) => self.stills.get(j)?.clone()?,
+            SrcRef::Player(j) => self.players.get(j)?.clone()?,
+            SrcRef::Clip { clip, .. } => self.clips.get(clip)?.clone()?,
+            _ => return None,
+        })
+    }
+}
+
+/// The output grains of frame `n`; ME 1's PGM and PVW also feed the
+/// preview tap.
+struct EngineSink<'a> {
+    outputs: &'a mut Outputs,
+    n: u64,
+    preview: &'a Mutex<Option<crate::preview::Tap>>,
+    pgm: Option<usize>,
+    pvw: Option<usize>,
+}
+
+impl OutputSink for EngineSink<'_> {
+    fn write(&mut self, output: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
+        let (pgm, pvw, preview, n) = (self.pgm, self.pvw, self.preview, self.n);
+        let o = self.outputs.list.get_mut(output).ok_or("no such output")?;
+        o.writer
+            .write_grain(n, |p| {
+                f(p);
+                if Some(output) == pgm {
+                    if let Some(tap) = lock(preview).as_mut() {
+                        tap.offer_program(p);
+                    }
+                } else if Some(output) == pvw {
+                    if let Some(tap) = lock(preview).as_mut() {
+                        tap.offer_preview(p);
+                    }
+                }
+            })
+            .map_err(|e| {
+                if Some(output) == pgm {
+                    tracing::warn!("PGM grain {n}: {e}");
+                }
+                e.to_string()
+            })
+    }
 }
 

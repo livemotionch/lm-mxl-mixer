@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# lm-mxl-mixer: CPU vision mixer for MXL.
+# lm-mxl-mixer: vision mixer for MXL, drawn on the CPU or a GPU (docs/gpu-backend.md).
 #   docker build -f docker/Dockerfile -t lm-mxl-mixer:dev .
 # MXL pin: dmf-mxl/mxl release/v1.1 218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7, fabrics off
 # (the mxl-stack functions' pin).
@@ -24,15 +24,18 @@ COPY src ./src
 COPY web ./web
 COPY examples ./examples
 RUN --mount=type=cache,target=/opt/cargo/registry --mount=type=cache,target=/opt/cargo/git \
-    cargo build --release --locked --bins \
+    cargo build --release --locked --features gpu --bins \
     && install -m 0755 target/release/lm-mxl-mixer target/release/mxl-pattern target/release/mxl-grab /usr/local/bin/
 
 FROM ubuntu:24.04 AS runtime
 ARG MXL_REF=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
 ARG VERSION=dev
-# ffmpeg (x264) encodes the browser preview.
+# ffmpeg (x264) encodes the browser preview. The GPU compositor (MIXER_BACKEND)
+# loads Vulkan at run time: the loader, and what NVIDIA's driver (mounted by
+# the NVIDIA Container Toolkit with the capability graphics) needs, X11/Xext
+# and glvnd's EGL. No Mesa: a mixer must not take a software device for a GPU.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates libstdc++6 ffmpeg \
+        ca-certificates libstdc++6 ffmpeg libvulkan1 libx11-6 libxext6 libegl1 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /config && chown 1000:1000 /config
 COPY --from=mxl /opt/mxl/lib/libmxl.so* /usr/local/lib/
@@ -44,7 +47,7 @@ ENV MIXER_STATE_DIR=/config
 # Web/API/metrics, NMOS.
 EXPOSE 8180 3332
 LABEL org.opencontainers.image.title="lm-mxl-mixer" \
-      org.opencontainers.image.description="CPU vision mixer for MXL (Livemotion)" \
+      org.opencontainers.image.description="Vision mixer for MXL, CPU or GPU (Livemotion)" \
       org.opencontainers.image.version="${VERSION}" \
       io.dmf.mxl.revision="${MXL_REF}"
 ENTRYPOINT ["/usr/local/bin/lm-mxl-mixer"]

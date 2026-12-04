@@ -1,12 +1,12 @@
 //! Keyer settings and the step from an ME's scene ([`SceneLayer`]s) to
-//! the compositor's layers ([`Layer10`]) for one output frame.
+//! the compositor's layers ([`Layer`]) for one output frame.
 
 use serde::{Deserialize, Serialize};
 
 use crate::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit, PixelRect};
 use crate::compositor::kernels10::KeyShape;
-use crate::compositor::mixer10::Layer10;
-use crate::compositor::render10::{Keying, Source10};
+use crate::compositor::mixer10::{Layer, SourceInfo};
+use crate::compositor::render10::Keying;
 use crate::vision::transition::SceneLayer;
 
 /// How a keyer cuts its source out.
@@ -138,7 +138,7 @@ impl KeyerConfig {
     }
 
     /// The keyer's layer at `alpha`, over `source`'s current frame.
-    pub fn layer<'a>(&self, source: Source10<'a>, alpha: f64, upstream: bool) -> Layer10<'a> {
+    pub fn layer<S: SourceInfo>(&self, source: S, alpha: f64, upstream: bool) -> Layer<S> {
         let boxed = upstream && (self.mode == KeyMode::Pip || self.dme.enabled);
         let mut layer = CompositionLayer {
             fit: LayerFit::Stretch,
@@ -165,30 +165,31 @@ impl KeyerConfig {
                 };
             }
         }
-        Layer10 {
+        Layer {
             source: Some(source),
             layer,
             fill: None,
             clip: None,
-            keying: self.keying(source.key.is_some()),
+            keying: self.keying(source.has_key()),
             mask: None,
         }
     }
 }
 
 /// The frame of each source this output frame (by source index).
-pub type Frames<'a> = dyn Fn(usize) -> Option<Source10<'a>> + 'a;
+pub type Frames<'a, S> = dyn Fn(usize) -> Option<S> + 'a;
 
 /// A frame of a clip of the media pool (clip, frame; 0-based).
-pub type Clips<'a> = dyn Fn(usize, usize) -> Option<Source10<'a>> + 'a;
+pub type Clips<'a, S> = dyn Fn(usize, usize) -> Option<S> + 'a;
 
 /// A clip's frame as a layer: full frame, keyed with its alpha.
-pub fn clip_layer(src: Source10<'_>) -> Layer10<'_> {
-    let keying = match src.key {
-        Some(_) => Keying::Linear(KeyShape::linear(0.0, 1.0, false)),
-        None => Keying::None,
+pub fn clip_layer<S: SourceInfo>(src: S) -> Layer<S> {
+    let keying = if src.has_key() {
+        Keying::Linear(KeyShape::linear(0.0, 1.0, false))
+    } else {
+        Keying::None
     };
-    Layer10 {
+    Layer {
         source: Some(src),
         layer: CompositionLayer {
             fit: LayerFit::Stretch,
@@ -204,15 +205,15 @@ pub fn clip_layer(src: Source10<'_>) -> Layer10<'_> {
 
 /// Compositor layers for a scene. `keyers`/`dsks`: the ME's keyer settings
 /// and each one's source index.
-pub fn layers<'a>(
+pub fn layers<S: SourceInfo>(
     scene: &[SceneLayer],
-    frames: &Frames<'a>,
-    clips: &Clips<'a>,
+    frames: &Frames<'_, S>,
+    clips: &Clips<'_, S>,
     keyers: &[(KeyerConfig, Option<usize>)],
     dsks: &[(KeyerConfig, Option<usize>)],
     width: u32,
     height: u32,
-) -> Vec<Layer10<'a>> {
+) -> Vec<Layer<S>> {
     let mut out = Vec::with_capacity(scene.len());
     for l in scene {
         match l {
@@ -239,7 +240,7 @@ pub fn layers<'a>(
                     width: ((c.x + c.w) * width as f64).round() as i32 - (c.x * width as f64).round() as i32,
                     height: ((c.y + c.h) * height as f64).round() as i32 - (c.y * height as f64).round() as i32,
                 });
-                out.push(Layer10 {
+                out.push(Layer {
                     source: Some(src),
                     layer,
                     fill: None,
@@ -248,7 +249,7 @@ pub fn layers<'a>(
                     mask: *mask,
                 });
             }
-            SceneLayer::Fill { argb, alpha } => out.push(Layer10::color(*argb, *alpha)),
+            SceneLayer::Fill { argb, alpha } => out.push(Layer::color(*argb, *alpha)),
             SceneLayer::Clip { clip, frame } => {
                 if let Some(src) = clips(*clip, *frame) {
                     out.push(clip_layer(src));
