@@ -161,6 +161,8 @@ The mixer's:
 | `MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
 | `MIXER_BACKEND` | `auto` | The compositor: `cpu`, `gpu` (exit 78 without a usable GPU) or `auto` (the GPU when there is one and it draws the start-up test frame as the CPU does, else the CPU). See [docs/gpu-backend.md](docs/gpu-backend.md) |
 | `MIXER_GPU` | the first hardware GPU | Which GPU: an index or part of its name |
+| `MIXER_GPU_IMPORT` | `1` | `0`: grains copied to and from the GPU instead of imported (comparisons) |
+| `MIXER_GPU_OVERLAP` | `1` | `0`: uploads, drawing and downloads on one queue instead of overlapping (comparisons) |
 
 ¹ Only the first start's topology (no `state.json` yet). After that the
 topology is part of the saved state and changes at run time
@@ -274,10 +276,12 @@ In a container the GPU needs the NVIDIA Container Toolkit with
 image has the libraries that driver needs.
 
 Where it pays: the drawing itself takes 1.8 ms on the GPU for a frame that
-costs the CPU ~30 ms of one core (1080p, 16 inputs, 7 outputs); the rest is
-moving frames over PCIe and in and out of MXL's memory, which bounds it on a
-host like lm-ob1-io1 (PCIe 4.0 x8, a fast CPU) to ~20 ms a frame against
-the CPU's 8 ms on 4 threads. Measurements and what comes next:
+costs the CPU ~30 ms of one core (1080p, 16 inputs, 7 outputs). The GPU
+reads the input grains and writes the output grains in MXL's memory itself
+(2.4: no CPU copies), uploads and downloads on copy engines while it draws:
+10.8 ms a frame on lm-ob1-io1 (PCIe 4.0 x8), ~1 ms of it CPU, against the
+CPU backend's 7.9 ms on 4 threads (~2 cores). The PCIe link bounds it:
+at 2160p the uploads alone outlast the frame interval on x8. Measurements:
 [docs/gpu-backend.md](docs/gpu-backend.md).
 
 ### 10 bits: native v210 kernels

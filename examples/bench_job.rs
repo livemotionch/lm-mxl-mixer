@@ -299,7 +299,7 @@ fn main() {
         if gpu.is_some() {
             let t = times;
             println!(
-                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU: upload {:.2}, draw {:.2}, download {:.2} (submit to fence {:.2})",
+                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU done at: uploads {:.2}, drawing {:.2}, downloads {:.2} (submit to the end {:.2})",
                 t[0], t[1], t[6], t[2], t[3], t[4], t[5]
             );
         }

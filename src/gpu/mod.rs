@@ -29,7 +29,7 @@ use crate::compositor::pool::StripPool;
 use crate::compositor::render10::{decimate, identity_shape, Keying, LayerKey10, Prepared10, WipePattern};
 use crate::compositor::scale10::{hbox_mul, HTab};
 use crate::compositor::v210;
-use vk::{Buf, Kind, Vk};
+use vk::{Buf, Kind, Vk, Q};
 
 /// Parameter indices of a dispatch (compose.wgsl).
 mod p {
@@ -180,9 +180,11 @@ enum Op {
     Fill { target: Target, off: u32, groups: (u32, u32) },
     VPass { target: Target, src: From, off: u32, groups: (u32, u32) },
     Layer { target: Target, src: From, off: u32, groups: (u32, u32) },
-    Readback { target: Target, at: u64 },
+    Readback { target: Target, at: u64, drawing: usize },
     /// Into an output's grain (imported)
-    ReadbackTo { target: Target, key: (usize, usize), size: u64 },
+    ReadbackTo { target: Target, key: (usize, usize), size: u64, drawing: usize },
+    /// The ops of drawing `n` follow
+    Drawing(usize),
 }
 
 /// How an output's frame reaches its grain.
@@ -231,7 +233,9 @@ pub struct Times {
     pub stage_in: f64,
     /// Planning and recording the commands (CPU)
     pub record: f64,
-    /// On the GPU: uploads, drawing, downloads
+    /// On the GPU, after the frame's start: the uploads, the drawing and the
+    /// downloads done (they overlap: a drawing starts when its inputs are
+    /// there, an output goes down when it is drawn)
     pub upload: f64,
     pub draw: f64,
     pub download: f64,
@@ -250,8 +254,14 @@ impl GpuCompositor {
     /// first hardware one). A software device (lavapipe) only with
     /// `allow_software` (tests).
     pub fn new(pick: Option<&str>, allow_software: bool, threads: usize) -> Result<GpuCompositor, String> {
+        let vk = Vk::new(pick, allow_software)?;
+        tracing::info!(
+            "GPU {}: {}",
+            vk.name,
+            if vk.overlap { "uploads and downloads on copy queues, overlapping the drawing" } else { "one queue" }
+        );
         Ok(GpuCompositor {
-            vk: Vk::new(pick, allow_software)?,
+            vk,
             targets: HashMap::new(),
             slots: Vec::new(),
             resident: HashMap::new(),
@@ -598,9 +608,10 @@ impl GpuCompositor {
         let mut scratch_words = 0u64;
         let mut luts: Vec<(KeyShape, u32)> = Vec::new();
         let mut drawn: Vec<Target> = Vec::new();
-        let mut outputs: Vec<(usize, Target)> = Vec::new();
-        for d in &job.drawings {
+        let mut outputs: Vec<(usize, Target, usize)> = Vec::new();
+        for (di, d) in job.drawings.iter().enumerate() {
             let target = d.target;
+            ops.push(Op::Drawing(di));
             let (layers, background) = match &d.over {
                 Some((base, top)) if drawn.contains(base) => {
                     ops.push(Op::Copy { from: *base, to: target });
@@ -677,7 +688,7 @@ impl GpuCompositor {
             }
             drawn.push(target);
             match (target, d.output) {
-                (Target::Output(o), _) | (_, Some(o)) => outputs.push((o, target)),
+                (Target::Output(o), _) | (_, Some(o)) => outputs.push((o, target, di)),
                 _ => {}
             }
         }
@@ -686,25 +697,25 @@ impl GpuCompositor {
         let mut result = Vec::new();
         let mut at = 0u64;
         self.opened.clear();
-        for (o, t) in &outputs {
+        for &(ref o, ref t, drawing) in &outputs {
             let how = match sink.open(*o) {
                 Ok(g) => {
                     self.opened.push(*o);
                     let n = g.len.min(frame_bytes as usize);
                     match self.import_cached(g.ptr, n, g.mapped) {
                         Some(key) => {
-                            ops.push(Op::ReadbackTo { target: *t, key, size: n as u64 });
+                            ops.push(Op::ReadbackTo { target: *t, key, size: n as u64, drawing });
                             Out::Direct
                         }
                         None => {
-                            ops.push(Op::Readback { target: *t, at });
+                            ops.push(Op::Readback { target: *t, at, drawing });
                             at += frame_bytes;
                             Out::Fill { at: at - frame_bytes, ptr: g.ptr, len: n }
                         }
                     }
                 }
                 Err(_) => {
-                    ops.push(Op::Readback { target: *t, at });
+                    ops.push(Op::Readback { target: *t, at, drawing });
                     at += frame_bytes;
                     Out::Write { at: at - frame_bytes }
                 }
@@ -724,94 +735,139 @@ impl GpuCompositor {
         );
         // SAFETY: the parameters buffer has room for them, mapped.
         unsafe { std::ptr::copy_nonoverlapping(params.as_ptr() as *const u8, pbuf.ptr, params.len() * 4) };
-        let vk = &self.vk;
-        vk.begin()?;
-        vk.stamp(0);
+        let GpuCompositor {
+            vk,
+            slots,
+            resident,
+            imports,
+            targets,
+            times,
+            ..
+        } = self;
         let buf_of = |f: From| -> &Buf {
             match f {
-                From::Slot(i) => &self.slots[i],
-                From::Resident(k) => &self.resident[&k].buf,
-                From::Target(t) => &self.targets[&t],
+                From::Slot(i) => &slots[i],
+                From::Resident(k) => &resident[&k].buf,
+                From::Target(t) => &targets[&t],
             }
         };
-        let mut uploads = false;
-        let mut read = false;
+        vk.frame()?;
+
+        // Each drawing's ops, its downloads, and the inputs it reads.
+        let n_drawings = job.drawings.len();
+        let mut per: Vec<Vec<&Op>> = vec![Vec::new(); n_drawings];
+        let mut downs: Vec<Vec<&Op>> = vec![Vec::new(); n_drawings];
+        let mut first_use: HashMap<usize, usize> = HashMap::new();
+        let mut current = None;
         for op in &ops {
             match op {
-                Op::Upload { slot, at, size } => {
-                    vk.copy(staging, *at, &self.slots[*slot], 0, *size);
-                    uploads = true;
-                }
-                Op::UploadResident { key, at, size } => {
-                    vk.copy(staging, *at, &self.resident[key].buf, 0, *size);
-                    uploads = true;
-                }
-                Op::Import { key, slot, size } => {
-                    vk.copy(&self.imports[key].buf, 0, &self.slots[*slot], 0, *size);
-                    uploads = true;
-                }
-                Op::Zero(t) => {
-                    vk.zero(&self.targets[t]);
-                    uploads = true;
+                Op::Drawing(i) => current = Some(*i),
+                Op::Readback { drawing, .. } | Op::ReadbackTo { drawing, .. } => downs[*drawing].push(op),
+                Op::Copy { .. } | Op::Fill { .. } | Op::VPass { .. } | Op::Layer { .. } => {
+                    let i = current.expect("an op of a drawing");
+                    if let Op::VPass { src: From::Slot(k), .. } | Op::Layer { src: From::Slot(k), .. } = op {
+                        first_use.entry(*k).or_insert(i);
+                    }
+                    per[i].push(op);
                 }
                 _ => {}
             }
         }
-        if uploads {
-            vk.barrier();
-        }
-        vk.stamp(1);
+
+        // Uploads: frames made new and stills first, then each input in the
+        // order the drawings need them, each signalling the upload queue.
+        vk.open(Q::Up)?;
+        vk.stamp(0);
         for op in &ops {
             match op {
-                Op::Upload { .. } | Op::UploadResident { .. } | Op::Import { .. } | Op::Zero(_) => {}
-                Op::Copy { from, to } => {
-                    vk.copy(&self.targets[from], 0, &self.targets[to], 0, frame_bytes);
-                    vk.barrier();
-                }
-                Op::Fill { target, off, groups } => {
-                    let t = &self.targets[target];
-                    vk.dispatch(vk.pipelines.fill, [t, pbuf, pbuf, scratch], *off, *groups);
-                    vk.barrier();
-                }
-                Op::VPass { target, src, off, groups } => {
-                    let t = &self.targets[target];
-                    vk.dispatch(vk.pipelines.vpass, [t, buf_of(*src), pbuf, scratch], *off, *groups);
-                    vk.barrier();
-                }
-                Op::Layer { target, src, off, groups } => {
-                    let t = &self.targets[target];
-                    vk.dispatch(vk.pipelines.layer, [t, buf_of(*src), pbuf, scratch], *off, *groups);
-                    vk.barrier();
-                }
-                Op::Readback { target, at } => {
-                    if !read {
-                        vk.stamp(2);
-                        read = true;
-                    }
-                    vk.copy(&self.targets[target], 0, readback, *at, frame_bytes)
-                }
-                Op::ReadbackTo { target, key, size } => {
-                    if !read {
-                        vk.stamp(2);
-                        read = true;
-                    }
-                    vk.copy(&self.targets[target], 0, &self.imports[key].buf, 0, *size)
-                }
+                Op::Zero(t) => vk.zero(&targets[t]),
+                Op::UploadResident { key, at, size } => vk.copy(staging, *at, &resident[key].buf, 0, *size),
+                _ => {}
             }
         }
-        if !read {
-            vk.stamp(2);
+        let base = vk.submit(&[])?;
+        let mut inputs: Vec<&Op> = ops.iter().filter(|o| matches!(o, Op::Upload { .. } | Op::Import { .. })).collect();
+        let slot_of = |o: &Op| match o {
+            Op::Upload { slot, .. } | Op::Import { slot, .. } => *slot,
+            _ => usize::MAX,
+        };
+        inputs.sort_by_key(|o| first_use.get(&slot_of(o)).copied().unwrap_or(usize::MAX));
+        let mut ready: HashMap<usize, u64> = HashMap::new();
+        for (k, op) in inputs.iter().enumerate() {
+            vk.open(Q::Up)?;
+            match op {
+                Op::Upload { slot, at, size } => vk.copy(staging, *at, &slots[*slot], 0, *size),
+                Op::Import { key, slot, size } => vk.copy(&imports[key].buf, 0, &slots[*slot], 0, *size),
+                _ => {}
+            }
+            if k + 1 == inputs.len() {
+                vk.stamp(1);
+            }
+            ready.insert(slot_of(op), vk.submit(&[])?);
         }
-        vk.barrier();
-        vk.stamp(3);
-        self.times.record = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Drawings, each when its inputs are there; its outputs go down as
+        // soon as it is drawn.
+        let mut downloads = false;
+        for i in 0..n_drawings {
+            let need = per[i]
+                .iter()
+                .filter_map(|op| match op {
+                    Op::VPass { src: From::Slot(k), .. } | Op::Layer { src: From::Slot(k), .. } => ready.get(k).copied(),
+                    _ => None,
+                })
+                .fold(base, u64::max);
+            vk.open(Q::Draw)?;
+            for op in &per[i] {
+                match op {
+                    Op::Copy { from, to } => vk.copy(&targets[from], 0, &targets[to], 0, frame_bytes),
+                    Op::Fill { target, off, groups } => {
+                        vk.dispatch(vk.pipelines.fill, [&targets[target], pbuf, pbuf, scratch], *off, *groups)
+                    }
+                    Op::VPass { target, src, off, groups } => {
+                        vk.dispatch(vk.pipelines.vpass, [&targets[target], buf_of(*src), pbuf, scratch], *off, *groups)
+                    }
+                    Op::Layer { target, src, off, groups } => {
+                        vk.dispatch(vk.pipelines.layer, [&targets[target], buf_of(*src), pbuf, scratch], *off, *groups)
+                    }
+                    _ => {}
+                }
+                vk.barrier();
+            }
+            if i + 1 == n_drawings {
+                vk.stamp(2);
+            }
+            let drawn = vk.submit(&[(Q::Up, need)])?;
+            if !downs[i].is_empty() {
+                vk.open(Q::Down)?;
+                for op in &downs[i] {
+                    match op {
+                        Op::Readback { target, at, .. } => vk.copy(&targets[target], 0, readback, *at, frame_bytes),
+                        Op::ReadbackTo { target, key, size, .. } => vk.copy(&targets[target], 0, &imports[key].buf, 0, *size),
+                        _ => {}
+                    }
+                }
+                // Visible to the host (the grains, the read-back buffer).
+                vk.barrier();
+                downloads = true;
+                vk.submit(&[(Q::Draw, drawn)])?;
+            }
+        }
+        // The last download marks the end (or the drawing, without one).
+        if downloads {
+            vk.open(Q::Down)?;
+            vk.stamp(3);
+            let last = vk.value(Q::Draw);
+            vk.submit(&[(Q::Draw, last)])?;
+        }
+        times.record = t0.elapsed().as_secs_f64() * 1e3;
         let t0 = Instant::now();
-        vk.submit_and_wait()?;
-        self.times.wait = t0.elapsed().as_secs_f64() * 1e3;
+        vk.wait()?;
+        times.wait = t0.elapsed().as_secs_f64() * 1e3;
         let st = vk.stamps();
-        self.times.upload = st[1];
-        self.times.draw = st[2] - st[1];
-        self.times.download = st[3] - st[2];
+        times.upload = st[1];
+        times.draw = st[2];
+        times.download = st[3];
         Ok(result)
     }
 }

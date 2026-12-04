@@ -1,7 +1,12 @@
 //! Vulkan through `ash`: the device, buffers, the compositor's pipelines
-//! (WGSL compiled to SPIR-V by naga at start), push descriptors and the
-//! frame's command buffer.
+//! (WGSL compiled to SPIR-V by naga at start), push descriptors, and the
+//! frame's work on three queues: uploads on a copy engine, drawing on the
+//! compute queue, downloads on a second copy engine, ordered by a timeline
+//! semaphore per queue (a drawing starts when its inputs are there, an
+//! output goes down as soon as it is drawn). Without a separate copy queue
+//! (lavapipe) all three are the compute queue, in submission order.
 
+use std::cell::Cell;
 use std::ffi::CStr;
 
 use ash::vk;
@@ -43,20 +48,44 @@ pub struct Pipelines {
     pub layer: vk::Pipeline,
 }
 
+/// The three queues of a frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Q {
+    Up = 0,
+    Draw = 1,
+    Down = 2,
+}
+
+/// One queue: its command pool and buffers (reused every frame), its
+/// timeline semaphore and the value it signals next.
+struct Stream {
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    cbs: Vec<vk::CommandBuffer>,
+    used: usize,
+    sem: vk::Semaphore,
+    value: u64,
+    /// Its family writes timestamps
+    stamps: bool,
+}
+
 pub struct Vk {
     _entry: ash::Entry,
     instance: ash::Instance,
     pub device: ash::Device,
     push: ash::khr::push_descriptor::Device,
-    queue: vk::Queue,
     mem: vk::PhysicalDeviceMemoryProperties,
     set_layout: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
     module: vk::ShaderModule,
     pub pipelines: Pipelines,
-    pool: vk::CommandPool,
-    pub cb: vk::CommandBuffer,
-    fence: vk::Fence,
+    streams: [Stream; 3],
+    /// The command buffer being recorded and its queue
+    cur: Cell<(vk::CommandBuffer, Q)>,
+    /// Queue families buffers are shared between (empty: one family)
+    families: Vec<u32>,
+    /// Uploads and downloads have queues of their own
+    pub overlap: bool,
     /// Timestamps of the frame's stages (`stamp`)
     queries: vk::QueryPool,
     /// Nanoseconds per timestamp tick
@@ -131,19 +160,34 @@ impl Vk {
                 return Err(format!("{name}: no VK_KHR_push_descriptor"));
             }
             let import = has(ash::ext::external_memory_host::NAME);
-            let family = instance
-                .get_physical_device_queue_family_properties(pd)
+            let fams = instance.get_physical_device_queue_family_properties(pd);
+            let family = fams
                 .iter()
                 .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or("no compute queue")? as u32;
-            let prio = [1.0f32];
-            let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+            // A copy engine's family (transfer only), up to two queues of it.
+            let copy = fams
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+                .map(|i| i as u32)
+                .filter(|_| std::env::var("MIXER_GPU_OVERLAP").as_deref() != Ok("0"));
+            let prio = [1.0f32, 1.0];
+            let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..1])];
+            let copies = copy.map_or(0, |c| fams[c as usize].queue_count.min(2));
+            if let Some(c) = copy {
+                qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio[..copies as usize]));
+            }
             let mut ext_names = vec![ash::khr::push_descriptor::NAME.as_ptr()];
             if import {
                 ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).host_query_reset(true);
             let device = instance
-                .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&ext_names), None)
+                .create_device(
+                    pd,
+                    &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&ext_names).push_next(&mut f12),
+                    None,
+                )
                 .map_err(e("vkCreateDevice"))?;
             let push = ash::khr::push_descriptor::Device::new(&instance, &device);
             let host = import.then(|| {
@@ -153,8 +197,37 @@ impl Vk {
                 let align = hp.min_imported_host_pointer_alignment as usize;
                 (ash::ext::external_memory_host::Device::new(&instance, &device), align.max(1))
             });
-            let queue = device.get_device_queue(family, 0);
             let mem = instance.get_physical_device_memory_properties(pd);
+            let stream = |fam: u32, index: u32| -> Result<Stream> {
+                let pool = device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default().queue_family_index(fam).flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                        None,
+                    )
+                    .map_err(e("command pool"))?;
+                let mut ti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                let sem = device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ti), None)
+                    .map_err(e("semaphore"))?;
+                Ok(Stream {
+                    queue: device.get_device_queue(fam, index),
+                    pool,
+                    cbs: Vec::new(),
+                    used: 0,
+                    sem,
+                    value: 0,
+                    stamps: fams[fam as usize].timestamp_valid_bits > 0,
+                })
+            };
+            let (up, down) = match copy {
+                Some(c) => (stream(c, 0)?, stream(c, copies - 1)?),
+                None => (stream(family, 0)?, stream(family, 0)?),
+            };
+            let streams = [up, stream(family, 0)?, down];
+            let families = match copy {
+                Some(c) => vec![family, c],
+                None => Vec::new(),
+            };
 
             let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..4)
                 .map(|b| {
@@ -198,18 +271,6 @@ impl Vk {
                 vpass: pipeline(c"vpass")?,
                 layer: pipeline(c"layer")?,
             };
-            let pool = device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )
-                .map_err(e("command pool"))?;
-            let cb = device
-                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
-                .map_err(e("command buffer"))?[0];
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(e("fence"))?;
             let queries = device
                 .create_query_pool(
                     &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS),
@@ -222,15 +283,15 @@ impl Vk {
                 instance,
                 device,
                 push,
-                queue,
                 mem,
                 set_layout,
                 layout,
                 module,
                 pipelines,
-                pool,
-                cb,
-                fence,
+                overlap: copy.is_some(),
+                streams,
+                cur: Cell::new((vk::CommandBuffer::null(), Q::Draw)),
+                families,
                 queries,
                 tick_ns,
                 name,
@@ -246,10 +307,7 @@ impl Vk {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         // SAFETY: objects of this device; freed in `free`.
         unsafe {
-            let buffer = self
-                .device
-                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)
-                .map_err(e("buffer"))?;
+            let buffer = self.device.create_buffer(&self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)), None).map_err(e("buffer"))?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             use vk::MemoryPropertyFlags as M;
             let wants: &[M] = match kind {
@@ -317,7 +375,7 @@ impl Vk {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
             let buffer = self
                 .device
-                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut ext_info), None)
+                .create_buffer(&self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ext_info), None)
                 .map_err(e("buffer"))?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             let Some(ty) = (0..self.mem.memory_type_count).find(|&i| (hp.memory_type_bits & req.memory_type_bits) & (1 << i) != 0) else {
@@ -353,40 +411,123 @@ impl Vk {
         }
     }
 
-    pub fn begin(&self) -> Result<()> {
-        // SAFETY: the previous frame's submission was waited for.
+    /// A buffer shared by the queues' families.
+    fn shared<'a>(&'a self, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+        if self.families.len() > 1 {
+            info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
+        } else {
+            info
+        }
+    }
+
+    /// A new frame: the command buffers of the last one are done (it was
+    /// waited for), the timestamps are reset.
+    pub fn frame(&mut self) -> Result<()> {
+        // SAFETY: nothing of the last frame is in flight.
         unsafe {
-            self.device.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset"))?;
+            for st in &mut self.streams {
+                self.device.reset_command_pool(st.pool, vk::CommandPoolResetFlags::empty()).map_err(e("reset pool"))?;
+                st.used = 0;
+            }
+            self.device.reset_query_pool(self.queries, 0, STAMPS);
+        }
+        Ok(())
+    }
+
+    /// Start recording a command buffer for queue `q`.
+    pub fn open(&mut self, q: Q) -> Result<()> {
+        let st = &mut self.streams[q as usize];
+        // SAFETY: the pool is ours; the buffer is recorded on this thread.
+        unsafe {
+            if st.used == st.cbs.len() {
+                let cb = self
+                    .device
+                    .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.pool).command_buffer_count(1))
+                    .map_err(e("command buffer"))?[0];
+                st.cbs.push(cb);
+            }
+            let cb = st.cbs[st.used];
+            st.used += 1;
             self.device
-                .begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(e("begin"))?;
-            self.device.cmd_reset_query_pool(self.cb, self.queries, 0, STAMPS);
-            Ok(())
+            self.cur.set((cb, q));
         }
+        Ok(())
     }
 
-    /// Timestamp `i` (< [`STAMPS`]) once everything before is done.
-    pub fn stamp(&self, i: u32) {
-        // SAFETY: recording; the pool has STAMPS queries.
+    /// The value queue `q`'s semaphore has after its last submission.
+    pub fn value(&self, q: Q) -> u64 {
+        self.streams[q as usize].value
+    }
+
+    /// Submit what was recorded since `open`: after `waits` (queue, value),
+    /// signalling its queue's next value (returned).
+    pub fn submit(&mut self, waits: &[(Q, u64)]) -> Result<u64> {
+        let (cb, q) = self.cur.get();
+        let st = &self.streams[q as usize];
+        let value = st.value + 1;
+        let wait_sems: Vec<vk::Semaphore> = waits.iter().map(|(w, _)| self.streams[*w as usize].sem).collect();
+        let wait_values: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
+        let stages: Vec<vk::PipelineStageFlags> = waits.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
+        let signal = [st.sem];
+        let signal_values = [value];
+        let cbs = [cb];
+        let mut ti = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+        let info = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&stages)
+            .command_buffers(&cbs)
+            .signal_semaphores(&signal)
+            .push_next(&mut ti);
+        // SAFETY: recorded on this thread; the semaphores are ours.
+        unsafe {
+            self.device.end_command_buffer(cb).map_err(e("end"))?;
+            self.device.queue_submit(st.queue, &[info], vk::Fence::null()).map_err(e("submit"))?;
+        }
+        self.streams[q as usize].value = value;
+        Ok(value)
+    }
+
+    /// Wait until every queue reached the value of its last submission.
+    pub fn wait(&self) -> Result<()> {
+        let sems: Vec<vk::Semaphore> = self.streams.iter().map(|s| s.sem).collect();
+        let values: Vec<u64> = self.streams.iter().map(|s| s.value).collect();
+        // SAFETY: our semaphores. Two seconds: a GPU that hangs is an error.
         unsafe {
             self.device
-                .cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, i)
+                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), 2_000_000_000)
+                .map_err(e("wait"))
         }
     }
 
-    /// The frame's timestamps in ms after the first (after the fence).
+    /// Timestamp `i` (< [`STAMPS`]) once everything before on the queue
+    /// being recorded is done (if its family writes timestamps).
+    pub fn stamp(&self, i: u32) {
+        let (cb, q) = self.cur.get();
+        if !self.streams[q as usize].stamps {
+            return;
+        }
+        // SAFETY: recording; the pool has STAMPS queries, reset this frame.
+        unsafe { self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, i) }
+    }
+
+    /// The frame's timestamps in ms after the first (after `wait`); a
+    /// timestamp not written is 0.
     pub fn stamps(&self) -> [f64; STAMPS as usize] {
-        let mut t = [0u64; STAMPS as usize];
-        // SAFETY: the frame was waited for; all STAMPS were written.
+        let mut out = [0.0; STAMPS as usize];
+        let mut t = [[0u64; 2]; STAMPS as usize];
+        // SAFETY: the frame was waited for.
         let ok = unsafe {
             self.device
-                .get_query_pool_results(self.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64)
+                .get_query_pool_results(self.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY)
                 .is_ok()
         };
-        let mut out = [0.0; STAMPS as usize];
-        if ok {
+        if ok && t[0][1] != 0 {
             for i in 0..STAMPS as usize {
-                out[i] = t[i].saturating_sub(t[0]) as f64 * self.tick_ns / 1e6;
+                if t[i][1] != 0 {
+                    out[i] = t[i][0].saturating_sub(t[0][0]) as f64 * self.tick_ns / 1e6;
+                }
             }
         }
         out
@@ -402,7 +543,7 @@ impl Vk {
         // SAFETY: recording.
         unsafe {
             self.device.cmd_pipeline_barrier(
-                self.cb,
+                self.cur.get().0,
                 S::COMPUTE_SHADER | S::TRANSFER | S::HOST,
                 S::COMPUTE_SHADER | S::TRANSFER | S::HOST,
                 vk::DependencyFlags::empty(),
@@ -420,12 +561,12 @@ impl Vk {
             size,
         }];
         // SAFETY: recording; ranges inside both buffers (the callers size them).
-        unsafe { self.device.cmd_copy_buffer(self.cb, src.buffer, dst.buffer, &r) }
+        unsafe { self.device.cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r) }
     }
 
     pub fn zero(&self, b: &Buf) {
         // SAFETY: recording.
-        unsafe { self.device.cmd_fill_buffer(self.cb, b.buffer, 0, vk::WHOLE_SIZE, 0) }
+        unsafe { self.device.cmd_fill_buffer(self.cur.get().0, b.buffer, 0, vk::WHOLE_SIZE, 0) }
     }
 
     /// One dispatch of `pipeline` over `groups` with the bindings (canvas,
@@ -447,29 +588,16 @@ impl Vk {
             .collect();
         let pc = [off, 0u32];
         // SAFETY: recording; the pipeline's layout has these bindings.
+        let cb = self.cur.get().0;
         unsafe {
-            self.device.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &writes);
+            self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.push.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &writes);
             let bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
-            self.device.cmd_push_constants(self.cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
-            self.device.cmd_dispatch(self.cb, groups.0, groups.1, 1);
+            self.device.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            self.device.cmd_dispatch(cb, groups.0, groups.1, 1);
         }
     }
 
-    /// Submit the frame's commands and wait for them.
-    pub fn submit_and_wait(&self) -> Result<()> {
-        // SAFETY: recorded on this thread; the fence is ours.
-        unsafe {
-            self.device.end_command_buffer(self.cb).map_err(e("end"))?;
-            let cbs = [self.cb];
-            self.device.reset_fences(&[self.fence]).map_err(e("reset fence"))?;
-            self.device
-                .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fence)
-                .map_err(e("submit"))?;
-            // Two seconds: a GPU that hangs is an error, not a stall forever.
-            self.device.wait_for_fences(&[self.fence], true, 2_000_000_000).map_err(e("wait"))
-        }
-    }
 }
 
 impl Drop for Vk {
@@ -477,9 +605,11 @@ impl Drop for Vk {
         // SAFETY: everything below was made by this device and instance.
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_fence(self.fence, None);
             self.device.destroy_query_pool(self.queries, None);
-            self.device.destroy_command_pool(self.pool, None);
+            for st in &self.streams {
+                self.device.destroy_command_pool(st.pool, None);
+                self.device.destroy_semaphore(st.sem, None);
+            }
             for p in [self.pipelines.fill, self.pipelines.vpass, self.pipelines.layer] {
                 self.device.destroy_pipeline(p, None);
             }
