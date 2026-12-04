@@ -11,6 +11,9 @@ const SHADER: &str = include_str!("compose.wgsl");
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Timestamps per frame: start, uploads done, drawing done, downloads done.
+pub const STAMPS: u32 = 4;
+
 fn e(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |r| format!("{what}: {r:?}")
 }
@@ -54,6 +57,10 @@ pub struct Vk {
     pool: vk::CommandPool,
     pub cb: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Timestamps of the frame's stages (`stamp`)
+    queries: vk::QueryPool,
+    /// Nanoseconds per timestamp tick
+    tick_ns: f64,
     /// The adapter's name and driver
     pub name: String,
     /// A software device (lavapipe): tests only
@@ -189,6 +196,13 @@ impl Vk {
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
                 .map_err(e("command buffer"))?[0];
             let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(e("fence"))?;
+            let queries = device
+                .create_query_pool(
+                    &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS),
+                    None,
+                )
+                .map_err(e("query pool"))?;
+            let tick_ns = p.limits.timestamp_period as f64;
             Ok(Vk {
                 _entry: entry,
                 instance,
@@ -203,6 +217,8 @@ impl Vk {
                 pool,
                 cb,
                 fence,
+                queries,
+                tick_ns,
                 name,
                 software,
             })
@@ -270,8 +286,37 @@ impl Vk {
             self.device.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty()).map_err(e("reset"))?;
             self.device
                 .begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                .map_err(e("begin"))
+                .map_err(e("begin"))?;
+            self.device.cmd_reset_query_pool(self.cb, self.queries, 0, STAMPS);
+            Ok(())
         }
+    }
+
+    /// Timestamp `i` (< [`STAMPS`]) once everything before is done.
+    pub fn stamp(&self, i: u32) {
+        // SAFETY: recording; the pool has STAMPS queries.
+        unsafe {
+            self.device
+                .cmd_write_timestamp(self.cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, i)
+        }
+    }
+
+    /// The frame's timestamps in ms after the first (after the fence).
+    pub fn stamps(&self) -> [f64; STAMPS as usize] {
+        let mut t = [0u64; STAMPS as usize];
+        // SAFETY: the frame was waited for; all STAMPS were written.
+        let ok = unsafe {
+            self.device
+                .get_query_pool_results(self.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64)
+                .is_ok()
+        };
+        let mut out = [0.0; STAMPS as usize];
+        if ok {
+            for i in 0..STAMPS as usize {
+                out[i] = t[i].saturating_sub(t[0]) as f64 * self.tick_ns / 1e6;
+            }
+        }
+        out
     }
 
     /// Everything before is done (and visible) before anything after.
@@ -360,6 +405,7 @@ impl Drop for Vk {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.fence, None);
+            self.device.destroy_query_pool(self.queries, None);
             self.device.destroy_command_pool(self.pool, None);
             for p in [self.pipelines.fill, self.pipelines.vpass, self.pipelines.layer] {
                 self.device.destroy_pipeline(p, None);

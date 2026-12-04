@@ -280,6 +280,8 @@ async fn health(State(app): State<App>) -> Json<Value> {
             "port": app.config.nmos_port,
         },
         "tai_offset_s": app.tai_offset_s,
+        "backend": st.backend,
+        "adapter": st.adapter,
     }))
 }
 
@@ -291,6 +293,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "frame_ms_last": st.frame.last_ms,
         "frame_ms_avg": if st.frame.count > 0 { st.frame.sum_ms / st.frame.count as f64 } else { 0.0 },
         "threads": st.threads, "simd": st.simd,
+        "backend": st.backend, "adapter": st.adapter, "backend_fallbacks": st.backend_fallbacks,
         "outputs": st.outputs.iter().map(|o| json!({
             "key": o.key, "label": o.label, "frames": o.frames, "errors": o.errors,
             "render_ms_last": o.render.last_ms, "parallel": o.parallel,
@@ -1062,6 +1065,7 @@ async fn config(State(app): State<App>) -> Json<Value> {
         "topology": app.shared.control().topology(),
         "clean_feed": c.clean_feed, "me_outputs": c.me_outputs,
         "audio": c.audio, "threads": c.threads,
+        "backend": c.backend, "gpu": c.gpu,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),
         "web_port": c.web_port, "nmos_port": c.nmos_port,
         "output_domain": {"dir": c.output_domain_dir, "id": c.output_domain_id},
@@ -1135,6 +1139,16 @@ async fn metrics(State(app): State<App>) -> Response {
         let _ = writeln!(m, "lm_mixer_parallel{{output=\"{}\"}} {}", o.key, o.parallel as u8);
     }
     let _ = writeln!(m, "# HELP lm_mixer_threads Drawing threads (strip pool)\n# TYPE lm_mixer_threads gauge\nlm_mixer_threads {}", st.threads);
+    let _ = writeln!(
+        m,
+        "# HELP lm_mixer_backend The compositor drawing the frames\n# TYPE lm_mixer_backend gauge\nlm_mixer_backend{{backend=\"{}\"}} 1",
+        st.backend
+    );
+    let _ = writeln!(
+        m,
+        "# HELP lm_mixer_backend_fallbacks_total Times the GPU failed and the CPU took over\n# TYPE lm_mixer_backend_fallbacks_total counter\nlm_mixer_backend_fallbacks_total {}",
+        st.backend_fallbacks
+    );
     for (name, help, f) in [
         ("lm_mixer_input_frames_late_total", "Frames drawn from an older grain than wanted (the writer was behind)", 0),
         ("lm_mixer_input_frames_held_total", "Frames drawn from the last grain again", 1),

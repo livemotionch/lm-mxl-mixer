@@ -8,6 +8,7 @@
 //! frame). A frame that can't be drawn in time is skipped, never waited for.
 
 pub mod audio;
+pub mod backend;
 pub mod inputs;
 pub mod outputs;
 pub mod scene;
@@ -22,8 +23,7 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::control::{Control, SourceKind};
-use crate::compositor::cpu::CpuCompositor;
-use crate::compositor::job::{Compositor, Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target};
+use crate::compositor::job::{Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target};
 use crate::compositor::kernels10::BLACK10;
 use crate::compositor::render10::Source10;
 use crate::mxlio::{self, Api, Clock};
@@ -97,6 +97,12 @@ pub struct EngineStats {
     pub frame: Histogram,
     pub threads: usize,
     pub simd: &'static str,
+    /// The compositor drawing the frames: `cpu` or `gpu`
+    pub backend: &'static str,
+    /// The GPU and its driver, when the GPU draws
+    pub adapter: Option<String>,
+    /// Times the GPU failed and the CPU took over
+    pub backend_fallbacks: u64,
     pub inputs: Vec<InputStatus>,
     pub outputs: Vec<OutputStatus>,
     pub index: u64,
@@ -141,13 +147,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Run the engine on this thread until `shared.stop`.
-pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, mut audio: Option<audio::AudioPath>) {
+pub fn run(
+    config: Config,
+    api: Api,
+    shared: Arc<Shared>,
+    mut outputs: Outputs,
+    mut audio: Option<audio::AudioPath>,
+    chosen: backend::Chosen,
+) {
     let clock = Clock::new(api.clone());
     let f = config.format;
     let rate = mxlio::rational(f.rate_n, f.rate_d);
     let (width, height) = (f.width as usize, f.height as usize);
     let interval = config.interval();
-    let mut compositor: Box<dyn Compositor> = Box::new(CpuCompositor::new(config.threads));
+    let mut compositor = chosen.compositor;
     // Sized by the topology; made again when it changes (between frames).
     let mut topology_rev = 0u64;
     let mut outputs_changed = true;
@@ -166,6 +179,8 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         st.format = f.name();
         st.threads = config.threads;
         st.simd = crate::compositor::kernels::simd_level();
+        st.backend = compositor.name();
+        st.adapter = chosen.adapter;
     }
     // One decision for the whole frame (on the time of
     // all drawings together): one thread while that takes under 70% of the
@@ -414,6 +429,17 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             },
         );
         drop(job);
+        if compositor.failed() {
+            // The GPU can't draw: the CPU does from the next frame on (a
+            // restart tries the GPU again).
+            tracing::error!("engine: the GPU failed, drawing on the CPU from now on");
+            compositor = backend::Chosen::cpu(&config).compositor;
+            outputs_changed = true;
+            let mut st = lock(&shared.stats);
+            st.backend = compositor.name();
+            st.adapter = None;
+            st.backend_fallbacks += 1;
+        }
         {
             let mut st = lock(&shared.stats);
             for d in drawn {
@@ -514,6 +540,15 @@ impl Sources for EngineSources<'_> {
             SrcRef::Clip { clip, frame } => Source10::new(self.clips.get(clip)?.as_ref()?.frames.frame(frame)?, w, h, true),
             SrcRef::Scene(_) | SrcRef::Me(_) => None,
         }
+    }
+
+    fn owner(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(match at {
+            SrcRef::Still(j) => self.stills.get(j)?.clone()?,
+            SrcRef::Player(j) => self.players.get(j)?.clone()?,
+            SrcRef::Clip { clip, .. } => self.clips.get(clip)?.clone()?,
+            _ => return None,
+        })
     }
 }
 

@@ -19,7 +19,7 @@ use crate::compositor::tests10::{compare, keyed, random_layer, read_canvas, Fram
 use crate::compositor::v210;
 
 fn gpu() -> Option<GpuCompositor> {
-    match GpuCompositor::new(std::env::var("MIXER_GPU").ok().as_deref(), true) {
+    match GpuCompositor::new(std::env::var("MIXER_GPU").ok().as_deref(), true, 2) {
         Ok(g) => {
             eprintln!("GPU: {}", g.adapter());
             Some(g)
@@ -78,7 +78,7 @@ fn job_layers(layers: &[Layer10], sources: &TestSources) -> Vec<Layer<JobSrc>> {
         .collect()
 }
 
-fn run(c: &mut dyn Compositor, job: &FrameJob, sources: &TestSources) -> HashMap<usize, Vec<u8>> {
+fn run(c: &mut dyn Compositor, job: &FrameJob, sources: &dyn Sources) -> HashMap<usize, Vec<u8>> {
     let mut sink = Capture {
         bytes: v210::frame_bytes(job.width, job.height, false),
         out: HashMap::new(),
@@ -290,4 +290,56 @@ fn a_whole_frame_matches_the_cpu() {
 fn shaders_compile() {
     let words = super::vk::spirv().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(words[0], 0x0723_0203, "SPIR-V magic");
+}
+
+/// Stills stay on the GPU while they are shown; one replaced (a new upload
+/// under the same number) is drawn new at once.
+#[test]
+fn resident_stills_follow_their_owner() {
+    use std::sync::Arc;
+    let Some(mut g) = gpu() else { return };
+    struct Stills {
+        input: Frame,
+        stills: Vec<Arc<Frame>>,
+    }
+    impl Sources for Stills {
+        fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
+            match at {
+                SrcRef::Input(0) => Some(self.input.source()),
+                SrcRef::Still(j) => Some(self.stills.get(j)?.source()),
+                _ => None,
+            }
+        }
+        fn owner(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            match at {
+                SrcRef::Still(j) => Some(self.stills.get(j)?.clone()),
+                _ => None,
+            }
+        }
+    }
+    let mut rng = Lcg(21);
+    let (w, h) = (96, 10);
+    let mut s = Stills {
+        input: Frame::random(w, h, false, &mut rng),
+        stills: vec![Arc::new(Frame::random(w, h, true, &mut rng))],
+    };
+    let job = |s: &Stills| {
+        let still = JobSrc::of(SrcRef::Still(0), &s.source(SrcRef::Still(0)).unwrap());
+        let mut l = Layer::full(still);
+        l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
+        l.layer.x = 0.25;
+        l.layer.w = 0.5;
+        one(vec![Layer::full(JobSrc::of(SrcRef::Input(0), &s.input.source())), l], w, h)
+    };
+    let cmp = |g: &mut GpuCompositor, s: &Stills, what: &str| {
+        let j = job(s);
+        let want = run(&mut CpuCompositor::new(1), &j, s);
+        let got = run(g, &j, s);
+        compare(&read_canvas(&got[&0], w, h), &read_canvas(&want[&0], w, h), 1, what);
+    };
+    for k in 0..3 {
+        cmp(&mut g, &s, &format!("frame {k}"));
+    }
+    s.stills[0] = Arc::new(Frame::random(w, h, true, &mut rng));
+    cmp(&mut g, &s, "replaced");
 }

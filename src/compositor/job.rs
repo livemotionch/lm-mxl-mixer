@@ -151,6 +151,14 @@ impl FrameJob {
 /// The frames of the host sources this frame ([`SrcRef::is_host`]).
 pub trait Sources {
     fn source(&self, at: SrcRef) -> Option<Source10<'_>>;
+
+    /// What owns a source whose bytes never change while it is held (a
+    /// still, what a player shows, a clip): a backend may keep its copy
+    /// (on a GPU) as long as it holds this, and knows it by its address.
+    /// `None`: the bytes change from frame to frame (an input's grain).
+    fn owner(&self, _at: SrcRef) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
 }
 
 /// The output grains of this frame: `write` opens output `output`'s grain,
@@ -177,4 +185,9 @@ pub trait Compositor: Send {
     fn render(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Vec<OutputDrawn>;
     /// The outputs were opened or closed (their indices moved).
     fn outputs_changed(&mut self);
+    /// It could not draw (a GPU lost, out of memory): the engine draws on
+    /// the CPU from the next frame.
+    fn failed(&self) -> bool {
+        false
+    }
 }

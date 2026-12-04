@@ -15,7 +15,9 @@ mod vk;
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::compositor::config::PixelRect;
@@ -23,6 +25,7 @@ use crate::compositor::job::{Compositor, FrameJob, JobSrc, OutputDrawn, OutputSi
 use crate::compositor::kernels10::{argb_to_ycbcr10, KeyShape, ONE};
 use crate::compositor::layout::{crop_rect, Item};
 use crate::compositor::mixer10::{Layer, Mixer10};
+use crate::compositor::pool::StripPool;
 use crate::compositor::render10::{decimate, identity_shape, Keying, LayerKey10, Prepared10, WipePattern};
 use crate::compositor::scale10::{hbox_mul, HTab};
 use crate::compositor::v210;
@@ -102,11 +105,63 @@ const GROUP: u32 = 64;
 enum From {
     /// The frame's `n`-th host source
     Slot(usize),
+    /// A source kept on the GPU
+    Resident(ResidentKey),
     Target(Target),
+}
+
+/// A resident source: its owner's address and, for a clip, the frame + 1.
+type ResidentKey = (usize, usize);
+
+/// A source kept on the GPU while its owner is held (its bytes don't change).
+struct Resident {
+    buf: Buf,
+    _owner: Arc<dyn Any + Send + Sync>,
+    /// The frame it was last shown in
+    used: u64,
+}
+
+/// Frames a still stays on the GPU after it was last shown; a clip's frame
+/// goes once the next one is shown.
+const KEEP_STILL: u64 = 250;
+const KEEP_CLIP_FRAME: u64 = 1;
+
+/// Copies between host memory regions on the pool's threads.
+struct Copies(Vec<(*const u8, *mut u8, usize)>);
+
+// SAFETY: the regions are valid and disjoint for the duration of `run`.
+unsafe impl Sync for Copies {}
+
+impl Copies {
+    /// In pieces of at most 1 MB, on `pool`.
+    fn run(&self, pool: &StripPool) {
+        const PIECE: usize = 1 << 20;
+        let mut pieces: Vec<(*const u8, *mut u8, usize)> = Vec::new();
+        for &(s, d, n) in &self.0 {
+            let mut o = 0;
+            while o < n {
+                let m = PIECE.min(n - o);
+                // SAFETY: inside the region.
+                pieces.push(unsafe { (s.add(o), d.add(o), m) });
+                o += m;
+            }
+        }
+        let pieces = Copies(pieces);
+        let pieces = &pieces;
+        let f = move |i: usize| pieces.copy(i);
+        pool.run(pieces.0.len(), &f);
+    }
+
+    fn copy(&self, i: usize) {
+        let (s, d, n) = self.0[i];
+        // SAFETY: see `Copies`.
+        unsafe { std::ptr::copy_nonoverlapping(s, d, n) };
+    }
 }
 
 enum Op {
     Upload { slot: usize, at: u64, size: u64 },
+    UploadResident { key: ResidentKey, at: u64, size: u64 },
     Zero(Target),
     Copy { from: Target, to: Target },
     Fill { target: Target, off: u32, groups: (u32, u32) },
@@ -121,6 +176,12 @@ pub struct GpuCompositor {
     targets: HashMap<Target, Buf>,
     /// The host sources of a frame, in the order of [`FrameJob::host_sources`]
     slots: Vec<Buf>,
+    /// Stills, players' stills and clip frames kept on the GPU
+    resident: HashMap<ResidentKey, Resident>,
+    /// Frames drawn
+    frame: u64,
+    /// Threads for the copies in and out of host memory
+    pool: StripPool,
     staging: Option<Buf>,
     readback: Option<Buf>,
     params: Option<Buf>,
@@ -128,6 +189,25 @@ pub struct GpuCompositor {
     /// Tables per drawing's layer
     prepared: HashMap<(Target, usize), Box<Prepared10>>,
     errors: u64,
+    /// Where the last frame's time went
+    pub times: Times,
+}
+
+/// Where a frame's time went (ms).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Times {
+    /// The host sources copied into the staging buffer (CPU)
+    pub stage_in: f64,
+    /// Planning and recording the commands (CPU)
+    pub record: f64,
+    /// On the GPU: uploads, drawing, downloads
+    pub upload: f64,
+    pub draw: f64,
+    pub download: f64,
+    /// Submit to fence (wall)
+    pub wait: f64,
+    /// The outputs copied into their grains (CPU)
+    pub stage_out: f64,
 }
 
 // SAFETY: the mapped pointers are only used by the thread that owns the
@@ -138,17 +218,21 @@ impl GpuCompositor {
     /// The GPU `pick` (`MIXER_GPU`: an index or part of a name; else the
     /// first hardware one). A software device (lavapipe) only with
     /// `allow_software` (tests).
-    pub fn new(pick: Option<&str>, allow_software: bool) -> Result<GpuCompositor, String> {
+    pub fn new(pick: Option<&str>, allow_software: bool, threads: usize) -> Result<GpuCompositor, String> {
         Ok(GpuCompositor {
             vk: Vk::new(pick, allow_software)?,
             targets: HashMap::new(),
             slots: Vec::new(),
+            resident: HashMap::new(),
+            frame: 0,
+            pool: StripPool::new(threads.max(1)),
             staging: None,
             readback: None,
             params: None,
             scratch: None,
             prepared: HashMap::new(),
             errors: 0,
+            times: Times::default(),
         })
     }
 
@@ -160,6 +244,126 @@ impl GpuCompositor {
     /// Whether it is a software device (lavapipe).
     pub fn software(&self) -> bool {
         self.vk.software
+    }
+
+    /// Draw a test frame of `width × height` here and on the CPU and
+    /// compare them (docs/gpu-backend.md §5): a scaled, cropped PiP with a
+    /// border, a straight v210a key, a luma key under a soft iris wipe, a
+    /// scene shown in an output. `Err` when a sample differs by more than
+    /// one code.
+    pub fn self_test(&mut self, width: usize, height: usize) -> Result<(), String> {
+        use crate::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit};
+        use crate::compositor::cpu::CpuCompositor;
+        use crate::compositor::job::Drawing;
+        use crate::compositor::kernels10::BLACK10;
+        use crate::compositor::render10::{Source10, WipeMask};
+
+        let frames: Vec<Vec<u8>> = (0..3).map(|i| test_frame(width, height, i, i == 2)).collect();
+        struct Owned<'a>(&'a [Vec<u8>], usize, usize);
+        impl Sources for Owned<'_> {
+            fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
+                match at {
+                    SrcRef::Input(i) => Source10::new(self.0.get(i)?, self.1, self.2, i == 2),
+                    _ => None,
+                }
+            }
+        }
+        struct Grab(usize, HashMap<usize, Vec<u8>>);
+        impl OutputSink for Grab {
+            fn write(&mut self, o: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
+                let mut g = vec![0u8; self.0];
+                f(&mut g);
+                self.1.insert(o, g);
+                Ok(())
+            }
+        }
+        let sources = Owned(&frames, width, height);
+        let src = |i: usize| JobSrc::of(SrcRef::Input(i), &sources.source(SrcRef::Input(i)).expect("test frame"));
+        let mut pip = Layer::full(src(1));
+        pip.layer = CompositionLayer {
+            x: 0.61,
+            y: 0.07,
+            w: 0.31,
+            h: 0.29,
+            fit: LayerFit::Stretch,
+            crop: LayerCrop {
+                left: 0.05,
+                right: 0.1,
+                top: 0.0,
+                bottom: 0.07,
+            },
+            border: LayerBorder {
+                width: 4,
+                color: "#ffffff".into(),
+                position: BorderPosition::Outside,
+            },
+            ..Default::default()
+        };
+        let mut key = Layer::full(src(2));
+        key.keying = Keying::Linear(identity_shape());
+        let mut luma = Layer::full(src(1)).opacity(0.7);
+        luma.keying = Keying::Luma(KeyShape::luma(0.4, 0.2, false));
+        luma.mask = Some(WipeMask {
+            pattern: WipePattern::Iris,
+            progress: 0.4,
+            soft: 0.15,
+            reverse: false,
+        });
+        let mut scene = Layer::full(JobSrc::drawn(SrcRef::Scene(0), width, height));
+        scene.layer.x = 0.05;
+        scene.layer.y = 0.55;
+        scene.layer.w = 0.4;
+        scene.layer.h = 0.4;
+        scene.keying = Keying::Linear(identity_shape());
+        let mut boxed_key = Layer::full(src(2));
+        boxed_key.layer = pip.layer.clone();
+        boxed_key.layer.x = 0.1;
+        boxed_key.keying = Keying::Linear(identity_shape());
+        let job = FrameJob {
+            index: 0,
+            width,
+            height,
+            interval: 0.02,
+            parallel: false,
+            drawings: vec![
+                Drawing {
+                    target: Target::Scene(0),
+                    output: Some(1),
+                    background: Some(BLACK10),
+                    layers: vec![Layer::full(src(0)), boxed_key],
+                    over: None,
+                },
+                Drawing {
+                    target: Target::Output(0),
+                    output: None,
+                    background: Some(BLACK10),
+                    layers: vec![Layer::full(src(0)), pip, luma, scene, key],
+                    over: None,
+                },
+            ],
+        };
+        let n = v210::frame_bytes(width, height, false);
+        let mut want = Grab(n, HashMap::new());
+        CpuCompositor::new(1).render(&job, &sources, &mut want);
+        let mut got = Grab(n, HashMap::new());
+        let drawn = self.render(&job, &sources, &mut got);
+        if drawn.iter().any(|d| !d.ok) {
+            return Err("the test frame was not drawn".into());
+        }
+        let stride = v210::line_bytes(width);
+        for (o, w) in &want.1 {
+            let g = got.1.get(o).ok_or("an output of the test frame is missing")?;
+            for y in 0..height {
+                for s in 0..2 * width {
+                    let (a, b) = (v210::sample(&w[y * stride..], s), v210::sample(&g[y * stride..], s));
+                    if (a as i32 - b as i32).abs() > 1 {
+                        return Err(format!("the test frame differs from the CPU's: output {o}, row {y}, sample {s}: {b} instead of {a}"));
+                    }
+                }
+            }
+        }
+        self.errors = 0;
+        Ok(())
     }
 
     /// `buf` with at least `size` bytes.
@@ -182,33 +386,88 @@ impl GpuCompositor {
         let mut ops: Vec<Op> = Vec::new();
         let mut params: Vec<u32> = Vec::new();
 
-        // Host sources: into the staging buffer, then their slots.
+        // Host sources: those kept on the GPU as they are; the rest (and new
+        // ones to keep) into the staging buffer, then their buffers.
+        self.frame += 1;
         let host = job.host_sources();
         let frames: Vec<Option<crate::compositor::render10::Source10>> = host.iter().map(|&at| sources.source(at)).collect();
-        let slot_of: HashMap<SrcRef, usize> = host.iter().enumerate().map(|(i, &at)| (at, i)).collect();
-        let sizes: Vec<u64> = frames
-            .iter()
-            .map(|f| f.map_or(0, |s| v210::frame_bytes(s.width, s.height, s.key.is_some()) as u64))
-            .collect();
-        let total: u64 = sizes.iter().sum();
+        let mut from_of: HashMap<SrcRef, From> = HashMap::new();
+        let mut copies: Vec<(*const u8, usize, usize)> = Vec::new();
+        let mut keep: Vec<(ResidentKey, Arc<dyn Any + Send + Sync>, u64)> = Vec::new();
+        let mut total = 0u64;
+        for (i, (&at, f)) in host.iter().zip(&frames).enumerate() {
+            let Some(src) = f else { continue };
+            let n = v210::frame_bytes(src.width, src.height, src.key.is_some());
+            if let Some(owner) = sources.owner(at) {
+                let base = Arc::as_ptr(&owner) as *const () as usize;
+                let key = (base, if let SrcRef::Clip { frame, .. } = at { frame + 1 } else { 0 });
+                if let Some(r) = self.resident.get_mut(&key) {
+                    r.used = self.frame;
+                    from_of.insert(at, From::Resident(key));
+                    continue;
+                }
+                keep.push((key, owner, total));
+                from_of.insert(at, From::Resident(key));
+            } else {
+                from_of.insert(at, From::Slot(i));
+            }
+            if self.frame <= 2 {
+                tracing::debug!("GPU: source {at:?} at {:p} ({} into its page), {n} bytes", src.data.as_ptr(), src.data.as_ptr() as usize % 4096);
+            }
+            copies.push((src.data.as_ptr(), i, n));
+            total += n as u64;
+        }
+        let t0 = Instant::now();
         Self::ensure(&self.vk, &mut self.staging, total, Kind::Upload)?;
         let staging = self.staging.as_ref().unwrap();
         let mut at = 0u64;
-        for (i, f) in frames.iter().enumerate() {
-            let Some(s) = f else { continue };
-            let n = sizes[i];
-            if self.slots.len() <= i {
-                self.slots.push(self.vk.buffer(n, Kind::Device)?);
-            } else if self.slots[i].size < n {
-                let old = std::mem::replace(&mut self.slots[i], self.vk.buffer(n, Kind::Device)?);
-                self.vk.free(old);
-            }
+        let mut host_copies = Vec::new();
+        let mut kept = keep.into_iter().peekable();
+        for &(ptr, i, n) in &copies {
             // SAFETY: the staging buffer has `total` bytes, mapped.
-            unsafe { std::ptr::copy_nonoverlapping(s.data.as_ptr(), staging.ptr.add(at as usize), n as usize) };
-            ops.push(Op::Upload { slot: i, at, size: n });
-            at += n;
+            host_copies.push((ptr, unsafe { staging.ptr.add(at as usize) }, n));
+            let resident = kept.peek().is_some_and(|k| k.2 == at);
+            if resident {
+                let (key, owner, _) = kept.next().unwrap();
+                let buf = self.vk.buffer(n as u64, Kind::Device)?;
+                self.resident.insert(
+                    key,
+                    Resident {
+                        buf,
+                        _owner: owner,
+                        used: self.frame,
+                    },
+                );
+                ops.push(Op::UploadResident { key, at, size: n as u64 });
+            } else {
+                if self.slots.len() <= i {
+                    while self.slots.len() <= i {
+                        self.slots.push(self.vk.buffer(n as u64, Kind::Device)?);
+                    }
+                } else if self.slots[i].size < n as u64 {
+                    let old = std::mem::replace(&mut self.slots[i], self.vk.buffer(n as u64, Kind::Device)?);
+                    self.vk.free(old);
+                }
+                ops.push(Op::Upload { slot: i, at, size: n as u64 });
+            }
+            at += n as u64;
         }
-
+        Copies(host_copies).run(&self.pool);
+        // Stills not shown for a while, clip frames shown before, go.
+        let now = self.frame;
+        let gone: Vec<ResidentKey> = self
+            .resident
+            .iter()
+            .filter(|(k, r)| now - r.used > if k.1 > 0 { KEEP_CLIP_FRAME } else { KEEP_STILL })
+            .map(|(k, _)| *k)
+            .collect();
+        for k in gone {
+            if let Some(r) = self.resident.remove(&k) {
+                self.vk.free(r.buf);
+            }
+        }
+        self.times.stage_in = t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
         // Every frame a drawing makes or reads.
         let mut wanted: Vec<Target> = Vec::new();
         for d in &job.drawings {
@@ -252,7 +511,7 @@ impl GpuCompositor {
             // A host source that isn't there (any more) shows nothing.
             let layers: Vec<Layer<JobSrc>> = layers
                 .iter()
-                .map(|l| l.map_source(|s| (!s.at.is_host() || frames[slot_of[&s.at]].is_some()).then_some(*s)))
+                .map(|l| l.map_source(|s| (!s.at.is_host() || from_of.contains_key(&s.at)).then_some(*s)))
                 .collect();
             let plan = Mixer10::plan(&layers, width, height);
             if let Some(bg) = background {
@@ -295,7 +554,7 @@ impl GpuCompositor {
                         let from = match src.at {
                             SrcRef::Scene(k) => From::Target(Target::Scene(k)),
                             SrcRef::Me(m) => From::Target(Target::Me(m)),
-                            at => From::Slot(slot_of[&at]),
+                            at => from_of[&at],
                         };
                         let opacity = (*opacity as u32 * ONE + 127) / 255;
                         let mut lp = LayerParams::new(l, &src, prep, opacity, width, height, canvas_stride, &mut luts, &mut params);
@@ -343,17 +602,24 @@ impl GpuCompositor {
         unsafe { std::ptr::copy_nonoverlapping(params.as_ptr() as *const u8, pbuf.ptr, params.len() * 4) };
         let vk = &self.vk;
         vk.begin()?;
+        vk.stamp(0);
         let buf_of = |f: From| -> &Buf {
             match f {
                 From::Slot(i) => &self.slots[i],
+                From::Resident(k) => &self.resident[&k].buf,
                 From::Target(t) => &self.targets[&t],
             }
         };
         let mut uploads = false;
+        let mut read = false;
         for op in &ops {
             match op {
                 Op::Upload { slot, at, size } => {
                     vk.copy(staging, *at, &self.slots[*slot], 0, *size);
+                    uploads = true;
+                }
+                Op::UploadResident { key, at, size } => {
+                    vk.copy(staging, *at, &self.resident[key].buf, 0, *size);
                     uploads = true;
                 }
                 Op::Zero(t) => {
@@ -366,9 +632,10 @@ impl GpuCompositor {
         if uploads {
             vk.barrier();
         }
+        vk.stamp(1);
         for op in &ops {
             match op {
-                Op::Upload { .. } | Op::Zero(_) => {}
+                Op::Upload { .. } | Op::UploadResident { .. } | Op::Zero(_) => {}
                 Op::Copy { from, to } => {
                     vk.copy(&self.targets[from], 0, &self.targets[to], 0, frame_bytes);
                     vk.barrier();
@@ -388,13 +655,60 @@ impl GpuCompositor {
                     vk.dispatch(vk.pipelines.layer, [t, buf_of(*src), pbuf, scratch], *off, *groups);
                     vk.barrier();
                 }
-                Op::Readback { target, at } => vk.copy(&self.targets[target], 0, readback, *at, frame_bytes),
+                Op::Readback { target, at } => {
+                    if !read {
+                        vk.stamp(2);
+                        read = true;
+                    }
+                    vk.copy(&self.targets[target], 0, readback, *at, frame_bytes)
+                }
             }
         }
+        if !read {
+            vk.stamp(2);
+        }
         vk.barrier();
+        vk.stamp(3);
+        self.times.record = t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
         vk.submit_and_wait()?;
+        self.times.wait = t0.elapsed().as_secs_f64() * 1e3;
+        let st = vk.stamps();
+        self.times.upload = st[1];
+        self.times.draw = st[2] - st[1];
+        self.times.download = st[3] - st[2];
         Ok(result)
     }
+}
+
+/// A test frame: gradients with noise; with a key, a soft-edged lower third.
+fn test_frame(width: usize, height: usize, seed: u32, with_key: bool) -> Vec<u8> {
+    let mut bytes = vec![0u8; v210::frame_bytes(width, height, with_key)];
+    let stride = v210::line_bytes(width);
+    let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(7);
+    let mut row = vec![0u16; 2 * width];
+    for y in 0..height {
+        for (s, v) in row.iter_mut().enumerate() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *v = (64 + ((s / 2 * 3 + y * 5 + seed as usize * 101) % 820) as u32 + (x % 56)) as u16;
+        }
+        v210::pack(&mut bytes[y * stride..(y + 1) * stride], 0, &row);
+    }
+    if with_key {
+        let ks = v210::key_line_bytes(width);
+        let base = stride * height;
+        for y in 0..height {
+            let r = &mut bytes[base + y * ks..base + (y + 1) * ks];
+            let band = (y * 8 / height.max(1)) as u16;
+            for xx in 0..width {
+                let edge = (xx * 876 / width.max(1)) as u16;
+                v210::set_sample(r, xx, if band >= 6 { 940 } else if band == 5 { 64 + edge } else { 64 });
+            }
+        }
+    }
+    bytes
 }
 
 /// A fill over `r` (all its rows): its parameters' offset and groups.
@@ -671,6 +985,10 @@ impl Compositor for GpuCompositor {
         "gpu"
     }
 
+    fn failed(&self) -> bool {
+        self.errors > 0
+    }
+
     fn render(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Vec<OutputDrawn> {
         let started = Instant::now();
         let outputs: Vec<usize> = job
@@ -686,15 +1004,18 @@ impl Compositor for GpuCompositor {
                 let seconds = started.elapsed().as_secs_f64();
                 let rb = self.readback.as_ref().expect("read-back buffer");
                 let n = v210::frame_bytes(job.width, job.height, false);
-                list.into_iter()
+                let t0 = Instant::now();
+                let drawn = list
+                    .into_iter()
                     .map(|(o, at)| {
                         // SAFETY: the read-back buffer holds the frame at `at`;
                         // the GPU finished writing it (fence).
                         let frame = unsafe { std::slice::from_raw_parts(rb.ptr.add(at as usize), n) };
+                        let pool = &self.pool;
                         let ok = sink
                             .write(o, &mut |p| {
                                 let m = p.len().min(frame.len());
-                                p[..m].copy_from_slice(&frame[..m]);
+                                Copies(vec![(frame.as_ptr(), p.as_mut_ptr(), m)]).run(pool);
                             })
                             .is_ok();
                         OutputDrawn {
@@ -704,7 +1025,9 @@ impl Compositor for GpuCompositor {
                             ok,
                         }
                     })
-                    .collect()
+                    .collect();
+                self.times.stage_out = t0.elapsed().as_secs_f64() * 1e3;
+                drawn
             }
             Err(e) => {
                 self.errors += 1;
@@ -742,6 +1065,7 @@ impl Drop for GpuCompositor {
             .drain()
             .map(|(_, b)| b)
             .chain(self.slots.drain(..))
+            .chain(self.resident.drain().map(|(_, r)| r.buf))
             .chain([self.staging.take(), self.readback.take(), self.params.take(), self.scratch.take()].into_iter().flatten())
             .collect();
         for b in bufs {

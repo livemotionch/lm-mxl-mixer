@@ -74,6 +74,7 @@ impl Frame {
     }
 
     /// Where its bytes are (which frame a source is).
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn bytes_ptr(&self) -> *const u8 {
         self.bytes.as_ptr()
     }
