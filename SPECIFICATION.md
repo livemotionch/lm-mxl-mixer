@@ -376,8 +376,10 @@ The 10-bit renderer (`src/compositor/render10.rs`):
 ### 2.5 Tally
 
 Per source: `program` (on the programme of ME 1, through any re-entered ME, as
-background, during a transition, as a keyer's source while it is up) and
-`preview` (the preview bus of ME 1). `GET /api/v1/tally`, `lm_mixer_tally`,
+background, during a transition, as a keyer's source while it is up, and
+what a scene on air shows) and `preview` (the preview bus of ME 1 and what it
+shows: a re-entered ME's programme, a scene's visible layers, all the way
+down). `GET /api/v1/tally`, `lm_mixer_tally`,
 the WebSocket state, and TSL UMD 5.0 over UDP to `TSL_TARGETS` /
 `PUT /api/v1/tally/receivers`: one display message per source (index = source
 number − 1 in the source list), RH, text and LH tally red (programme) or green
@@ -390,7 +392,10 @@ boolean IS-07 sources on the NMOS node, each an IS-04 Source
 (`urn:x-nmos:format:data`, `event_type: boolean`), Flow (`application/json`)
 and Sender (`urn:x-nmos:transport:websocket`), labelled `In {n} Tally Program`
 and `In {n} Tally Preview` (keys `in-<n>-tally-program`, `-preview`), the
-`program` and `preview` above. The senders' IS-05 `active`:
+`program` and `preview` above; per scene `n` two more, labelled after the
+scene's output, `<MIXER_LABEL> Scene {n} Tally Program` and `… Preview` (keys
+`scene-<n>-tally-program`, `-preview`; registered and taken away with the
+scene), so the stack lights the scene's own Source. The senders' IS-05 `active`:
 `master_enable: true`, `connection_uri` `ws://<host>:<NMOS_PORT>/x-nmos/events/ws`,
 `connection_authorization: false`, `ext_is_07_source_id`,
 `ext_is_07_rest_api_url` (`http://<host>:<NMOS_PORT>/x-nmos/events/v1.0/sources/<id>/`).

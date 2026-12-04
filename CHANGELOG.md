@@ -2,6 +2,19 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.3.1
+
+- **Scenes on preview light their inputs**: preview tally (green) now follows
+  what the preview of ME 1 shows, as programme tally already did: a scene's
+  visible layers and a re-entered ME's programme, all the way down. Before,
+  only the preview bus source itself was green.
+- **A scene's own tally over IS-07**: per scene `n` two boolean IS-07 sources,
+  `<MIXER_LABEL> Scene {n} Tally Program` and `… Preview`, labelled after the
+  scene's output (`<MIXER_LABEL> Scene {n} Video`), registered and taken away
+  with the scene. The stack (lm-mxl-stack 0.3.0-dev.168 and later, descriptor
+  `api.tally_senders.output_program`) lights the scene's Source with them, so
+  a multiview tile showing the scene goes red or green too.
+
 ## 2.1.0
 
 - **Tally over IS-07** (lm-mxl-stack `docs/tally-is07.md` §4.2.1, phase 5): per

@@ -1363,6 +1363,39 @@ impl Control {
         Ok(())
     }
 
+    /// The sources `s` shows: each, plus what a re-entered ME's programme
+    /// (its keyers and DSKs too) and a scene (its visible layers) show, all
+    /// the way down. A still (past the sources) has no tally. `me` is an ME
+    /// already counted (ME 1 for its own programme).
+    fn shown(&self, outs: &[MeOut], scenes: &[SceneFrame], mut s: Vec<usize>, me: Option<usize>) -> Vec<usize> {
+        let mut seen = vec![false; outs.len()];
+        if let Some(m) = me.and_then(|m| seen.get_mut(m)) {
+            *m = true;
+        }
+        let mut k = 0;
+        while k < s.len() {
+            let i = s[k];
+            k += 1;
+            let Some(src) = self.sources.get(i) else { continue };
+            match src.kind {
+                SourceKind::Me(j) => {
+                    if let (Some(false), Some(o)) = (seen.get(j).copied(), outs.get(j)) {
+                        seen[j] = true;
+                        scene::sources_of(&o.frame.program, &o.keyers, &o.dsks, &mut s);
+                    }
+                }
+                SourceKind::Scene(j) => {
+                    if let Some(f) = scenes.get(j) {
+                        f.sources(&mut s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.retain(|&i| i < self.sources.len());
+        s
+    }
+
     /// Advance every ME to the frame at `time` (TAI ns). MEs whose
     /// programme another ME takes come first in the result's order (the
     /// last ME first); tally is updated.
@@ -1404,45 +1437,24 @@ impl Control {
                 self.sync_settings(m);
             }
         }
-        // Tally of ME 1: what its programme shows, through re-entered MEs.
-        let mut program = Vec::new();
-        let mut todo = vec![0usize];
-        let mut seen = vec![false; outs.len()];
-        while let Some(m) = todo.pop() {
-            if seen[m] {
-                continue;
+        // Tally of ME 1: what its programme shows (red) and what its preview
+        // shows (green), each through re-entered MEs and scenes.
+        let program = match outs.first() {
+            Some(o) => {
+                let mut s = Vec::new();
+                scene::sources_of(&o.frame.program, &o.keyers, &o.dsks, &mut s);
+                self.shown(&outs, &scenes, s, Some(0))
             }
-            seen[m] = true;
-            let o = &outs[m];
-            let mut s = Vec::new();
-            scene::sources_of(&o.frame.program, &o.keyers, &o.dsks, &mut s);
-            let mut k = 0;
-            while k < s.len() {
-                let i = s[k];
-                k += 1;
-                // A still (past the sources) has no tally.
-                let Some(src) = self.sources.get(i) else { continue };
-                match src.kind {
-                    SourceKind::Me(j) => todo.push(j),
-                    // What a scene on air shows is on air too (through
-                    // the scenes it shows).
-                    SourceKind::Scene(j) => {
-                        if let Some(f) = scenes.get(j) {
-                            f.sources(&mut s);
-                        }
-                    }
-                    _ => {}
-                }
-                if !program.contains(&i) {
-                    program.push(i);
-                }
-            }
-        }
-        let preview = self.mes.first().and_then(|m| m.preview());
+            None => Vec::new(),
+        };
+        let preview = match self.mes.first().and_then(|m| m.preview()) {
+            Some(p) => self.shown(&outs, &scenes, vec![p], None),
+            None => Vec::new(),
+        };
         let tally: Vec<Tally> = (0..self.sources.len())
             .map(|i| Tally {
                 program: program.contains(&i),
-                preview: preview == Some(i),
+                preview: preview.contains(&i),
             })
             .collect();
         if tally != self.tally {
@@ -1966,6 +1978,36 @@ mod tests {
         c.frame(0);
         let t: Vec<(bool, bool)> = c.tally.iter().map(|t| (t.program, t.preview)).collect();
         assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (true, false), (false, false), (false, false)]);
+    }
+
+    #[test]
+    fn a_scene_lights_what_it_shows_on_program_and_on_preview() {
+        let mut c = Control::new(&config());
+        let j = c.scene_index("scene-1").unwrap();
+        c.set_slot(j, 1, Some("in-3".into())).unwrap();
+        c.set_slot(j, 2, Some("in-4".into())).unwrap();
+        let lit = |c: &Control, program: bool| -> Vec<String> {
+            c.sources.iter().zip(&c.tally).filter(|(_, t)| if program { t.program } else { t.preview }).map(|(s, _)| s.id.clone()).collect()
+        };
+        // On preview: the scene and both its inputs green.
+        c.program(1, Some("in-1")).unwrap();
+        c.preview(1, Some("scene-1")).unwrap();
+        for t in 0..60 {
+            c.frame(t * 20_000_000);
+        }
+        assert_eq!(lit(&c, true), vec!["in-1"]);
+        assert_eq!(lit(&c, false), vec!["in-3", "in-4", "scene-1"]);
+        // Cut: the scene and both its inputs red, in-1 green.
+        c.program(1, Some("scene-1")).unwrap();
+        c.preview(1, Some("in-1")).unwrap();
+        c.frame(61 * 20_000_000);
+        assert_eq!(lit(&c, true), vec!["in-3", "in-4", "scene-1"]);
+        assert_eq!(lit(&c, false), vec!["in-1"]);
+        // A re-entered ME on preview: what its programme shows is green.
+        c.program(2, Some("in-2")).unwrap();
+        c.preview(1, Some("me-2")).unwrap();
+        c.frame(62 * 20_000_000);
+        assert_eq!(lit(&c, false), vec!["in-2", "me-2"]);
     }
 
     #[test]

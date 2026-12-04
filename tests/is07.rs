@@ -65,7 +65,8 @@ async fn a_cut_reaches_a_subscriber() {
     }
     // IS-05 active: the four parameters of §4.2.1.
     let mut subs = Vec::new();
-    for (key, label) in [("p1", "In 1 Tally Program"), ("p2", "In 2 Tally Program"), ("v1", "In 1 Tally Preview")] {
+    let scene_pvw = format!("{} Scene 1 Tally Preview", config.label);
+    for (key, label) in [("p1", "In 1 Tally Program"), ("p2", "In 2 Tally Program"), ("v1", "In 1 Tally Preview"), ("s1", scene_pvw.as_str())] {
         let id = sender(label)["id"].as_str().unwrap().to_string();
         let active = get(&format!("{base}/x-nmos/connection/v1.2/single/senders/{id}/active")).await;
         assert_eq!(active["master_enable"], true);
@@ -89,6 +90,7 @@ async fn a_cut_reaches_a_subscriber() {
     wait(&client, "p1", "in-1 on program", |s| s.value == Some(true) && s.link == Link::Ok).await;
     wait(&client, "p2", "in-2 off program", |s| s.value == Some(false)).await;
     wait(&client, "v1", "in-1 off preview", |s| s.value == Some(false)).await;
+    wait(&client, "s1", "scene 1 off preview", |s| s.value == Some(false)).await;
 
     // A cut on the grain at `t`.
     let t: u64 = 1_800_000_000 * 1_000_000_000 + 20_000_000;
@@ -102,4 +104,12 @@ async fn a_cut_reaches_a_subscriber() {
     wait(&client, "p1", "in-1 off program", |s| s.value == Some(false)).await;
     let v1 = wait(&client, "v1", "in-1 on preview", |s| s.value == Some(true)).await;
     assert_eq!(v1.origin_timestamp, Some(tally::timestamp(t)));
+
+    // A scene on preview: its own tally source (labelled after its output) goes green.
+    {
+        let mut c = shared.control();
+        c.preview(1, Some("scene-1")).unwrap();
+        c.frame(t + 20_000_000);
+    }
+    wait(&client, "s1", "scene 1 on preview", |s| s.value == Some(true)).await;
 }

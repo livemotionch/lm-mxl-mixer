@@ -2,9 +2,11 @@
 //!
 //! - **IS-07** (lm-mxl-stack `docs/tally-is07.md` §4.2.1): per mixer input
 //!   `n` two boolean IS-07 sources on the NMOS node, with WebSocket senders
-//!   labelled `In {n} Tally Program` and `In {n} Tally Preview`. Set at once
-//!   on every change of the tally, `origin_timestamp` the TAI time of the
-//!   grain the change is on.
+//!   labelled `In {n} Tally Program` and `In {n} Tally Preview`; per scene
+//!   `n` two more labelled after its output (`<label> Scene {n} Tally
+//!   Program`/`Preview`), so a scene's own Source lights in the stack. Set at
+//!   once on every change of the tally, `origin_timestamp` the TAI time of
+//!   the grain the change is on.
 //! - **TSL UMD 5.0** (UDP), as the other mxl-stack functions speak it: one
 //!   display message per source (index = source number − 1, in the order of
 //!   the source list), red on the programme of ME 1, green on its preview,
@@ -40,6 +42,22 @@ pub fn input_number(id: &str) -> Option<usize> {
     id.strip_prefix("in-")?.parse().ok()
 }
 
+/// Key of the IS-07 source of scene `n`'s programme or preview tally.
+pub fn scene_event_key(n: usize, program: bool) -> String {
+    format!("scene-{n}-tally-{}", if program { "program" } else { "preview" })
+}
+
+/// Label of scene `n`'s IS-07 tally: its output's (`<label> Scene {n}`)
+/// followed by ` Tally Program` or ` Tally Preview`.
+pub fn scene_event_label(label: &str, n: usize, program: bool) -> String {
+    format!("{label} Scene {n} Tally {}", if program { "Program" } else { "Preview" })
+}
+
+/// The number of a scene's id or output key (`scene-<n>`).
+pub fn scene_number(id: &str) -> Option<usize> {
+    id.strip_prefix("scene-")?.parse().ok()
+}
+
 /// The tally of every mixer input, as `(n, tally)` in the order of the sources.
 pub fn inputs(c: &Control) -> Vec<(usize, Tally)> {
     c.sources
@@ -49,11 +67,28 @@ pub fn inputs(c: &Control) -> Vec<(usize, Tally)> {
         .collect()
 }
 
+/// The tally of every scene, as `(n, tally)`.
+pub fn scenes(c: &Control) -> Vec<(usize, Tally)> {
+    c.sources
+        .iter()
+        .zip(&c.tally)
+        .filter_map(|(s, t)| Some((scene_number(&s.id)?, *t)))
+        .collect()
+}
+
 /// The value of each IS-07 source: `(key, value)`, two per input.
 pub fn events(inputs: &[(usize, Tally)]) -> Vec<(String, bool)> {
     inputs
         .iter()
         .flat_map(|(n, t)| [(event_key(*n, true), t.program), (event_key(*n, false), t.preview)])
+        .collect()
+}
+
+/// The value of each scene's IS-07 source: `(key, value)`, two per scene.
+pub fn scene_events(scenes: &[(usize, Tally)]) -> Vec<(String, bool)> {
+    scenes
+        .iter()
+        .flat_map(|(n, t)| [(scene_event_key(*n, true), t.program), (scene_event_key(*n, false), t.preview)])
         .collect()
 }
 
@@ -75,10 +110,31 @@ pub fn insert_sources(node: &Node, device: &str, n: usize) -> Result<(), mxl_nmo
     Ok(())
 }
 
+/// Register the two IS-07 sources of scene `n` (they start off).
+pub fn insert_scene_sources(node: &Node, device: &str, label: &str, n: usize) -> Result<(), mxl_nmos::Error> {
+    for program in [true, false] {
+        let what = if program { "on air on the programme of ME 1 (red)" } else { "on the preview of ME 1 (green)" };
+        node.insert_event_source(
+            EventSource::boolean(scene_event_key(n, program), device)
+                .label(scene_event_label(label, n, program))
+                .description(format!("Tally of scene {n}: {what}")),
+        )?;
+    }
+    Ok(())
+}
+
+/// Take scene `n`'s IS-07 sources away.
+pub fn erase_scene_sources(node: &Node, n: usize) {
+    erase_keys(node, [scene_event_key(n, true), scene_event_key(n, false)]);
+}
+
 /// Take input `n`'s IS-07 sources away.
 pub fn erase_sources(node: &Node, n: usize) {
-    for program in [true, false] {
-        let key = event_key(n, program);
+    erase_keys(node, [event_key(n, true), event_key(n, false)]);
+}
+
+fn erase_keys(node: &Node, keys: [String; 2]) {
+    for key in keys {
         for typ in [ResourceType::Sender, ResourceType::Flow, ResourceType::Source] {
             if let Err(e) = node.erase(typ, &key) {
                 tracing::warn!("NMOS: removing {typ:?} {key}: {e}");
@@ -92,7 +148,9 @@ pub fn erase_sources(node: &Node, n: usize) {
 pub fn publish(node: &Node, shared: &Shared) {
     let (values, time) = {
         let c = shared.control();
-        (events(&inputs(&c)), c.tally_time)
+        let mut v = events(&inputs(&c));
+        v.extend(scene_events(&scenes(&c)));
+        (v, c.tally_time)
     };
     let origin = if time == 0 { Timestamp::now() } else { timestamp(time) };
     for (key, value) in values {
@@ -227,6 +285,8 @@ mod tests {
             "ME re-entry, players and scenes have none"
         );
         assert_eq!(event_label(3, true), "In 3 Tally Program");
+        assert_eq!(scene_event_label("VM", 2, false), "VM Scene 2 Tally Preview");
+        assert_eq!((scene_number("scene-2"), scene_number("in-2")), (Some(2), None));
         assert_eq!(event_label(3, false), "In 3 Tally Preview");
         assert_eq!(input_number("in-12"), Some(12));
         assert_eq!(input_number("me-2"), None);
