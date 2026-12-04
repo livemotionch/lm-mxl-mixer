@@ -366,6 +366,12 @@ The 10-bit renderer (`src/compositor/render10.rs`):
   (unscaled), 2 (scaled), 6 on chroma at a soft wipe's edge over a key that
   changes within a pixel pair.
 - Fills (background, dips, borders, FTB) are BT.709 video-range colours.
+- **Compositors** (2.3): the frame is drawn by the CPU or a GPU
+  (`MIXER_BACKEND`, §4). Both take the same frame job (the drawings of the
+  frame, in order) and the same plan and filter tables; the GPU's kernels
+  (Vulkan compute) do the arithmetic above per v210 word, so the frames are
+  the same (tests: within one code, 0 samples off measured; wipe masks may
+  differ by one where the GPU rounds `f32` differently).
 
 ### 2.5 Tally
 
@@ -465,7 +471,7 @@ during a transition).
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters (an input: `flow` with its `alpha`, `alpha` drawn, `alpha_setting`), output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
 | `GET /config`, `/config/export`, `POST /config/import` | | Settings in force; the operator state as one JSON document (with the topology: an import changes it, on air or not) |
-| `GET /health` | | Status, version, frames, NMOS registration, TAI offset |
+| `GET /health` | | Status, version, frames, NMOS registration, TAI offset, compositor (`backend`, `adapter`) |
 
 `/livez` (process), `/readyz` (engine running and, with a registry, registered)
 and `/metrics` (Prometheus) are at the root. The UI is at `/`.
@@ -500,7 +506,15 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
 - Start: configuration, TAI offset check (logged as an error when the kernel
   offset isn't 37 s), scan path, state dir, libmxl, ports, output domain
   (created once, never overwritten), saved state, output flows, NMOS node,
-  saved connections, web, engine, registration.
+  saved connections, the compositor, web, engine, registration.
+- **Compositor** (2.3, `MIXER_BACKEND`): `cpu`; `gpu`, a Vulkan GPU
+  (`MIXER_GPU`: an index or part of its name; else the first hardware one;
+  never a software device) that draws a test frame at the house format
+  within one code of the CPU's, else exit 78; `auto` (default): the GPU
+  when that works, else the CPU (logged). A GPU that fails while running (a
+  frame it can't draw) hands over to the CPU between frames, for good
+  until a restart (`lm_mixer_backend_fallbacks_total`). `/health`,
+  `/state` (`engine`) and `GET /config` say which (`backend`, `adapter`).
 - Shutdown (SIGTERM, within `SHUTDOWN_TIMEOUT_S`): engine stopped (writers and
   readers released), NMOS resources deleted, state saved, own output domain
   removed with `MXL_CLEANUP_ON_EXIT`.

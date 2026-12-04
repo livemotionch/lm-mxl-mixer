@@ -235,7 +235,7 @@ impl Config {
     /// The NMOS node's settings (`NMOS_*`).
     pub fn nmos_settings(&self) -> Result<mxl_nmos::Settings, String> {
         let mut s = mxl_nmos::Settings::new(self.nmos_label.clone(), self.nmos_port);
-        s.description = "CPU vision mixer (lm-mxl-mixer)".into();
+        s.description = "Vision mixer (lm-mxl-mixer)".into();
         s.service_name_prefix = "lm-mxl-mixer".into();
         s.apply_env().map_err(|e| e.to_string())?;
         if s.seed.is_none() {

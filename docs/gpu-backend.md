@@ -5,8 +5,11 @@ topology, scenes and layouts, keyers and DSKs, media pool, transitions,
 tally, NMOS, migration) stays shared; only the per-frame drawing has a CPU
 and a GPU implementation. Same features, API, state and UI on both.
 
-Status: design (this document), the CPU measurements (§1) and the API
-measured on a GPU host (§4.1). Nothing of the backend is built yet.
+Status (2.3.0): built. The frame job and both compositors, the backend
+chosen at start (`MIXER_BACKEND`), parity tests on lavapipe and on an RTX
+4000 Ada (0 samples off), e2e at 1080p50 on the GPU passes (63 of 63).
+Measured end to end in §10: the drawing is fast, the transfers bound it.
+What is not done yet: §11.
 
 ## 1. Where the CPU runs out (measured)
 
@@ -392,3 +395,65 @@ transitions in whole frames, T-bar, keyer fades), the job carries grain
 Neither the dev VM nor the build VM has a GPU. Steps 1–4 are done without
 one (lavapipe). Step 5 runs on lm-ob1-io1 (RTX 4000 Ada, PCIe 4.0 x8),
 with nothing on air. UHD with many inputs wants a GPU on PCIe 4.0 x16.
+
+## 10. Measured end to end (2.3.0, lm-ob1-io1, 2026-12-04)
+
+`examples/bench_job` draws `bench_frame`'s show (16 inputs, two of them
+v210a, two stills, 2 scenes, 2 MEs, re-entry, 7 outputs) as one frame job
+on either compositor, from the job to the outputs' grains written. Host:
+Intel i7-14700K, RTX 4000 Ada on PCIe 4.0 x8, driver 620.70.10, in a
+`debian:trixie-slim` container. ms per frame, average:
+
+| | CPU, 4 threads | CPU, 8 threads | GPU |
+| --- | --- | --- | --- |
+| 1080p50, mix | 7.9 | 6.1 | 21.5 |
+| 1080p50, soft iris wipe | 8.4 | 6.7 | 20.0 |
+| 2160p50, mix | 30.5 | 25.0 | 83.8 |
+| 2160p50, soft iris wipe | 32.4 | 25.1 | 79.7 |
+
+Where a GPU frame goes (1080p, mix):
+
+| Stage | ms |
+| --- | --- |
+| CPU: the 16 inputs' grains copied into the staging buffer (8 threads) | 4.7 |
+| GPU: upload over PCIe (16 inputs; the stills stay on the GPU) | 7.6 |
+| GPU: **the drawing** (every scene, ME and output) | **1.8** |
+| GPU: download of the 7 outputs | 3.0 |
+| CPU: the outputs copied into their grains | 3.5 |
+| CPU: plan, tables, commands | 0.7 |
+
+At 2160p: copy in 20.8, upload 30.6, drawing 6.0, download 12.0, copy out
+13.1.
+
+- **The drawing is what the GPU is for**: 1.8 ms for a frame that costs
+  the CPU ~30 ms on one core. Every kernel is bit-exact to the CPU.
+- **On io1 the transfers bound it**: 16 inputs over an x8 link are 7.6 ms
+  one way at 1080p and 30.6 ms at 2160p (as measured with raw Vulkan and
+  CUDA in §4.1), and in series with the drawing and the copies a frame
+  takes ~20 ms. With a CPU as fast as io1's, the CPU backend is the better
+  choice there for a show this size; a lighter show runs on the GPU
+  without a missed frame (the e2e show at 1080p50).
+- **Zero copy of the inputs is not possible through MXL's API with
+  NVIDIA**: libmxl maps a reader's grains read-only, and NVIDIA's driver
+  refuses to import read-only pages (`ERROR_OUT_OF_DEVICE_MEMORY`; the next
+  allocation then fails too). It is off (`MIXER_GPU_IMPORT=1` tries it,
+  for other drivers).
+- At 2160p the inputs alone are beyond io1's link (§4.2), on the CPU's
+  side too (25 ms on 8 threads).
+
+## 11. Next
+
+In the order of what they gain on a host like io1:
+
+1. **Pipelining** (`MIXER_GPU_PIPELINE`, §7): frame N's uploads and
+   drawing while frame N−1 is read back, the copies on the pool meanwhile;
+   a frame takes about the longest stage (the 7.6 ms upload at 1080p)
+   instead of their sum, one frame more latency. And the uploads on the
+   transfer queue (the copy engine) per input as its grain is there.
+2. **Outputs without the copy**: the writer's grains are writable, so they
+   can be imported and the GPU writes into them (the output sink then opens
+   all grains first and commits them after the GPU): −3.5 ms CPU.
+3. **Inputs without the copy**: needs a writable mapping of the grains
+   (MXL's reader opens them read-only) or a driver that imports read-only
+   pages.
+4. A host with the GPU on x16 halves every transfer.
