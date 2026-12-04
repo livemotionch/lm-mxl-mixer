@@ -26,6 +26,14 @@
 //! Scaling uses the filter tables ([`Table`]: area filter down,
 //! bilinear up), vertical first (the source rows of an output row summed
 //! with the vertical weights), then horizontal per channel.
+//!
+//! **Premultiplied** (2.2): a v210a source whose fill is premultiplied by
+//! its key ([`Source10::premultiplied`]) keyed with its key plane is blended
+//! as `out = fill + (1 − α) · canvas` around the black point (Y 64, Cb/Cr
+//! 512); the layer's opacity and wipe scale fill and α together. A straight
+//! v210a source that is scaled and keyed with its key as it is (no clip,
+//! gain or invert) is premultiplied before the filter and blended the same
+//! way, so a scaled key has no fringes of the fill outside it.
 
 // Index loops over several slices at once are intentional here.
 #![allow(clippy::needless_range_loop)]
@@ -50,6 +58,9 @@ pub struct Source10<'a> {
     pub height: usize,
     /// The key plane of a v210a frame: data and stride
     pub key: Option<(&'a [u8], usize)>,
+    /// The fill is premultiplied by the key (a v210a flow tagged
+    /// `urn:x-livemotion:alpha` = `premultiplied`, or the input's setting)
+    pub premultiplied: bool,
 }
 
 impl<'a> Source10<'a> {
@@ -66,7 +77,15 @@ impl<'a> Source10<'a> {
             width,
             height,
             key,
+            premultiplied: false,
         })
+    }
+
+    /// The same frame, its fill premultiplied by its key or not (only a
+    /// frame with a key plane can be premultiplied).
+    pub fn with_premultiplied(mut self, premultiplied: bool) -> Self {
+        self.premultiplied = premultiplied && self.key.is_some();
+        self
     }
 
     #[inline]
@@ -126,6 +145,23 @@ pub enum Keying {
     Linear(KeyShape),
     /// A self key from the source's luma
     Luma(KeyShape),
+}
+
+/// The key plane as it is: 64 → transparent, 940 → opaque.
+fn identity_shape() -> KeyShape {
+    KeyShape::linear(0.0, 1.0, false)
+}
+
+/// How a layer's fill goes onto the canvas where it has a level per pixel.
+#[derive(Clone, Copy, PartialEq)]
+enum Blend {
+    /// `d + (s − d) · a`
+    Straight,
+    /// A premultiplied fill, `alpha` = key · m, the fill scaled by `m`: one
+    /// level (the opacity)
+    Premultiplied(u32),
+    /// The same, `m` per pixel (opacity and wipe) in `Scratch::m_px`
+    PremultipliedMasked,
 }
 
 /// A wipe's edge as a level per pixel: the layer shows where the pattern's
@@ -496,6 +532,9 @@ struct Scratch {
     /// Levels per pixel, then per sample
     alpha_px: Vec<u16>,
     alpha: Vec<u16>,
+    /// A premultiplied layer's opacity and wipe per pixel, then per sample
+    m_px: Vec<u16>,
+    m: Vec<u16>,
     /// Key plane samples
     key: Vec<u16>,
     /// A source row's span (UYVY), its planes (Y, Cb, Cr, key), their
@@ -611,9 +650,19 @@ fn draw_span(
     let j = (y as i32 - picture.y) as usize;
     let n = x1 - x0;
     let plain = matches!(input.keying, Keying::None) && input.mask.is_none();
+    // A premultiplied source keyed with its key: the key as it is (clip,
+    // gain and invert would not match the fill's shaping). A straight
+    // source keyed with its key as it is and scaled: premultiplied before
+    // the filter.
+    let premultiplied = match &input.keying {
+        Keying::Linear(_) if src.key.is_some() && src.premultiplied => true,
+        Keying::Linear(shape) if src.key.is_some() && !prep.unscaled => *shape == identity_shape(),
+        _ => false,
+    };
+    let linear_shape = |shape: &KeyShape| if premultiplied { identity_shape() } else { *shape };
 
     if !prep.unscaled {
-        if !filter_span(s, input, picture, j, x0, x1) {
+        if !filter_span(s, input, picture, j, x0, x1, premultiplied && !src.premultiplied) {
             return;
         }
         if plain {
@@ -629,15 +678,14 @@ fn draw_span(
                 kernels10::luma_key(&src16[..2 * n], &tables[t].1, &mut alpha[..n]);
             }
             Keying::Linear(shape) if src.key.is_some() => {
-                let t = s.table(shape);
+                let t = s.table(&linear_shape(shape));
                 let (tables, key, alpha) = (&s.tables, &s.key, &mut s.alpha_px);
                 kernels10::key_levels(&key[..n], &tables[t].1, &mut alpha[..n]);
             }
             Keying::Linear(_) => s.alpha_px[..n].fill(ONE as u16),
         }
-        apply_mask(s, input, canvas, y, x0, n);
-        kernels10::scale_alpha(&mut s.alpha_px[..n], opacity);
-        blend_runs(s, row, x0, n, None);
+        let blend = levels(s, input, canvas, y, x0, n, opacity, premultiplied);
+        blend_runs(s, row, x0, n, None, blend);
         return;
     }
 
@@ -668,31 +716,62 @@ fn draw_span(
         }
         Keying::Linear(shape) => match src.key_row(sy) {
             Some(krow) => {
+                let shape = linear_shape(shape);
                 // A key row at or below the key's start is transparent.
                 if !shape.invert && v210::max_key(krow, sx0, sx0 + n) as f32 <= shape.lo {
                     return;
                 }
                 grow(&mut s.key, n);
                 v210::unpack_key(krow, sx0, &mut s.key[..n]);
-                let t = s.table(shape);
+                let t = s.table(&shape);
                 kernels10::key_levels(&s.key[..n], &s.tables[t].1, &mut s.alpha_px[..n]);
             }
             None => s.alpha_px[..n].fill(ONE as u16),
         },
     }
-    apply_mask(s, input, canvas, y, x0, n);
-    kernels10::scale_alpha(&mut s.alpha_px[..n], opacity);
+    let blend = levels(s, input, canvas, y, x0, n, opacity, premultiplied);
     let fill = if have_fill { None } else { Some((srow, sx0, aligned)) };
-    blend_runs(s, row, x0, n, fill);
+    blend_runs(s, row, x0, n, fill, blend);
 }
 
-/// Multiply the levels by the layer's wipe mask.
-fn apply_mask(s: &mut Scratch, input: &LayerInput10, canvas: &Canvas10, y: usize, x0: usize, n: usize) {
+/// The layer's levels `s.alpha_px` (key levels in, × wipe mask × opacity
+/// out) and how to blend. A premultiplied layer keeps its opacity and wipe
+/// apart too (`m`), since they scale its fill.
+#[allow(clippy::too_many_arguments)]
+fn levels(
+    s: &mut Scratch,
+    input: &LayerInput10,
+    canvas: &Canvas10,
+    y: usize,
+    x0: usize,
+    n: usize,
+    opacity: u32,
+    premultiplied: bool,
+) -> Blend {
+    let masked = apply_mask(s, input, canvas, y, x0, n);
+    kernels10::scale_alpha(&mut s.alpha_px[..n], opacity);
+    match (premultiplied, masked) {
+        (false, _) => Blend::Straight,
+        (true, false) => Blend::Premultiplied(opacity),
+        (true, true) => {
+            grow(&mut s.m_px, n);
+            s.m_px[..n].copy_from_slice(&s.key_row[..n]);
+            kernels10::scale_alpha(&mut s.m_px[..n], opacity);
+            Blend::PremultipliedMasked
+        }
+    }
+}
+
+/// Multiply the levels by the layer's wipe mask (left in `s.key_row`).
+/// Whether it has one.
+fn apply_mask(s: &mut Scratch, input: &LayerInput10, canvas: &Canvas10, y: usize, x0: usize, n: usize) -> bool {
     if let Some(mask) = &input.mask {
         grow(&mut s.key_row, n);
         mask.row_levels(y, x0, &mut s.key_row[..n], canvas.width, canvas.height);
         kernels10::mul_alpha(&mut s.alpha_px[..n], &s.key_row[..n]);
+        return true;
     }
+    false
 }
 
 /// An unscaled, unkeyed span: copied or mixed as words when the source's
@@ -767,12 +846,24 @@ fn shifted(row: &[u8], shift: isize, len: usize) -> std::borrow::Cow<'_, [u8]> {
 /// levels in `s.alpha_px`, in runs of 48 pixels: transparent runs are
 /// skipped, opaque runs written, the rest blended. The layer's samples are
 /// `s.src`, or (`fill`) read here from the source row (`srow`, its first
-/// pixel, whether its words line up) only for the runs that show.
-fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, fill: Option<(&[u8], usize, bool)>) {
+/// pixel, whether its words line up) only for the runs that show. A
+/// premultiplied fill adds nothing where its level is 0 (its fill is black
+/// there).
+fn blend_runs(
+    s: &mut Scratch,
+    row: &mut [u8],
+    x0: usize,
+    n: usize,
+    fill: Option<(&[u8], usize, bool)>,
+    blend: Blend,
+) {
     const RUN: usize = 48;
     grow(&mut s.alpha, 2 * n);
     grow(&mut s.dst, 2 * n);
     grow(&mut s.src, 2 * n);
+    if blend != Blend::Straight {
+        grow(&mut s.m, 2 * n);
+    }
     let mut i = 0;
     while i < n {
         let m = RUN.min(n - i);
@@ -799,7 +890,19 @@ fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, fill: Option
                 kernels10::alpha_to_samples(&s.alpha_px[i..i + m], &mut s.alpha[a0..a1]);
                 let d = &mut s.dst[a0..a1];
                 v210::unpack(row, 2 * (x0 + i), d);
-                kernels10::blend16(d, &s.src[a0..a1], &s.alpha[a0..a1]);
+                match blend {
+                    Blend::Straight => kernels10::blend16(d, &s.src[a0..a1], &s.alpha[a0..a1]),
+                    Blend::Premultiplied(k) if k >= ONE => kernels10::premul16(d, &s.src[a0..a1], &s.alpha[a0..a1]),
+                    Blend::Premultiplied(k) => {
+                        // The fill at the opacity: one level, per sample.
+                        s.m[a0..a1].fill(k as u16);
+                        kernels10::premul16_m(d, &s.src[a0..a1], &s.alpha[a0..a1], &s.m[a0..a1]);
+                    }
+                    Blend::PremultipliedMasked => {
+                        kernels10::alpha_to_samples(&s.m_px[i..i + m], &mut s.m[a0..a1]);
+                        kernels10::premul16_m(d, &s.src[a0..a1], &s.alpha[a0..a1], &s.m[a0..a1]);
+                    }
+                }
                 v210::pack(row, 2 * (x0 + i), d);
             }
         }
@@ -809,7 +912,10 @@ fn blend_runs(s: &mut Scratch, row: &mut [u8], x0: usize, n: usize, fill: Option
 
 /// Filter the picture's pixels `x0..x1` of canvas row `y = picture.y + j`
 /// into `s.src` (and the key into `s.key`). `false`: nothing to draw. See
-/// [`super::scale10`] for the steps.
+/// [`super::scale10`] for the steps. `premultiply`: each source row's fill
+/// is premultiplied by its key before the filter (a straight key that is
+/// scaled).
+#[allow(clippy::too_many_arguments)]
 fn filter_span(
     s: &mut Scratch,
     input: &LayerInput10,
@@ -817,6 +923,7 @@ fn filter_span(
     j: usize,
     x0: usize,
     x1: usize,
+    premultiply: bool,
 ) -> bool {
     let prep = input.prepared;
     let src = &input.source;
@@ -851,8 +958,9 @@ fn filter_span(
         grow(&mut s.acc[c], np + pad);
         grow(&mut s.q5[c], np + pad);
     }
+    let premultiply = premultiply && key;
     if let Some((kx, ky)) = prep.boxed {
-        return filter_box(s, input, j, ox0, n, kx, ky, key, p0, np, pad);
+        return filter_box(s, input, j, ox0, n, kx, ky, key, premultiply, p0, np, pad);
     }
     // Vertical: the source rows of output row j, one after the other.
     let w = prep.y.weights(j);
@@ -878,6 +986,10 @@ fn filter_span(
         if key {
             let kr = &mut s.planes[3][..np];
             v210::unpack_key(src.key_row(sy).unwrap(), p0, kr);
+        }
+        if premultiply {
+            let [py, pcb, pcr, pk] = &mut s.planes;
+            kernels10::premultiply_planar(&mut py[..np], &mut pcb[..np / 2], &mut pcr[..np / 2], &pk[..np]);
         }
         for c in 0..nplanes {
             let (acc, row) = (&mut s.acc[c][..len(c)], &s.planes[c][..len(c)]);
@@ -927,6 +1039,7 @@ fn filter_box(
     kx: usize,
     ky: usize,
     key: bool,
+    premultiply: bool,
     p0: usize,
     np: usize,
     pad: usize,
@@ -952,6 +1065,10 @@ fn filter_box(
         }
         if key {
             v210::unpack_key(src.key_row(sy).unwrap(), p0, &mut target[3][..np]);
+        }
+        if premultiply {
+            let [py, pcb, pcr, pk] = target;
+            kernels10::premultiply_planar(&mut py[..np], &mut pcb[..np / 2], &mut pcr[..np / 2], &pk[..np]);
         }
         if t > 0 {
             for c in 0..nplanes {

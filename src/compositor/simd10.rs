@@ -271,6 +271,69 @@ pub unsafe fn blend16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16]) -> usize
     16 * rounds
 }
 
+/// A premultiplied fill over `dst`, a level per sample:
+/// `dst − (dst − black) · alpha + (src − black) [· m]`, clamped to 4–1019,
+/// black 512 / 64 for even / odd samples (the slices start at a chroma
+/// sample). Returns the samples done.
+#[target_feature(enable = "ssse3,sse4.1")]
+pub unsafe fn premul16_ssse3(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Option<&[u16]>) -> usize {
+    let mut n = dst.len().min(src.len()).min(alpha.len());
+    if let Some(m) = m {
+        n = n.min(m.len());
+    }
+    let rounds = n / 8;
+    unsafe {
+        let cap = _mm_set1_epi16(32767);
+        let black = _mm_setr_epi16(512, 64, 512, 64, 512, 64, 512, 64);
+        let (lo, hi) = (_mm_set1_epi16(4), _mm_set1_epi16(1019));
+        for r in 0..rounds {
+            let dp = dst.as_mut_ptr().add(8 * r) as *mut __m128i;
+            let d = _mm_loadu_si128(dp);
+            let s = _mm_loadu_si128(src.as_ptr().add(8 * r) as *const __m128i);
+            let a = _mm_min_epu16(_mm_loadu_si128(alpha.as_ptr().add(8 * r) as *const __m128i), cap);
+            let mut f = _mm_sub_epi16(s, black);
+            if let Some(m) = m {
+                let mv = _mm_min_epu16(_mm_loadu_si128(m.as_ptr().add(8 * r) as *const __m128i), cap);
+                f = _mm_mulhrs_epi16(f, mv);
+            }
+            let t = _mm_mulhrs_epi16(_mm_sub_epi16(d, black), a);
+            let v = _mm_add_epi16(_mm_sub_epi16(d, t), f);
+            _mm_storeu_si128(dp, _mm_min_epi16(_mm_max_epi16(v, lo), hi));
+        }
+    }
+    8 * rounds
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn premul16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Option<&[u16]>) -> usize {
+    let mut n = dst.len().min(src.len()).min(alpha.len());
+    if let Some(m) = m {
+        n = n.min(m.len());
+    }
+    let rounds = n / 16;
+    unsafe {
+        let cap = _mm256_set1_epi16(32767);
+        #[rustfmt::skip]
+        let black = _mm256_setr_epi16(512, 64, 512, 64, 512, 64, 512, 64, 512, 64, 512, 64, 512, 64, 512, 64);
+        let (lo, hi) = (_mm256_set1_epi16(4), _mm256_set1_epi16(1019));
+        for r in 0..rounds {
+            let dp = dst.as_mut_ptr().add(16 * r) as *mut __m256i;
+            let d = _mm256_loadu_si256(dp);
+            let s = _mm256_loadu_si256(src.as_ptr().add(16 * r) as *const __m256i);
+            let a = _mm256_min_epu16(_mm256_loadu_si256(alpha.as_ptr().add(16 * r) as *const __m256i), cap);
+            let mut f = _mm256_sub_epi16(s, black);
+            if let Some(m) = m {
+                let mv = _mm256_min_epu16(_mm256_loadu_si256(m.as_ptr().add(16 * r) as *const __m256i), cap);
+                f = _mm256_mulhrs_epi16(f, mv);
+            }
+            let t = _mm256_mulhrs_epi16(_mm256_sub_epi16(d, black), a);
+            let v = _mm256_add_epi16(_mm256_sub_epi16(d, t), f);
+            _mm256_storeu_si256(dp, _mm256_min_epi16(_mm256_max_epi16(v, lo), hi));
+        }
+    }
+    16 * rounds
+}
+
 /// `dst += (src − dst) · a / 32768` per sample, one level.
 #[target_feature(enable = "avx2")]
 pub unsafe fn mix16_avx2(dst: &mut [u16], src: &[u16], a: u32) -> usize {

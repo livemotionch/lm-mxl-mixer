@@ -217,6 +217,12 @@ fn main() {
     let mut dsk = Layer10::full(sk);
     dsk.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
     scene("cut + DSK lower third (v210a key)", &[full_a.clone(), dsk.clone()], false);
+    scene("cut + DSK lower third at 50% (fading)", &[full_a.clone(), dsk.clone().opacity(0.5)], false);
+    // The same graphic with a premultiplied fill (a CG on a fill+key pair).
+    let mut dsk_pm = dsk.clone();
+    dsk_pm.source = dsk_pm.source.map(|s| s.with_premultiplied(true));
+    scene("cut + DSK lower third premultiplied", &[full_a.clone(), dsk_pm.clone()], false);
+    scene("cut + DSK lower third premultiplied at 50%", &[full_a.clone(), dsk_pm.clone().opacity(0.5)], false);
     let mut luma = full_b.clone();
     luma.keying = Keying::Luma(KeyShape::luma(0.5, 0.1, false));
     scene("cut + full-screen luma key", &[full_a.clone(), luma], false);
@@ -257,6 +263,15 @@ fn main() {
             l
         })
         .collect();
+    // A keyed v210a picture in a box (a scene layer, a DVE): filtered fill
+    // and key.
+    let sk_static: Source10<'static> = unsafe { std::mem::transmute(sk) };
+    let mut keyed_pip = pip(0.1, 0.3, 0.6, sk_static);
+    keyed_pip.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
+    scene("cut + keyed v210a box 0.6 (fractional)", &[full_a.clone(), keyed_pip.clone()], false);
+    let mut keyed_pip_pm = keyed_pip;
+    keyed_pip_pm.source = keyed_pip_pm.source.map(|s| s.with_premultiplied(true));
+    scene("cut + keyed v210a box 0.6 premultiplied", &[full_a.clone(), keyed_pip_pm], false);
     scene("quad split (4 × 1:2)", &quad, false);
     scene("quad split (4 × 1:2)", &quad, true);
     // The preview mosaic (the 8-bit engine): PVW, PGM and two source

@@ -22,7 +22,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::mxlio::flowdef::InputFlow;
+use crate::control::AlphaSetting;
+use crate::mxlio::flowdef::{Alpha, InputFlow};
 use crate::mxlio::{self, Api, Clock, Grain, Instance, MxlError, VideoReader};
 
 /// Where an input's flow is.
@@ -86,6 +87,8 @@ pub struct VideoInput {
     pub state: InputState,
     pub error: Option<String>,
     pub counters: InputCounters,
+    /// The operator's setting (2.2): `auto` takes the flow's tag
+    pub alpha_setting: AlphaSetting,
 }
 
 /// The frame of an input to draw.
@@ -95,6 +98,8 @@ pub struct InputFrame {
     pub width: usize,
     pub height: usize,
     pub has_key: bool,
+    /// The fill is premultiplied by the key ([`VideoInput::alpha`])
+    pub premultiplied: bool,
 }
 
 /// MXL instances by domain directory, shared by all inputs.
@@ -143,11 +148,18 @@ impl VideoInput {
             state: InputState::NoRoute,
             error: None,
             counters: InputCounters::default(),
+            alpha_setting: AlphaSetting::Auto,
         }
     }
 
     pub fn route(&self) -> Option<&Route> {
         self.route.as_ref()
+    }
+
+    /// How its fill is drawn: the setting, or with `auto` the flow's tag
+    /// (straight without a flow).
+    pub fn alpha(&self) -> Alpha {
+        self.alpha_setting.resolve(self.flow().map(|f| f.alpha))
     }
 
     /// The flow's definition, once open.
@@ -363,6 +375,7 @@ impl VideoInput {
             width: o.flow.width,
             height: o.flow.height,
             has_key: o.flow.has_key(),
+            premultiplied: o.flow.has_key() && self.alpha_setting.resolve(Some(o.flow.alpha)) == Alpha::Premultiplied,
         })
     }
 

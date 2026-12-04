@@ -125,6 +125,22 @@ pub fn audio(id: Uuid, label: &str, description: &str, group: &str, channels: us
     .to_string()
 }
 
+/// The tag of a flow whose v210a fill is premultiplied by its key
+/// (`["premultiplied"]`; mxl-decklink 1.0.8-lm.4 and later on fill+key
+/// inputs). Without it, or with `["straight"]`, a v210a flow is straight.
+pub const ALPHA_TAG: &str = "urn:x-livemotion:alpha";
+
+/// How a v210a fill relates to its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Alpha {
+    /// The fill as it is; the key says how much of it shows
+    #[default]
+    Straight,
+    /// The fill already multiplied by its key (shaped), as a CG sends it
+    Premultiplied,
+}
+
 /// What the mixer reads from an input flow's definition.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct InputFlow {
@@ -135,6 +151,8 @@ pub struct InputFlow {
     pub rate_n: u32,
     pub rate_d: u32,
     pub interlaced: bool,
+    /// From the tag `urn:x-livemotion:alpha` (2.2); straight without it
+    pub alpha: Alpha,
 }
 
 impl InputFlow {
@@ -146,6 +164,10 @@ impl InputFlow {
         }
         let num = |k: &str| v[k].as_f64().unwrap_or(0.0) as usize;
         let interlaced = v["interlace_mode"].as_str().is_some_and(|m| m != "progressive");
+        let premultiplied = v["tags"][ALPHA_TAG]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|t| t.as_str() == Some("premultiplied")));
+        let alpha = if premultiplied && media_type == "video/v210a" { Alpha::Premultiplied } else { Alpha::Straight };
         Ok(InputFlow {
             label: v["label"].as_str().unwrap_or_default().to_string(),
             media_type,
@@ -154,6 +176,7 @@ impl InputFlow {
             rate_n: v["grain_rate"]["numerator"].as_u64().unwrap_or(0) as u32,
             rate_d: v["grain_rate"]["denominator"].as_u64().unwrap_or(1).max(1) as u32,
             interlaced,
+            alpha,
         })
     }
 
@@ -202,6 +225,24 @@ mod tests {
     }
 
     #[test]
+    fn the_alpha_tag() {
+        // As mxl-decklink writes a fill+key input with a premultiplied fill.
+        let def = |media: &str, tags: Value| {
+            json!({"media_type": media, "frame_width": 1920, "frame_height": 1080, "interlace_mode": "progressive",
+                   "grain_rate": {"numerator": 50, "denominator": 1}, "tags": tags})
+            .to_string()
+        };
+        let tagged = json!({"urn:x-nmos:tag:grouphint/v1.0": ["cg:Video"], "urn:x-livemotion:alpha": ["premultiplied"]});
+        assert_eq!(InputFlow::parse(&def("video/v210a", tagged.clone())).unwrap().alpha, Alpha::Premultiplied);
+        assert_eq!(InputFlow::parse(&def("video/v210a", json!({"urn:x-livemotion:alpha": ["straight"]}))).unwrap().alpha, Alpha::Straight);
+        assert_eq!(InputFlow::parse(&def("video/v210a", json!({}))).unwrap().alpha, Alpha::Straight);
+        // No key, nothing premultiplied.
+        assert_eq!(InputFlow::parse(&def("video/v210", tagged)).unwrap().alpha, Alpha::Straight);
+        let v: Value = serde_json::to_value(Alpha::Premultiplied).unwrap();
+        assert_eq!(v, "premultiplied");
+    }
+
+    #[test]
     fn video_defs_parse_back() {
         let f = VideoFormat::parse("1080p50").unwrap();
         let id = Uuid::new_v4();
@@ -212,6 +253,7 @@ mod tests {
         assert!(!input.has_key() && input.unsupported().is_none());
         let def = video(id, "VM Key", "", "VM", &f, true);
         assert!(InputFlow::parse(&def).unwrap().has_key());
+        assert_eq!(InputFlow::parse(&def).unwrap().alpha, Alpha::Straight);
         let v: Value = serde_json::from_str(&audio(id, "a", "", "VM", 2)).unwrap();
         assert_eq!(v["channel_count"], 2);
         assert!(InputFlow::parse(&audio(id, "a", "", "VM", 2)).is_err());

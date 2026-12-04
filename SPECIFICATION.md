@@ -32,7 +32,13 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
 - Video receivers `in-1` … (`VM In n Video`), as many as the topology has
   (§1.5). Each accepts `video/v210` and `video/v210a` (video with a key: a
   browser graphic, a playout with alpha, …); a key on a v210a input uses its
-  alpha (§2.3). 1.2: there are no key inputs of their own (`key-n`, `VM Key n
+  alpha (§2.3). A v210a flow whose definition has the tag
+  `urn:x-livemotion:alpha` = `["premultiplied"]` (2.2; mxl-decklink writes it
+  on fill+key inputs) carries a premultiplied fill; without the tag, or with
+  `["straight"]`, the fill is straight. The tag is read from the MXL flow
+  definition the mixer opens (the same flow as the IS-04 flow of the
+  sender), so it follows every IS-05 activation. `PATCH /sources/{id}`
+  `alpha` overrides it per input (§2.3). 1.2: there are no key inputs of their own (`key-n`, `VM Key n
   Video`): a saved state, its saved IS-05 connections and a config import of
   an older mixer turn each key input into the next input (after the highest),
   with every reference to it and its route.
@@ -181,8 +187,37 @@ background, under the DSKs. Downstream keyers (`MIXER_DSKS`,
   fractions) and an outside `border` (`width` px, `color`);
 - `rate_ms`: the time of AUTO; ON/OFF (cut) is immediate.
 
-Keys are straight (not premultiplied), as MXL's v210a defines them; a
-chroma sample takes the mean level of its two pixels.
+**Straight and premultiplied** (2.2). A v210a fill is straight unless its
+flow says it is premultiplied (§1.3). Each input has an `alpha` setting:
+`auto` (default: as the flow says), `straight` or `premultiplied`
+(`PATCH /sources/{id}`, saved with the state). The state shows the setting
+in `sources[].alpha` and what is drawn in `engine.inputs[].alpha`
+(`straight` or `premultiplied`; `flow.alpha` is what the flow says; no flow:
+straight). Stills, clips and media players are straight.
+
+- A straight key: `out = d + (fill − d) · α`, per sample.
+- A premultiplied key: `out = fill' + (1 − α) · d` around the black point,
+  `Y = Y' + (1 − α)(d − 64)`, `Cb/Cr = C' + (1 − α)(d − 512)`, clamped to
+  4–1019. An opacity, a fade (AUTO, ties, scene layer fades) and a wipe
+  scale fill' and α together. Where α is 0 nothing is added (a
+  premultiplied fill is black there).
+- Every key that uses the key plane (`auto` and `linear` keyers and DSKs,
+  scene layers keyed `alpha`, upstream keyers with a DME box) takes the
+  source's kind into account. A premultiplied source is keyed with its key
+  as it is: `clip`, `gain` and `invert` are not used (they would not match how
+  the fill is shaped, as on a hardware switcher's premultiplied key).
+- Scaled (a scene layer's box, a DME): a premultiplied source is filtered as
+  it is. A straight source keyed with its key as it is (`auto`, or `linear`
+  without clip, gain or invert) is premultiplied before the filter and
+  blended as premultiplied, so a scaled key has no fringe of the fill
+  outside it. With clip, gain or invert a scaled straight key is filtered
+  straight, as before 2.1.
+- A luma key, and a source on a bus or keyed `none`, take the fill as it
+  is: a premultiplied fill is darker where it is transparent, so a luma key
+  keys those parts out with the dark, and a bus shows the graphic over
+  black.
+
+A chroma sample takes the mean level of its two pixels.
 
 ### 2.3a SuperSource (until 1.2)
 
@@ -326,6 +361,10 @@ The 10-bit renderer (`src/compositor/render10.rs`):
   `MIXER_DECIMATE=0` reads every row.
 - Blends: `d + (s − d)·a` per sample in Q15, rounded; within ±1 of a float
   reference for unscaled layers, ±2 scaled (tests `tests10.rs`).
+  Premultiplied (2.2): `d − (d − black)·a + (s − black)[·m]` in Q15. The
+  same graphic straight and premultiplied gives the same picture within 1
+  (unscaled), 2 (scaled), 6 on chroma at a soft wipe's edge over a key that
+  changes within a pixel pair.
 - Fills (background, dips, borders, FTB) are BT.709 video-range colours.
 
 ### 2.5 Tally
@@ -394,7 +433,7 @@ during a transition).
 | `GET /keyers` | | All keyers |
 | `PATCH /keyers/{id}` | partial keyer settings (§2.3), `enabled` (FlowXer: on/off) | Keyer settings |
 | `POST /keyers/{id}/auto`, `/keyers/{id}/cut` | `{on?}` | Fade or cut on/off (toggle without `on`) |
-| `PATCH /sources/{id}` | `{label}` | Button and TSL label; empty: its own name again (`In 3`, `MP 1`, the state's `name`) |
+| `PATCH /sources/{id}` | `{label?, alpha?}` | Button and TSL label; empty: its own name again (`In 3`, `MP 1`, the state's `name`). `alpha` (2.2, inputs only, else 400): `auto`, `straight` or `premultiplied` (§2.3) |
 | `PUT /sources/order` | `{order: [id, …]}` | The order of the buses' buttons: these first, the rest after in the order they had; an id that is no source is left out, one given twice is refused (400). The engine's own order (ids) does not move |
 | `GET /layouts` | | The layouts: `[{id, name, background, layers}]` (also `layouts` in the state) |
 | `POST /layouts` | `{id?, name, background?, layers?}` or `{id?, name, from: scene-n}` | Add a layout (`id` default `layout-<n>`; `from`: that scene's layers and background, it is then in the layout); answers the state with `layout`, the id |
@@ -423,7 +462,7 @@ during a transition).
 | `GET /media/clips/{n}/strip` | | Its filmstrip: 10 frames evenly through it, 160 × 90 each, side by side (PNG with alpha), to set the cut on |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
 | `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
-| `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters, output counters and mix times |
+| `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters (an input: `flow` with its `alpha`, `alpha` drawn, `alpha_setting`), output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
 | `GET /config`, `/config/export`, `POST /config/import` | | Settings in force; the operator state as one JSON document (with the topology: an import changes it, on air or not) |
 | `GET /health` | | Status, version, frames, NMOS registration, TAI offset |
@@ -434,7 +473,8 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 ### 3.2 Saved state
 
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
-shutdown): the topology (§1.5), source labels and their order, per ME the buses, transition, ties, FTB time and the
+shutdown): the topology (§1.5), source labels and their order, the inputs'
+`alpha` settings that aren't `auto` (2.2), per ME the buses, transition, ties, FTB time and the
 keyer settings, the scenes, the layouts, what each media player shows, the TSL
 receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.

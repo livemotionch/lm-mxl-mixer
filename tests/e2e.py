@@ -7,7 +7,8 @@ IS-05 API, drives it over its REST API and checks the pixels of its PGM, PVW and
 clean-feed flows with `mxl-grab`:
 
   cut, mix (T-bar halfway), hard wipe (T-bar), auto mix to the end, DSK (linear
-  key from the v210a source) on PGM but not on the clean feed, FTB, the
+  key from the v210a source) on PGM but not on the clean feed, a premultiplied
+  fill+key source (its flow's tag, the state, the override), FTB, the
   programme of a second ME re-entered into ME 1, a PiP box, an input and an
   ME added and removed at run time (receivers, senders, pictures), a scene
   (layers keyed with their alpha, its own output, on PGM, tally), no missed
@@ -105,10 +106,14 @@ def main():
     key = subprocess.Popen([f"{BIN}/mxl-pattern", f"{ROOT}/keysrc", "--flows", "1", "--format", FMT, "--key",
                             "--label", "E2E Key", "--seed", "e2e-key"], stdout=subprocess.PIPE, text=True)
     procs.append(key)
+    keypm = subprocess.Popen([f"{BIN}/mxl-pattern", f"{ROOT}/keypm", "--flows", "1", "--format", FMT, "--key",
+                              "--premultiplied", "--label", "E2E PM", "--seed", "e2e-keypm"], stdout=subprocess.PIPE, text=True)
+    procs.append(keypm)
     lines = [pat.stdout.readline().split() for _ in range(6)]
     flows = [l[0] for l in lines if l[-1] != "Audio"]
     audio_flows = [l[0] for l in lines if l[-1] == "Audio"]
     key_flow = key.stdout.readline().split()[0]
+    keypm_flow = keypm.stdout.readline().split()[0]
     env.update({
         "MXL_DOMAIN_SCAN_PATH": ROOT, "MXL_OUTPUT_DOMAIN_DIR": f"{ROOT}/mixer", "MIXER_STATE_DIR": f"{ROOT}/state",
         "MIXER_FORMAT": FMT, "MIXER_INPUTS": "4", "MIXER_KEY_INPUTS": "1", "MIXER_MES": "2",
@@ -229,7 +234,48 @@ def main():
     cl_third = clean(third)[0]
     check("DSK keyed in the lower third", near(p_third, C[0]) and near(p_c, C[2]), f"{p_third} {p_c}")
     check("clean feed without the DSK", near(cl_third, C[2]), f"{cl_third}")
+    band = (W // 2, H * 37 // 40)
+    p_band = pgm(band)[0]
+    check("DSK: the straight key's band at half", near(p_band, mid(C[0], C[2]), 3), f"{p_band} vs {mid(C[0], C[2])}")
     call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": False}); settle()
+
+    # 2.1: a premultiplied fill+key source (a CG through mxl-decklink): its
+    # flow is tagged; the DSK composites it as premultiplied, the same picture.
+    keypm_domain = json.load(open(f"{ROOT}/keypm/domain_def.json"))["id"]
+    route("VM In 4 Video", keypm_domain, keypm_flow)
+    time.sleep(1.5)
+    st = call("GET", f"{API}/state")
+    in4 = next(i for i in st["engine"]["inputs"] if i["id"] == "in-4")
+    src4 = next(s for s in st["sources"] if s["id"] == "in-4")
+    check("premultiplied: the flow's tag read, in the state", in4["flow"]["alpha"] == "premultiplied"
+          and in4["alpha"] == "premultiplied" and in4["alpha_setting"] == "auto" and src4["alpha"] == "auto", f"{in4} {src4}")
+    call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": True}); settle()
+    p_third, p_band, p_c = pgm(third, band, c)
+    check("premultiplied DSK: opaque, half and transparent as the straight one",
+          near(p_third, C[0]) and near(p_band, mid(C[0], C[2]), 3) and near(p_c, C[2]), f"{p_third} {p_band} {p_c}")
+    # The override: drawn straight, the shaped fill shows darker in the band.
+    call("PATCH", f"{API}/sources/in-4", {"alpha": "straight"}); time.sleep(0.8)
+    p_band = pgm(band)[0]
+    # Straight over input 3: (fill + canvas) / 2, the fill shaped to half.
+    want = tuple((b + (x - b) / 2 + y) / 2 for x, y, b in zip(C[0], C[2], BLACK))
+    st = call("GET", f"{API}/state")
+    in4 = next(i for i in st["engine"]["inputs"] if i["id"] == "in-4")
+    check("alpha override: straight", near(p_band, want, 3) and in4["alpha"] == "straight"
+          and next(s for s in st["sources"] if s["id"] == "in-4")["alpha"] == "straight", f"{p_band} vs {want}; {in4['alpha']}")
+    try:
+        call("PATCH", f"{API}/sources/in-1", {"alpha": "sometimes"})
+        check("alpha: a wrong value is refused", False)
+    except RuntimeError as e:
+        check("alpha: a wrong value is refused", " 4" in str(e)[:40] or "422" in str(e) or "400" in str(e), str(e))
+    try:
+        call("PATCH", f"{API}/sources/me-2", {"alpha": "straight"})
+        check("alpha: only inputs", False)
+    except RuntimeError as e:
+        check("alpha: only inputs", ": 400 " in str(e), str(e))
+    call("PATCH", f"{API}/sources/in-4", {"alpha": "auto"})
+    call("POST", f"{API}/keyers/me-1-dsk-1/cut", {"on": False})
+    route("VM In 4 Video", key_domain, key_flow)
+    time.sleep(1.5)
 
     # A still straight on a key (no media player): left half opaque yellow, right half transparent.
     yellow = COLOURS[3]

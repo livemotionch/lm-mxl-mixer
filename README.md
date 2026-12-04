@@ -60,6 +60,12 @@ its audio bars from "VM PGM Audio") and preview.*
   source's alpha when it has one, else its luma), and a key, DSK, scene layer
   or slot takes a still of the media pool straight (`still-<n>`),
   without a media player.
+- **Premultiplied fills** (2.2): a v210a flow tagged
+  `urn:x-livemotion:alpha` = `premultiplied` (a CG through mxl-decklink's
+  fill+key input) is composited as premultiplied, `fill + (1 − α) ·
+  background`; fades scale fill and key together. Per input `auto` (the
+  flow's tag), `straight` or `premultiplied` (`PATCH /sources/in-n`). A
+  straight key that is scaled is premultiplied before the filter: no fringes.
 - **Topology at run time**: inputs, MEs (each with its own
   keyers and DSKs), media players and scenes are added and removed
   over the API (`PUT /api/v1/topology`, lists of numbers: any one goes, not
@@ -183,6 +189,7 @@ curl -X PATCH $U/topology -H "$J" -d '{"mes":[{"keyers":[1,2],"dsks":[1,2]},{"ke
 curl -X POST $U/scenes/scene-1/layout -H "$J" -d '{"layout":"three"}'  # 2-up → 3-up, slots kept
 curl -X PUT $U/scenes/scene-1/slots/2 -H "$J" -d '{"source":"in-4"}'  # slot 2 shows In 4
 curl -X PATCH $U/sources/scene-1 -H "$J" -d '{"label":"Split"}'       # rename ("" : its own name again)
+curl -X PATCH $U/sources/in-5 -H "$J" -d '{"alpha":"premultiplied"}'   # its fill is premultiplied (auto: the flow's tag)
 curl -X PUT $U/sources/order -H "$J" -d '{"order":["mp-1","in-1"]}'    # MP 1, In 1 first on the buses
 curl $U/state; curl http://HOST:8180/metrics
 ```
@@ -276,7 +283,7 @@ Per-scene costs on one thread are in [docs/v210.md](docs/v210.md).
 ## Tests
 
 ```bash
-cargo test --release                       # unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL, IS-07 tally; tests/is07.rs
+cargo test --release                       # unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL, IS-07 tally, premultiplied keys; tests/is07.rs
 cargo run --release --example bench10      # renderer benchmarks (scenes, grids of 4/8/16 sources, preview mosaic)
 BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mxl/e2e
 ```
@@ -295,7 +302,8 @@ BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mx
   and the mixer on a tmpfs; routing over the mixer's IS-05 API; pixel and level
   checks on PGM, PVW, clean and programme audio with `mxl-grab` through a cut,
   T-bar mix (and its equal-power audio), hard wipe, auto mix, linear DSK (not on
-  the clean feed), PiP, re-entry and its tally, FTB (black and silent); no
+  the clean feed), a premultiplied fill+key source (its tag, the state, the
+  override), PiP, re-entry and its tally, FTB (black and silent); no
   missing PGM grains; metrics; config export and import; SIGTERM (exit 143) and
   a restart that restores state and routes. 26 checks, all passing on the VM.
 - **Tools** in the image: `mxl-pattern` (TAI-locked v210/v210a/audio test

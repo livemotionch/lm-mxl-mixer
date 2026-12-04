@@ -134,7 +134,9 @@ struct OnAir {
 
 #[derive(Deserialize)]
 struct LabelBody {
-    label: String,
+    label: Option<String>,
+    /// 2.2, inputs: `auto`, `straight` or `premultiplied`
+    alpha: Option<crate::control::AlphaSetting>,
 }
 
 #[derive(Deserialize)]
@@ -364,7 +366,18 @@ async fn push(app: App, mut socket: WebSocket) {
 }
 
 async fn label(State(app): State<App>, Path(id): Path<String>, Json(b): Json<LabelBody>) -> ApiResult {
-    command(&app, |c| c.set_label(&id, &b.label))
+    command(&app, |c| {
+        if b.label.is_none() && b.alpha.is_none() {
+            return Err(CommandError::bad("nothing to change: label or alpha"));
+        }
+        if let Some(alpha) = b.alpha {
+            c.set_alpha(&id, alpha)?;
+        }
+        match &b.label {
+            Some(label) => c.set_label(&id, label),
+            None => Ok(()),
+        }
+    })
 }
 
 async fn order(State(app): State<App>, Json(b): Json<OrderBody>) -> ApiResult {

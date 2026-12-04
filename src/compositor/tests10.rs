@@ -594,3 +594,206 @@ fn decimated_downscales_read_every_nth_row() {
     }
 }
 
+
+impl Frame {
+    /// The same picture with its fill premultiplied by its key (in floating
+    /// point, rounded): `black + (v − black) · α`, a chroma sample with the
+    /// mean α of its two pixels. What a CG sends on a fill+key pair.
+    fn premultiplied(&self) -> Frame {
+        let key = self.key.as_ref().expect("a key");
+        let alpha = |k: u16| ((k as f64 - 64.0) / 876.0).clamp(0.0, 1.0);
+        let samples = self
+            .samples
+            .iter()
+            .zip(key)
+            .map(|(row, k)| {
+                (0..row.len())
+                    .map(|s| {
+                        let x = s / 2;
+                        let (a, b) = if s % 2 == 1 {
+                            (alpha(k[x]), 64.0)
+                        } else {
+                            let p = 2 * (s / 4);
+                            ((alpha(k[p]) + alpha(k[(p + 1).min(k.len() - 1)])) / 2.0, 512.0)
+                        };
+                        (b + (row[s] as f64 - b) * a).round() as u16
+                    })
+                    .collect()
+            })
+            .collect();
+        Frame::from_samples(self.width, self.height, samples, self.key.clone())
+    }
+}
+
+/// A layer of `f` keyed with its key plane as it is, premultiplied or not.
+fn keyed<'a>(f: &'a Frame, layer: CompositionLayer, premultiplied: bool) -> (Layer10<'a>, Option<&'a Frame>) {
+    let (mut l, f) = with_source(f, layer);
+    l.source = l.source.map(|s| s.with_premultiplied(premultiplied));
+    l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
+    (l, f)
+}
+
+/// The same graphic composited straight and premultiplied gives the same
+/// picture, within the rounding of the premultiplied fill: unscaled (also
+/// moved off the v210 words), faded, wiped, and scaled (where the straight
+/// fill is premultiplied before the filter).
+#[test]
+fn premultiplied_matches_straight() {
+    let mut rng = Lcg(11);
+    let (w, h) = (100, 6);
+    let bg = Frame::random(w, h, false, &mut rng);
+    let straight = Frame::random(w, h, true, &mut rng);
+    let premul = straight.premultiplied();
+    let pool = StripPool::new(3);
+    let mut boxes = vec![CompositionLayer { fit: LayerFit::Stretch, ..Default::default() }];
+    // Unscaled, moved by pixels that do and don't line up with words.
+    for dx in [-6, 2, 4, 10] {
+        boxes.push(CompositionLayer {
+            x: dx as f64 / w as f64,
+            y: 1.0 / h as f64,
+            fit: LayerFit::Stretch,
+            ..Default::default()
+        });
+    }
+    // Scaled: down, up, fractional, cropped.
+    for (x, y, bw, bh) in [(0.1, 0.0, 0.5, 0.5), (0.0, 0.0, 1.3, 1.5), (0.22, 0.17, 0.61, 0.73)] {
+        boxes.push(CompositionLayer { x, y, w: bw, h: bh, fit: LayerFit::Stretch, ..Default::default() });
+    }
+    boxes.push(CompositionLayer {
+        x: 0.05,
+        w: 0.7,
+        h: 0.9,
+        fit: LayerFit::Stretch,
+        crop: LayerCrop { left: 0.1, right: 0.2, top: 0.0, bottom: 0.3 },
+        ..Default::default()
+    });
+    let masks = [
+        None,
+        Some(WipeMask { pattern: WipePattern::Iris, progress: 0.6, soft: 0.3, reverse: false }),
+    ];
+    for (b, layer) in boxes.iter().enumerate() {
+        for alpha in [1.0, 0.5, 0.13] {
+            for mask in &masks {
+                let mut layer = layer.clone();
+                layer.alpha = alpha;
+                let draw = |f: &Frame, premultiplied: bool| {
+                    let (mut l, f) = keyed(f, layer.clone(), premultiplied);
+                    l.mask = *mask;
+                    let layers = vec![with_source(&bg, CompositionLayer::default()), (l, f)];
+                    let bytes = render(&layers, w, h, None);
+                    assert!(render(&layers, w, h, Some(&pool)) == bytes, "box {b}: parallel");
+                    read_canvas(&bytes, w, h)
+                };
+                let what = format!("box {b} opacity {alpha} mask {}", mask.is_some());
+                // A soft wipe's level changes between the two pixels of a
+                // chroma pair, and so does the random key: the pair's
+                // chroma takes mean(α) · mean(m) premultiplied and mean(α ·
+                // m) straight. Within 2 elsewhere.
+                let tolerance = if mask.is_some() { 6 } else { 2 };
+                compare(&draw(&premul, true), &draw(&straight, false), tolerance, &what);
+                // Unscaled straight keys are blended straight: the float
+                // reference.
+                if b < 5 {
+                    let (mut l, f) = keyed(&straight, layer.clone(), false);
+                    l.mask = *mask;
+                    let layers = vec![with_source(&bg, CompositionLayer::default()), (l, f)];
+                    compare(&draw(&straight, false), &reference(&layers, w, h), 1, &what);
+                }
+            }
+        }
+    }
+}
+
+/// A premultiplied source keys with its key as it is: clip, gain and invert
+/// are not used (they would not match how its fill is shaped).
+#[test]
+fn premultiplied_keys_ignore_clip_gain_and_invert() {
+    let mut rng = Lcg(12);
+    let (w, h) = (96, 4);
+    let bg = Frame::random(w, h, false, &mut rng);
+    let premul = Frame::random(w, h, true, &mut rng).premultiplied();
+    let draw = |shape: KeyShape| {
+        let (mut l, f) = keyed(&premul, CompositionLayer::default(), true);
+        l.keying = Keying::Linear(shape);
+        read_canvas(&render(&[with_source(&bg, CompositionLayer::default()), (l, f)], w, h, None), w, h)
+    };
+    let plain = draw(KeyShape::linear(0.0, 1.0, false));
+    compare(&draw(KeyShape::linear(0.3, 2.0, false)), &plain, 0, "clip and gain");
+    compare(&draw(KeyShape::linear(0.0, 1.0, true)), &plain, 0, "invert");
+}
+
+/// A straight key that is scaled has no fringe of the fill where it is
+/// transparent: a black graphic whose (unseen) fill is white outside its
+/// key, over black, stays black at every scale.
+#[test]
+fn scaled_straight_keys_have_no_fringes() {
+    let (w, h) = (96, 8);
+    let (sw, sh) = (192, 16);
+    let samples: Vec<Vec<u16>> = (0..sh)
+        .map(|_| (0..2 * sw).map(|s| if s % 2 == 0 { 512 } else { 940 }).collect())
+        .collect();
+    // An opaque box in the middle with a soft edge; outside it, the white
+    // fill is transparent.
+    let key: Vec<Vec<u16>> = (0..sh)
+        .map(|y| {
+            (0..sw)
+                .map(|x| {
+                    let inside = (40..150).contains(&x) && (4..12).contains(&y);
+                    let edge = (38..152).contains(&x) && (3..13).contains(&y);
+                    if inside { 940 } else if edge { 502 } else { 64 }
+                })
+                .collect()
+        })
+        .collect();
+    let mut samples = samples;
+    for y in 0..sh {
+        for x in 0..sw {
+            if key[y][x] == 940 {
+                samples[y][2 * x + 1] = 64;
+            }
+        }
+    }
+    let f = Frame::from_samples(sw, sh, samples, Some(key));
+    for (x, bw, bh) in [(0.0, 1.0, 1.0), (0.1, 0.37, 0.61), (0.0, 1.7, 1.3)] {
+        let layer = CompositionLayer { x, w: bw, h: bh, fit: LayerFit::Stretch, ..Default::default() };
+        let layers = vec![(Layer10::color(0xFF00_0000, 1.0), None), keyed(&f, layer, false)];
+        let got = read_canvas(&render(&layers, w, h, None), w, h);
+        // The fill where the key shows is black (64); the white outside
+        // must not bleed in. The edge pixels (α ½) have a white fill, which
+        // shows at ½: 64 + 438.
+        let worst = got.iter().flat_map(|r| r.iter().skip(1).step_by(2)).copied().max().unwrap();
+        assert!(worst <= 64 + 438 + 2, "box {bw}x{bh}: luma up to {worst}");
+    }
+    // Without the soft edge (key 64 or 940 only) it is black everywhere.
+    let hard: Vec<Vec<u16>> = f.key.as_ref().unwrap().iter().map(|r| r.iter().map(|&k| if k == 940 { 940 } else { 64 }).collect()).collect();
+    let mut samples = f.samples.clone();
+    for (y, r) in hard.iter().enumerate() {
+        for (x, &k) in r.iter().enumerate() {
+            samples[y][2 * x + 1] = if k == 940 { 64 } else { 940 };
+        }
+    }
+    let f = Frame::from_samples(sw, sh, samples, Some(hard));
+    for (x, bw, bh) in [(0.1, 0.37, 0.61), (0.0, 0.5, 0.5), (0.0, 1.7, 1.3)] {
+        let layer = CompositionLayer { x, w: bw, h: bh, fit: LayerFit::Stretch, ..Default::default() };
+        let layers = vec![(Layer10::color(0xFF00_0000, 1.0), None), keyed(&f, layer, false)];
+        let got = read_canvas(&render(&layers, w, h, None), w, h);
+        let worst = got.iter().flat_map(|r| r.iter().skip(1).step_by(2)).copied().max().unwrap();
+        assert!(worst <= 66, "hard box {bw}x{bh}: luma up to {worst} (a fringe of the fill)");
+    }
+}
+
+/// A luma key of a premultiplied source keys its fill as it is (darker
+/// where it is transparent), the same as the bytes of a straight source.
+#[test]
+fn luma_keys_of_premultiplied_fills_key_the_fill_as_it_is() {
+    let mut rng = Lcg(13);
+    let (w, h) = (96, 4);
+    let bg = Frame::random(w, h, false, &mut rng);
+    let premul = Frame::random(w, h, true, &mut rng).premultiplied();
+    let draw = |premultiplied: bool| {
+        let (mut l, f) = keyed(&premul, CompositionLayer::default(), premultiplied);
+        l.keying = Keying::Luma(KeyShape::luma(0.2, 0.3, false));
+        read_canvas(&render(&[with_source(&bg, CompositionLayer::default()), (l, f)], w, h, None), w, h)
+    };
+    compare(&draw(true), &draw(false), 0, "luma key");
+}

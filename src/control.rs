@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::Config;
+use crate::mxlio::flowdef::Alpha;
 use crate::engine::scene::{self, KeyerConfig};
 use crate::engine::scenes::{Layout, SceneConfig, SceneFrame, SceneRuntime, MAX_LAYERS, MAX_LAYOUTS, MAX_SLOTS};
 use crate::compositor::config::parse_color;
@@ -31,6 +32,29 @@ pub enum SourceKind {
     MediaPlayer(usize),
     /// Scene `index` (0-based): layers, also an output
     Scene(usize),
+}
+
+/// How an input's v210a fill is drawn (2.2, `PATCH /sources/{id}`
+/// `alpha`): `auto` as its flow says (the tag `urn:x-livemotion:alpha`),
+/// or straight or premultiplied whatever the flow says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaSetting {
+    #[default]
+    Auto,
+    Straight,
+    Premultiplied,
+}
+
+impl AlphaSetting {
+    /// What is drawn, given what the flow says (`None`: no flow open).
+    pub fn resolve(self, flow: Option<Alpha>) -> Alpha {
+        match self {
+            AlphaSetting::Auto => flow.unwrap_or_default(),
+            AlphaSetting::Straight => Alpha::Straight,
+            AlphaSetting::Premultiplied => Alpha::Premultiplied,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,6 +225,9 @@ pub struct Saved {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scenes: Vec<SceneConfig>,
     pub tally_targets: Vec<String>,
+    /// Inputs whose alpha isn't `auto`, by id (2.2)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub alpha: BTreeMap<String, AlphaSetting>,
 }
 
 /// Tally of a source.
@@ -234,6 +261,8 @@ pub struct FrameAll {
     /// the sources (`sources.len() + n - 1`) is one of them ([`Control::resolve`])
     pub stills: Vec<Option<StillRef>>,
     pub clips: Vec<Option<ClipRef>>,
+    /// Each input's alpha setting (inputs in the engine's order)
+    pub input_alpha: Vec<AlphaSetting>,
 }
 
 pub struct Control {
@@ -259,6 +288,8 @@ pub struct Control {
     pub players: Vec<PlayerConfig>,
     /// The media pool's clip slots
     pub clips: Vec<Option<ClipRef>>,
+    /// Inputs whose alpha isn't `auto`, by id
+    pub alpha: BTreeMap<String, AlphaSetting>,
     /// Bumped on every change (the UI's WebSocket pushes then)
     pub revision: u64,
     topology: Topology,
@@ -291,6 +322,7 @@ impl Control {
             stills: Vec::new(),
             players: Vec::new(),
             clips: Vec::new(),
+            alpha: BTreeMap::new(),
             revision: 1,
             topology: Topology {
                 inputs: Ids::default(),
@@ -1283,6 +1315,29 @@ impl Control {
         Ok(())
     }
 
+    /// How an input's v210a fill is drawn (2.2): `auto` (its flow's tag),
+    /// `straight` or `premultiplied`. Inputs only.
+    pub fn set_alpha(&mut self, source: &str, alpha: AlphaSetting) -> CmdResult {
+        let i = self
+            .source_index(source)
+            .ok_or_else(|| CommandError::not_found(format!("no source {source:?}")))?;
+        if !matches!(self.sources[i].kind, SourceKind::Input(_)) {
+            return Err(CommandError::bad(format!("alpha: {source} is not an input")));
+        }
+        if alpha == AlphaSetting::Auto {
+            self.alpha.remove(source);
+        } else {
+            self.alpha.insert(source.to_string(), alpha);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// An input's alpha setting.
+    pub fn alpha_of(&self, source: &str) -> AlphaSetting {
+        self.alpha.get(source).copied().unwrap_or_default()
+    }
+
     /// The order of the buses' buttons: the given ids in that order, then
     /// any source not given in the order it had. An id that is no source (any
     /// more) is left out; one given twice is refused.
@@ -1411,6 +1466,12 @@ impl Control {
             players,
             stills: self.stills.clone(),
             clips: self.clips.clone(),
+            input_alpha: self
+                .sources
+                .iter()
+                .filter(|s| matches!(s.kind, SourceKind::Input(_)))
+                .map(|s| self.alpha_of(&s.id))
+                .collect(),
         }
     }
 
@@ -1460,6 +1521,8 @@ impl Control {
             media_players: self.players.clone(),
             scenes: self.scenes.clone(),
             tally_targets: self.tally_targets.clone(),
+            // Only inputs there are.
+            alpha: self.alpha.iter().filter(|(id, _)| self.source_index(id).is_some()).map(|(k, v)| (k.clone(), *v)).collect(),
         }
     }
 
@@ -1477,6 +1540,12 @@ impl Control {
         for (id, label) in &saved.labels {
             if let Err(e) = self.set_label(id, label) {
                 warnings.push(format!("label {id}: {}", e.message));
+            }
+        }
+        self.alpha.clear();
+        for (id, alpha) in &saved.alpha {
+            if let Err(e) = self.set_alpha(id, *alpha) {
+                warnings.push(format!("alpha {id}: {}", e.message));
             }
         }
         if !saved.order.is_empty() {
@@ -1570,7 +1639,11 @@ impl Control {
             // what an empty label gives.
             "sources": self.order.iter().filter_map(|id| self.source_index(id)).map(|i| {
                 let s = &self.sources[i];
-                json!({ "id": s.id, "label": s.label, "name": Self::default_label(&s.id, &self.topology), "kind": s.kind, "tally": self.tally[i] })
+                let mut v = json!({ "id": s.id, "label": s.label, "name": Self::default_label(&s.id, &self.topology), "kind": s.kind, "tally": self.tally[i] });
+                if matches!(s.kind, SourceKind::Input(_)) {
+                    v["alpha"] = json!(self.alpha_of(&s.id));
+                }
+                v
             }).collect::<Vec<_>>(),
             "ordered": true,
             "mes": mes,
@@ -1789,6 +1862,43 @@ mod tests {
         assert_eq!(d.topology(), &t);
         assert_eq!(d.sources[9].label, "Cam 10");
         assert_eq!(d.settings[1].dsks.len(), 3);
+    }
+
+    #[test]
+    fn input_alpha_settings() {
+        let mut c = Control::new(&config());
+        assert_eq!(c.alpha_of("in-2"), AlphaSetting::Auto);
+        c.set_alpha("in-2", AlphaSetting::Premultiplied).unwrap();
+        c.set_alpha("in-3", AlphaSetting::Straight).unwrap();
+        assert_eq!(c.set_alpha("me-2", AlphaSetting::Straight).unwrap_err().status, 400);
+        assert_eq!(c.set_alpha("in-99", AlphaSetting::Straight).unwrap_err().status, 404);
+        // In the state (inputs only), for the engine (by input), saved.
+        let snap = c.snapshot();
+        let src = |id: &str| snap["sources"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap().clone();
+        assert_eq!(src("in-1")["alpha"], "auto");
+        assert_eq!(src("in-2")["alpha"], "premultiplied");
+        assert!(src("me-2").get("alpha").is_none());
+        let all = c.frame_all(0);
+        assert_eq!(
+            all.input_alpha,
+            vec![AlphaSetting::Auto, AlphaSetting::Premultiplied, AlphaSetting::Straight, AlphaSetting::Auto]
+        );
+        let saved = c.saved();
+        assert_eq!(saved.alpha.len(), 2);
+        let mut d = Control::new(&config());
+        assert_eq!(d.apply(&saved), Vec::<String>::new());
+        assert_eq!(d.alpha_of("in-2"), AlphaSetting::Premultiplied);
+        // Auto again: not saved; a state without the field has none.
+        d.set_alpha("in-2", AlphaSetting::Auto).unwrap();
+        assert_eq!(d.saved().alpha.len(), 1);
+        let old: Saved = serde_json::from_str("{}").unwrap();
+        assert!(old.alpha.is_empty());
+        // What is drawn.
+        use crate::mxlio::flowdef::Alpha;
+        assert_eq!(AlphaSetting::Auto.resolve(Some(Alpha::Premultiplied)), Alpha::Premultiplied);
+        assert_eq!(AlphaSetting::Auto.resolve(None), Alpha::Straight);
+        assert_eq!(AlphaSetting::Straight.resolve(Some(Alpha::Premultiplied)), Alpha::Straight);
+        assert_eq!(AlphaSetting::Premultiplied.resolve(Some(Alpha::Straight)), Alpha::Premultiplied);
     }
 
     #[test]

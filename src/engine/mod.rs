@@ -66,6 +66,10 @@ pub struct InputStatus {
     pub flow: Option<crate::mxlio::flowdef::InputFlow>,
     pub error: Option<String>,
     pub counters: InputCounters,
+    /// How its v210a fill is drawn (2.2): the setting, or with `auto` what
+    /// the flow says (`flow.alpha`)
+    pub alpha: crate::mxlio::flowdef::Alpha,
+    pub alpha_setting: crate::control::AlphaSetting,
 }
 
 /// An output's state.
@@ -268,6 +272,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
             players: mp_frames,
             stills,
             clips,
+            input_alpha,
         } = lock(&shared.control).frame_all(t_n);
         // A topology changed since the check above: next frame.
         if frame_rev != topology_rev {
@@ -285,6 +290,9 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
         // Every scene is drawn (an output): its sources.
         for f in &scene_frames {
             f.sources(&mut needed);
+        }
+        for (input, alpha) in inputs.iter_mut().zip(&input_alpha) {
+            input.alpha_setting = *alpha;
         }
         let input_time = clock.index_to_time(&rate, n.saturating_sub(config.read_offset));
         let frames: Vec<Option<InputFrame>> = inputs
@@ -320,7 +328,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                         let fr = frames_ref.get(i)?.as_ref()?;
                         // SAFETY: the grain's reader is open for this frame.
                         let data = unsafe { fr.grain.data() };
-                        Source10::new(data, fr.width, fr.height, fr.has_key)
+                        Source10::new(data, fr.width, fr.height, fr.has_key).map(|s| s.with_premultiplied(fr.premultiplied))
                     }
                     SourceKind::MediaPlayer(j) => Source10::new(&mp_ref.get(*j)?.as_ref()?.frame, width, height, true),
                     // A scene drawn before (itself is taken out: nothing).
@@ -371,7 +379,7 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                         let fr = frames_ref.get(i)?.as_ref()?;
                         // SAFETY: the grain's reader is open for this frame.
                         let data = unsafe { fr.grain.data() };
-                        Source10::new(data, fr.width, fr.height, fr.has_key)
+                        Source10::new(data, fr.width, fr.height, fr.has_key).map(|s| s.with_premultiplied(fr.premultiplied))
                     }
                     SourceKind::Me(j) => {
                         let buf = higher.get(j.checked_sub(m + 1)?)?;
@@ -524,6 +532,8 @@ pub fn run(config: Config, api: Api, shared: Arc<Shared>, mut outputs: Outputs, 
                     flow: i.flow().cloned(),
                     error: i.error.clone(),
                     counters: i.counters,
+                    alpha: i.alpha(),
+                    alpha_setting: i.alpha_setting,
                 })
                 .collect();
         }
