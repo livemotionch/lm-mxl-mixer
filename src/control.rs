@@ -245,6 +245,10 @@ pub struct Control {
     pub mes: Vec<Me>,
     pub settings: Vec<MeSettings>,
     pub tally: Vec<Tally>,
+    /// TAI time (ns) of the grain the tally last changed on (0: not yet)
+    pub tally_time: u64,
+    /// Notified when the tally changed (the IS-07 sources follow at once)
+    pub tally_changed: std::sync::Arc<tokio::sync::Notify>,
     pub tally_targets: Vec<String>,
     /// The layouts, for every scene
     pub layouts: Vec<Layout>,
@@ -274,6 +278,8 @@ impl Control {
         let f = &config.format;
         let mut c = Control {
             tally: Vec::new(),
+            tally_time: 0,
+            tally_changed: Default::default(),
             sources: Vec::new(),
             order: Vec::new(),
             mes: Vec::new(),
@@ -605,7 +611,11 @@ impl Control {
             }
         }
 
-        self.tally = vec![Tally::default(); n];
+        // Each source that stays keeps its tally until the next frame.
+        self.tally = ids
+            .iter()
+            .map(|id| old.iter().position(|o| o == id).and_then(|j| self.tally.get(j).copied()).unwrap_or_default())
+            .collect();
         self.topology = t.clone();
         for m in 0..self.mes.len() {
             self.sync_settings(m);
@@ -1380,6 +1390,10 @@ impl Control {
                 preview: preview == Some(i),
             })
             .collect();
+        if tally != self.tally {
+            self.tally_time = time;
+            self.tally_changed.notify_one();
+        }
         if tally != self.tally || changed {
             self.tally = tally;
             self.changed();

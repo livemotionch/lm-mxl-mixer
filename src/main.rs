@@ -279,6 +279,7 @@ async fn run(config: Config) -> ExitCode {
             .await
     });
     let nmos_task = tokio::spawn(nmos_server.run());
+    tally::spawn_is07(node.clone(), shared.clone());
     node.start_registration();
     tracing::info!(
         "web on {web_addr}, NMOS node {} on {}:{}",

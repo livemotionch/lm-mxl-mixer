@@ -339,6 +339,23 @@ number − 1 in the source list), RH, text and LH tally red (programme) or green
 (preview), brightness 3, the source's label as text; sent on change and once a
 second.
 
+**IS-07** (lm-mxl-stack `docs/tally-is07.md` §4.2.1): per mixer input `n`
+(`in-<n>`, also inputs added at run time; taken away with the input) two
+boolean IS-07 sources on the NMOS node, each an IS-04 Source
+(`urn:x-nmos:format:data`, `event_type: boolean`), Flow (`application/json`)
+and Sender (`urn:x-nmos:transport:websocket`), labelled `In {n} Tally Program`
+and `In {n} Tally Preview` (keys `in-<n>-tally-program`, `-preview`), the
+`program` and `preview` above. The senders' IS-05 `active`:
+`master_enable: true`, `connection_uri` `ws://<host>:<NMOS_PORT>/x-nmos/events/ws`,
+`connection_authorization: false`, `ext_is_07_source_id`,
+`ext_is_07_rest_api_url` (`http://<host>:<NMOS_PORT>/x-nmos/events/v1.0/sources/<id>/`).
+The node serves the Events API and the WebSocket (the current state on each
+subscription, health answers). The engine computes the tally with every
+frame; when it changes, the sources are set at once (no timer), with
+`origin_timestamp` the TAI time of the grain the change is on (a cut's first
+frame, a keyer's first frame up). Only sources whose value changed are pushed.
+A topology change keeps each remaining source's tally until the next frame.
+
 ### 2.6 Audio
 
 `MIXER_AUDIO=afv`: each input's audio weighted by how much of it the programme
@@ -425,7 +442,9 @@ receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back 
 ### 3.3 NMOS
 
 mxl-nmos (IS-04 v1.3 Node API, IS-05 v1.2, BCP-007-03) on `NMOS_PORT`: one
-Device, the receivers of §1.3, a Source, Flow and Sender per output; those of
+Device, the receivers of §1.3, a Source, Flow and Sender per output, the IS-07
+tally sources and senders of §2.5 (the Device lists the
+`urn:x-nmos:control:events/v1.0` control); those of
 inputs and ME outputs added or removed at run time are registered or deleted at
 once (§1.5). BCP-002-01
 group hints from the labels: `VM PGM:Video` and `VM PGM:Audio`, `VM PVW:Video`,

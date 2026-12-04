@@ -1,6 +1,7 @@
 //! The NMOS node (IS-04, IS-05 with the MXL transport, BCP-007-03) on
-//! LeeO86's `mxl-nmos`: one Device, a receiver per video input and key
-//! input, a sender per output flow.
+//! `mxl-nmos` (Livemotion's fork, with IS-07): one Device, a receiver per
+//! video input, a sender per output flow, and per input two IS-07 tally
+//! sources with their WebSocket senders ([`crate::tally`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -193,7 +194,11 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
 /// key (v210a).
 fn insert_input(node: &Node, config: &Config, key: &str) -> Result<(), String> {
     let n = key.rsplit('-').next().unwrap_or("");
-    node.insert_receiver(receiver(key, format!("{} In {n} Video", config.label))).map_err(|e| e.to_string())
+    node.insert_receiver(receiver(key, format!("{} In {n} Video", config.label))).map_err(|e| e.to_string())?;
+    if let Some(n) = crate::tally::input_number(key) {
+        crate::tally::insert_sources(node, DEVICE, n).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// An output's source, flow and sender (always active: the flow is
@@ -265,12 +270,17 @@ pub fn sync(node: &Node, config: &Config, shared: &Shared, old: &Topology, new: 
             tracing::warn!("NMOS: removing receiver {key}: {e}");
         }
         shared.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        if let Some(n) = crate::tally::input_number(key) {
+            crate::tally::erase_sources(node, n);
+        }
     }
     for key in now.iter().filter(|k| !was.contains(k)) {
         if let Err(e) = insert_input(node, config, key) {
             tracing::error!("NMOS: receiver {key}: {e}");
         }
     }
+    // The tally of the inputs added, on their new IS-07 sources.
+    shared.control().tally_changed.notify_one();
     let (was, now) = (outputs::plan(config, old), outputs::plan(config, new));
     for (key, ..) in was.iter().filter(|w| !now.iter().any(|n| n.0 == w.0)) {
         for typ in [ResourceType::Sender, ResourceType::Flow, ResourceType::Source] {

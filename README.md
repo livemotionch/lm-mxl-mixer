@@ -49,7 +49,10 @@ its audio bars from "VM PGM Audio") and preview.*
   kept at the house format; media players `mp-n` show them as sources (key
   with the still's alpha, or a scene's background).
 - **Tally**: programme red, preview green (through re-entered MEs and keyers),
-  over TSL UMD 5.0, `GET /api/v1/tally` and metrics.
+  as IS-07 events (per input two boolean sources, `In {n} Tally Program` and
+  `In {n} Tally Preview`, pushed at once over the node's WebSocket with the
+  grain of the change as `origin_timestamp`), over TSL UMD 5.0,
+  `GET /api/v1/tally` and metrics.
 - **Audio**: audio follows video (equal-power through transitions, silent with
   FTB) or one input passed through. A full audio mixer is
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
@@ -92,8 +95,9 @@ a key as v210a into any input), and `VM PGM Video` / `VM PGM Audio` onwards, in 
 crosspoint or with IS-05. The UI is on `http://HOST:8180/`.
 
 **Ports** (host network, free in mxl-stack's port plan): web, API and metrics
-`8180`, NMOS `3332`. Tally is sent over UDP to the configured TSL receivers; no
-port is opened for it. The preview is published to the shared MediaMTX.
+`8180`, NMOS `3332` (also the IS-07 Events API and WebSocket of the tally,
+`/x-nmos/events/…`). TSL tally is sent over UDP to the configured TSL
+receivers; no port is opened for it. The preview is published to the shared MediaMTX.
 
 ## Settings
 
@@ -272,7 +276,7 @@ Per-scene costs on one thread are in [docs/v210.md](docs/v210.md).
 ## Tests
 
 ```bash
-cargo test --release                       # 101 unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL
+cargo test --release                       # unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL, IS-07 tally; tests/is07.rs
 cargo run --release --example bench10      # renderer benchmarks (scenes, grids of 4/8/16 sources, preview mosaic)
 BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mxl/e2e
 ```
@@ -281,7 +285,12 @@ BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mx
   layouts (`tests10.rs`), the v210 and SIMD kernels against scalar twins,
   the 8-bit engine's tests, the transition maths and the ME state machine
   (ties, DSKs, clean feed), control (re-entry tally,
-  audio weights, saved state), TSL packets, flow definitions.
+  audio weights, saved state), TSL packets, flow definitions, the IS-07 tally
+  of each input (cut, transition, keyer, re-entry, preview).
+- **IS-07** (`tests/is07.rs`): the mixer's NMOS node on a real port, its
+  tally senders and their IS-05 `active`; an nmos-events client (as the
+  orchestrator) subscribes over the WebSocket, gets the state on joining and
+  sees a cut with the cut's grain as `origin_timestamp`.
 - **End to end** (`tests/e2e.py`): `mxl-pattern` sources (v210, v210a, audio)
   and the mixer on a tmpfs; routing over the mixer's IS-05 API; pixel and level
   checks on PGM, PVW, clean and programme audio with `mxl-grab` through a cut,
@@ -314,8 +323,9 @@ The UI is one file, `web/index.html`, embedded at build time (no Node build).
   Copyright (c) 2026 Adrian Hilber),
   commit `f575066`.
 - Libraries: the MXL SDK's Rust bindings (`mxl`, `mxl-sys`, Apache-2.0) at the
-  platform pin `218ddaa`, [mxl-nmos](https://github.com/LeeO86/mxl-nmos)
-  `v0.1.1` (MIT or Apache-2.0), axum, tokio. The image contains libmxl and
+  platform pin `218ddaa`, [mxl-nmos](https://github.com/LeeO86/mxl-nmos) in
+  Livemotion's fork with IS-07 ([livemotionch/mxl-nmos](https://github.com/livemotionch/mxl-nmos)
+  `v0.2.0-lm.1`, feature `events`; MIT or Apache-2.0), axum, tokio. The image contains libmxl and
   Ubuntu's ffmpeg (x264) for the preview.
 
 ## Not done yet

@@ -1,13 +1,122 @@
-//! Tally over TSL UMD 5.0 (UDP), as the other mxl-stack functions speak it:
-//! one display message per source (index = source number − 1, in the order
-//! of the source list), red on the programme of ME 1, green on its preview,
-//! the source's label as text. Sent on every change and once a second.
+//! Tally out.
+//!
+//! - **IS-07** (lm-mxl-stack `docs/tally-is07.md` §4.2.1): per mixer input
+//!   `n` two boolean IS-07 sources on the NMOS node, with WebSocket senders
+//!   labelled `In {n} Tally Program` and `In {n} Tally Preview`. Set at once
+//!   on every change of the tally, `origin_timestamp` the TAI time of the
+//!   grain the change is on.
+//! - **TSL UMD 5.0** (UDP), as the other mxl-stack functions speak it: one
+//!   display message per source (index = source number − 1, in the order of
+//!   the source list), red on the programme of ME 1, green on its preview,
+//!   the source's label as text. Sent on every change and once a second.
+//!
+//! Program and preview are those of `GET /api/v1/tally`: on air on the
+//! programme of ME 1 (cut, during a transition, a keyer's or DSK's source
+//! while it is up, through re-entered MEs and scenes), and on its preview.
 
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mxl_nmos::nmos_events::Timestamp;
+use mxl_nmos::{EventSource, Node, ResourceType};
+
+use crate::control::{Control, Tally};
 use crate::engine::Shared;
+
+/// Key of the IS-07 source (and its flow and sender) of input `n`'s
+/// programme (`program`) or preview tally.
+pub fn event_key(n: usize, program: bool) -> String {
+    format!("in-{n}-tally-{}", if program { "program" } else { "preview" })
+}
+
+/// Label of the IS-07 source, flow and sender of input `n`'s tally.
+pub fn event_label(n: usize, program: bool) -> String {
+    format!("In {n} Tally {}", if program { "Program" } else { "Preview" })
+}
+
+/// The number of an input's id or receiver key (`in-<n>`).
+pub fn input_number(id: &str) -> Option<usize> {
+    id.strip_prefix("in-")?.parse().ok()
+}
+
+/// The tally of every mixer input, as `(n, tally)` in the order of the sources.
+pub fn inputs(c: &Control) -> Vec<(usize, Tally)> {
+    c.sources
+        .iter()
+        .zip(&c.tally)
+        .filter_map(|(s, t)| Some((input_number(&s.id)?, *t)))
+        .collect()
+}
+
+/// The value of each IS-07 source: `(key, value)`, two per input.
+pub fn events(inputs: &[(usize, Tally)]) -> Vec<(String, bool)> {
+    inputs
+        .iter()
+        .flat_map(|(n, t)| [(event_key(*n, true), t.program), (event_key(*n, false), t.preview)])
+        .collect()
+}
+
+/// TAI nanoseconds as an IS-07 timestamp.
+pub fn timestamp(tai_ns: u64) -> Timestamp {
+    Timestamp::new(tai_ns / 1_000_000_000, (tai_ns % 1_000_000_000) as u32)
+}
+
+/// Register the two IS-07 sources of input `n` (they start off).
+pub fn insert_sources(node: &Node, device: &str, n: usize) -> Result<(), mxl_nmos::Error> {
+    for program in [true, false] {
+        let what = if program { "programme of ME 1 (red)" } else { "preview of ME 1 (green)" };
+        node.insert_event_source(
+            EventSource::boolean(event_key(n, program), device)
+                .label(event_label(n, program))
+                .description(format!("Tally of input {n}: on the {what}")),
+        )?;
+    }
+    Ok(())
+}
+
+/// Take input `n`'s IS-07 sources away.
+pub fn erase_sources(node: &Node, n: usize) {
+    for program in [true, false] {
+        let key = event_key(n, program);
+        for typ in [ResourceType::Sender, ResourceType::Flow, ResourceType::Source] {
+            if let Err(e) = node.erase(typ, &key) {
+                tracing::warn!("NMOS: removing {typ:?} {key}: {e}");
+            }
+        }
+    }
+}
+
+/// Set the IS-07 sources to the tally now (only those that changed are
+/// pushed to subscribers), at the grain the tally changed on.
+pub fn publish(node: &Node, shared: &Shared) {
+    let (values, time) = {
+        let c = shared.control();
+        (events(&inputs(&c)), c.tally_time)
+    };
+    let origin = if time == 0 { Timestamp::now() } else { timestamp(time) };
+    for (key, value) in values {
+        match node.set_event_at(&key, value, origin) {
+            Ok(true) => tracing::debug!("IS-07: {key} {value} at {origin}"),
+            Ok(false) => {}
+            // An input added a moment ago: its sources come with the NMOS sync,
+            // which publishes again.
+            Err(e) => tracing::debug!("IS-07: {key}: {e}"),
+        }
+    }
+}
+
+/// Keep the IS-07 sources on the tally: published at once on every change
+/// the engine notifies ([`Control::tally_changed`]).
+pub fn spawn_is07(node: Node, shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    let changed = shared.control().tally_changed.clone();
+    tokio::spawn(async move {
+        loop {
+            publish(&node, &shared);
+            changed.notified().await;
+        }
+    })
+}
 
 /// TSL 5.0 tally colours (2 bits): off, red, green, amber.
 fn colour(program: bool, preview: bool) -> u16 {
@@ -89,6 +198,112 @@ pub fn spawn(shared: Arc<Shared>, screen: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    fn control() -> Control {
+        let mut c = Config::from_env().unwrap();
+        c.inputs = 4;
+        c.mes = 2;
+        c.keyers_per_me = 1;
+        c.dsks = 1;
+        Control::new(&c)
+    }
+
+    /// `(key, value)` of the sources that are on.
+    fn on(c: &Control) -> Vec<String> {
+        events(&inputs(c)).into_iter().filter(|(_, v)| *v).map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn two_sources_per_input() {
+        let c = control();
+        let all: Vec<String> = events(&inputs(&c)).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            all,
+            [1, 2, 3, 4]
+                .iter()
+                .flat_map(|n| [format!("in-{n}-tally-program"), format!("in-{n}-tally-preview")])
+                .collect::<Vec<_>>(),
+            "ME re-entry, players and scenes have none"
+        );
+        assert_eq!(event_label(3, true), "In 3 Tally Program");
+        assert_eq!(event_label(3, false), "In 3 Tally Preview");
+        assert_eq!(input_number("in-12"), Some(12));
+        assert_eq!(input_number("me-2"), None);
+    }
+
+    #[test]
+    fn cut_and_preview() {
+        let mut c = control();
+        c.program(1, Some("in-1")).unwrap();
+        c.preview(1, Some("in-2")).unwrap();
+        c.frame(1_000);
+        assert_eq!(on(&c), ["in-1-tally-program", "in-2-tally-preview"]);
+        assert_eq!(c.tally_time, 1_000, "the grain the change is on");
+        c.cut(1).unwrap();
+        c.frame(2_000);
+        assert_eq!(on(&c), ["in-1-tally-preview", "in-2-tally-program"]);
+        assert_eq!(c.tally_time, 2_000);
+        // Nothing changes: the time stays.
+        c.frame(3_000);
+        assert_eq!(c.tally_time, 2_000);
+    }
+
+    #[test]
+    fn transition_has_both_on_program() {
+        let mut c = control();
+        c.program(1, Some("in-1")).unwrap();
+        c.preview(1, Some("in-3")).unwrap();
+        c.frame(0);
+        c.tbar(1, 0.5).unwrap();
+        c.frame(40_000_000);
+        assert_eq!(on(&c), ["in-1-tally-program", "in-3-tally-program", "in-3-tally-preview"]);
+        c.tbar(1, 1.0).unwrap();
+        c.frame(80_000_000);
+        assert_eq!(on(&c), ["in-1-tally-preview", "in-3-tally-program"]);
+    }
+
+    #[test]
+    fn keyer_source_while_up_and_through_re_entry() {
+        let mut c = control();
+        c.program(1, Some("in-1")).unwrap();
+        c.preview(1, Some("in-2")).unwrap();
+        let mut k = c.settings[0].keyers[0].clone();
+        k.source = Some("in-4".into());
+        c.set_keyer(1, 0, false, k).unwrap();
+        c.frame(0);
+        assert_eq!(on(&c), ["in-1-tally-program", "in-2-tally-preview"]);
+        c.key_onair(1, 0, false, Some(true), true).unwrap();
+        c.frame(1);
+        assert_eq!(on(&c), ["in-1-tally-program", "in-2-tally-preview", "in-4-tally-program"]);
+        c.key_onair(1, 0, false, Some(false), true).unwrap();
+        c.frame(2);
+        assert_eq!(on(&c), ["in-1-tally-program", "in-2-tally-preview"]);
+        // ME 2 on the programme of ME 1: its programme is on air.
+        c.program(2, Some("in-3")).unwrap();
+        c.program(1, Some("me-2")).unwrap();
+        c.frame(3);
+        assert_eq!(on(&c), ["in-2-tally-preview", "in-3-tally-program"]);
+    }
+
+    #[test]
+    fn a_topology_change_keeps_the_tally_until_the_next_frame() {
+        let mut c = control();
+        c.program(1, Some("in-2")).unwrap();
+        c.preview(1, Some("in-3")).unwrap();
+        c.frame(0);
+        let mut t = c.topology().clone();
+        t.inputs = crate::topology::Ids::upto(5);
+        c.set_topology(t, true).unwrap();
+        assert_eq!(on(&c), ["in-2-tally-program", "in-3-tally-preview"]);
+        assert_eq!(inputs(&c).len(), 5);
+    }
+
+    #[test]
+    fn tai_timestamp() {
+        assert_eq!(timestamp(1_700_000_037_500_000_000).to_string(), "1700000037:500000000");
+    }
+
 
     #[test]
     fn tsl5_packet() {
