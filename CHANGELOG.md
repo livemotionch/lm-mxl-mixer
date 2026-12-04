@@ -11,7 +11,7 @@ Earlier versions (up to 2.0.0) are described in their commit messages.
 - **A scene's own tally over IS-07**: per scene `n` two boolean IS-07 sources,
   `<MIXER_LABEL> Scene {n} Tally Program` and `… Preview`, labelled after the
   scene's output (`<MIXER_LABEL> Scene {n} Video`), registered and taken away
-  with the scene. The stack (lm-mxl-stack 0.3.0-dev.168 and later, descriptor
+  with the scene. The stack (lm-mxl-stack 0.3.0-dev.169 and later, descriptor
   `api.tally_senders.output_program`) lights the scene's Source with them, so
   a multiview tile showing the scene goes red or green too.
 
