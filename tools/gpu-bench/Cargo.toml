@@ -1,0 +1,19 @@
+[package]
+name = "gpu-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "wgpu (Vulkan) against CUDA for the mixer's per-frame transfers and a v210 kernel (docs/gpu-backend.md §4)"
+
+# Not part of the mixer's build.
+[workspace]
+
+[dependencies]
+wgpu = { version = "25", default-features = false, features = ["vulkan", "wgsl"] }
+pollster = "0.4"
+libc = "0.2"
+libloading = "0.8"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+
+[profile.release]
+debug = 1

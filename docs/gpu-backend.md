@@ -5,8 +5,8 @@ topology, scenes and layouts, keyers and DSKs, media pool, transitions,
 tally, NMOS, migration) stays shared; only the per-frame drawing has a CPU
 and a GPU implementation. Same features, API, state and UI on both.
 
-Status: design (this document), the measurements below, and a spike that
-proved the toolchain (§4.3). Nothing of the backend is built yet.
+Status: design (this document), the CPU measurements (§1) and the API
+measured on a GPU host (§4.1). Nothing of the backend is built yet.
 
 ## 1. Where the CPU runs out (measured)
 
@@ -194,41 +194,95 @@ pub trait OutputSink {
 
 ## 4. API
 
-### 4.1 Choice: wgpu (Vulkan), compute shaders in WGSL
+### 4.1 Measured on lm-ob1-io1 (2026-12-04)
 
-| | wgpu / Vulkan | CUDA (cudarc) | raw Vulkan (ash) |
+`tools/gpu-bench` (its own crate, not part of the mixer's build) does per
+output frame what decides the API: upload N inputs from MXL-like grains (a
+shared mapping of a `/dev/shm` file), draw 7 outputs (a v210 mix of two
+inputs each, the CPU's formula), download them into grains. Three ways:
+**wgpu** (`queue.write_buffer`, read-back buffers mapped and copied),
+**raw Vulkan** through `ash` with the grains' mapping imported
+(`VK_EXT_external_memory_host`, DMA straight from and into the grains) on
+the GPU's transfer-only queue, and the **CUDA** driver (`libcuda`,
+loaded at run time) with the mapping registered (`cuMemHostRegister`) and
+two streams. In a `debian:trixie-slim` container with `--gpus all` and
+`NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility`.
+
+Host: NVIDIA RTX 4000 Ada (20 GB), driver 620.70.10, **PCIe 4.0 x8**
+(~12 GB/s each way), Intel i7-14700K. ms per frame, average (p99):
+
+| 1080p50 | wgpu | Vulkan, grains imported | CUDA, grains registered | CUDA, pageable |
+| --- | --- | --- | --- | --- |
+| upload 16 inputs | 15.0 (20.0) | **7.47** (7.80) | **7.47** (7.82) | 9.07 |
+| upload 8 inputs | 7.51 | **3.76** | **3.76** | 4.53 |
+| download 7 outputs | 6.79 (7.97) | **3.05** (3.36) | **2.94** (3.29) | 3.78 |
+| draw 7 outputs (kernel) | 0.47 | (wgpu's kernel) | 0.26 (device copies, stand-in) | |
+| frame in series, 16 inputs | 21.6 (24.6) | **10.5** + draw | **10.6** (11.0) | 13.0 |
+| pipelined, 16 inputs (up k, down k−1) | 11.5 | 9.4–9.9 | **8.1** | 12.7 |
+
+| 2160p50 | wgpu | Vulkan, grains imported | CUDA, grains registered |
 | --- | --- | --- | --- |
-| Runs and is tested without an NVIDIA GPU | **yes**: Mesa's lavapipe (software Vulkan) in a stock image; parity tests run on the build VM and in CI today | no: nothing runs without an NVIDIA GPU, and we have none to develop on | yes (lavapipe) |
-| GPUs | NVIDIA, AMD, Intel (Metal on a Mac for development) | NVIDIA only | all Vulkan |
-| Image | `libvulkan1` (the loader, ~1 MB); the driver's ICD comes from the host | the driver's `libcuda` from the host; kernels as PTX built ahead (else NVRTC, ~100 MB) | as wgpu |
-| NVIDIA container | `NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility` (`graphics` mounts the Vulkan ICD) | `compute,utility` | as wgpu |
-| v210 pack/unpack, 10-bit integer maths | `u32`/`i32` exact (spike: bit-exact) | exact | exact |
-| Upload straight from the MXL grain (zero copy) | not in wgpu's API: one `memcpy` into a mapped staging buffer; possible through wgpu-hal + `VK_EXT_external_memory_host` | `cudaHostRegister` on the grain's mapping: DMA from the grain | `VK_EXT_external_memory_host` |
-| Overlap of copies and compute | one queue; NVIDIA's copy engines only through a separate transfer queue (wgpu-hal / ash) | streams, natively | transfer queue, natively |
-| Safety, code | safe Rust, validation layer, shaders checked at build | `unsafe` FFI, kernels in CUDA C | most code `unsafe`, much more of it |
+| upload 8 inputs | 28.6 | **14.9** | **14.9** |
+| download 7 outputs | 22.9 | **12.1** | **12.0** |
+| pipelined, 8 inputs | 29.4 | 22.5–24.6 | **17.2** |
+| upload 16 inputs | 55.4 | 29.6 | 29.9 |
 
-**Recommendation: wgpu with Vulkan, WGSL compute shaders**, behind the
-cargo feature `gpu`. The deciding point is that it can be built and proven
-here: the parity suite runs against the CPU on the build VM without a GPU,
-and every commit keeps it green. It is portable, needs no CUDA toolkit or
-NVRTC in the image, and stays safe Rust.
+- **The kernels are not the question**: the v210 mix of 7 outputs takes
+  0.47 ms at 1080p (~250 GB/s of the card's 360) in WGSL through wgpu, and
+  is bit-exact against the CPU on the RTX 4000 Ada as on lavapipe. CUDA
+  would compile the same arithmetic to the same hardware.
+- **Plain wgpu is not as fast: its transfers take twice as long** (each
+  goes through its own staging buffer: a CPU copy, then the DMA). A 1080p
+  frame with 16 inputs doesn't fit in series (21.6 ms).
+- **Vulkan with the grains imported is exactly as fast as CUDA** for
+  uploads, downloads and a frame in series. The import works on MXL-like
+  grains: a shared tmpfs mapping, 4096-byte aligned (a v210 frame at 1080p
+  and 2160p is a whole number of pages), as `HOST_ALLOCATION_EXT`.
+- **Overlap**: CUDA's two streams get close to full duplex (2160p, 8
+  inputs: 17.2 ms for 14.9 up and 12.0 down); Vulkan gets about half of
+  that gain (22.5–24.6 ms, with the downloads on a second transfer queue or
+  on the compute queue). That matters only in the pipelined mode, and only
+  at UHD.
+- **io1's x8 link is the limit at UHD for any API**: 16 UHD inputs are
+  30 ms of upload alone. 8 UHD inputs fit pipelined with CUDA (17.2 ms +
+  ~2 ms draw: at the budget, not robust), not with Vulkan. A UHD host
+  wants the GPU on x16 (half these times).
 
-Its two costs, and how they are met:
+### 4.2 Choice: Vulkan, with the transfers in raw Vulkan
 
-1. **One host copy per input and per output** (wgpu cannot wrap the MXL
-   grain's memory). At 1080p50 with 16 inputs and 7 outputs that is
-   ~6.4 GB/s of `memcpy`, about half a core spread over the strip pool's
-   threads. At 2160p it is 4×, and it competes with the copy for memory
-   bandwidth: there, import the grains with `VK_EXT_external_memory_host`
-   through wgpu-hal (NVIDIA supports it; the grain must be page aligned in
-   its mapping, to be checked on MXL's layout).
-2. **No separate transfer queue** in wgpu. At 1080p the transfers fit in
-   series (below). At 2160p overlap is needed (§4.2): through a Vulkan
-   transfer queue via wgpu-hal, or, if that proves awkward, CUDA becomes the
-   better tool for that part. Both are measured on real hardware before
-   being built.
+**Vulkan, with shaders in WGSL**: the kernels as WGSL, compiled to SPIR-V
+(naga, at build time), run through `ash` on one `VkDevice` that also does
+the transfers: the grains' mappings imported (`VK_EXT_external_memory_host`;
+inputs as MXL maps them, outputs the writer's grains), uploads on the
+transfer-only queue, drawing and downloads on the compute queue, timeline
+semaphores between them. Not wgpu itself: it can't import host memory or
+use a second queue, which is what costs it 2× above; mixing wgpu with its
+raw `wgpu-hal` buffers gives two object models for one device.
 
-### 4.2 The PCIe budget
+Why not CUDA, which overlaps better:
+
+- At 1080p, our case today, Vulkan is as fast as CUDA where it counts (a
+  frame in series: 10.5 ms for 16 inputs and 7 outputs, plus ~0.5 ms
+  drawing), with half the frame interval left.
+- It is built and proven without an NVIDIA GPU: the parity suite runs
+  against the CPU on lavapipe on the build VM, every commit. CUDA runs
+  nowhere but on a GPU host.
+- Any vendor's GPU; no CUDA toolkit to build with (NVRTC or `nvcc`).
+- UHD on io1 is bound by its x8 link for both; on an x16 host both fit 8
+  UHD inputs. If UHD with many inputs becomes the case, CUDA's overlap is
+  worth another look for the transfers alone (CUDA–Vulkan interop shares
+  the buffers).
+
+**Container** (found on io1): the NVIDIA toolkit mounts the Vulkan driver
+(`/etc/vulkan/icd.d/nvidia_icd.json`, `libGLX_nvidia`) only with the
+capability `graphics`, and that driver loads only with **`libvulkan1`,
+`libx11-6`, `libxext6` and `libegl1`** (glvnd's EGL) in the image (~5 MB):
+without `libegl1` the loader reports "Could not get 'vkCreateInstance'";
+without the X libraries it can't load the driver. Mesa must not be in the
+image (`--no-install-recommends`), or an `auto` mixer finds lavapipe and
+must refuse it as a GPU.
+
+### 4.3 The PCIe budget
 
 v210 1080p is 5.53 MB a frame, v210a 8.3 MB; 2160p is 4×. Only inputs some
 output shows are uploaded; every output is downloaded.
@@ -238,27 +292,20 @@ output shows are uploaded; every output is downloaded.
 | 1080p | 2.2 GB/s | 4.4 GB/s | 1.9 GB/s |
 | 2160p | 8.8 GB/s | 17.7 GB/s | 7.7 GB/s |
 
-PCIe 3.0 x16 gives ~12 GB/s each way in practice, 4.0 x16 ~24 GB/s
-(full duplex: uploads and downloads don't share).
+Measured above: ~11.8 GB/s each way on PCIe 4.0 x8 (io1); x16 doubles it.
 
-- **1080p**: easy on anything. In series: 16 uploads ~4 ms (PCIe 4) to
-  ~7 ms (PCIe 3), drawing ~1–2 ms, downloads ~2–3 ms: 7–12 ms after
-  `t(N)`, as the CPU on 4 threads today, without the 2 cores.
-- **2160p**: 16 visible inputs are 14.7 ms of upload alone on PCIe 4.0
-  x16: possible only with overlap (each input uploaded as soon as its grain
-  is complete, outputs downloaded as each is drawn, scene outputs first),
-  and not at all on PCIe 3.0 (an output can't start before its last input
-  is there). Realistic UHD shows show fewer different inputs at once
-  (8 inputs: 7.4 ms). A host for UHD needs PCIe 4.0 x16 for the GPU.
-- With pipelining (`MIXER_GPU_PIPELINE`, §7) a frame has two intervals.
+- **1080p**: a frame in series is ~11 ms after `t(N)` with 16 inputs on
+  io1 (upload 7.5, draw ~0.5–2, download 3), ~7 ms with 8: as the CPU on 4
+  threads today (10–11 ms), without the 2 cores.
+- **2160p**: needs pipelining and an x16 link for 8 or more different
+  visible inputs; 16 are beyond io1's link with any API.
 
-### 4.3 Spike (done)
+### 4.4 Spike (done)
 
-A v210 in-place mix in WGSL (the 3 fields of each word mixed at a Q15
-level with the CPU's formula), on lavapipe in `rust:1.98` with
+A v210 in-place mix in WGSL, on lavapipe in `rust:1.98` with
 `mesa-vulkan-drivers` on the build VM: 0 of 1,382,400 words differ from
-the CPU's. So the toolchain, the integer maths and the test setup work.
-It says nothing of speed (lavapipe is a CPU).
+the CPU's; on io1's RTX 4000 Ada likewise (0 of 1,382,400 at 1080p, 0 of
+5,529,600 at 2160p).
 
 ## 5. Proving both backends draw the same frames
 
@@ -297,10 +344,11 @@ It says nothing of speed (lavapipe is a CPU).
   driver; metrics `lm_mixer_backend{backend}`,
   `lm_mixer_gpu_seconds{stage="upload|draw|download"}`,
   `lm_mixer_gpu_bytes_total{dir="up|down"}`.
-- **Build**: the feature `gpu` (wgpu with only its Vulkan backend). Without
-  it nothing changes (`cargo build` stays CPU only). The image builds with
-  it and adds `libvulkan1`; Vulkan is loaded at run time, so the same image
-  runs CPU only on a host without a GPU. One image, not two.
+- **Build**: the feature `gpu` (`ash`, the shaders compiled by naga in
+  `build.rs`). Without it nothing changes (`cargo build` stays CPU only).
+  The image builds with it and adds `libvulkan1 libx11-6 libxext6 libegl1`
+  (§4.2); Vulkan is loaded at run time, so the same image runs CPU only on
+  a host without a GPU. One image, not two.
 
 ## 7. Timing and frame accuracy
 
@@ -326,17 +374,15 @@ transitions in whole frames, T-bar, keyer fades), the job carries grain
 1. `Layer<S>`, `FrameJob`, `Compositor`, the CPU backend behind it; the
    engine builds jobs. No behaviour change: unit tests, `bench_frame`,
    `tests/e2e.py`.
-2. Feature `gpu`: device, adapter choice, resident sources, staging,
-   upload and download, unpack and pack, fills, unscaled copy and mix;
-   parity tests on lavapipe.
+2. Feature `gpu`: device and queues, adapter choice, the grains imported,
+   resident sources, upload and download, unpack and pack, fills, unscaled
+   copy and mix; parity tests on lavapipe.
 3. Scaling (vertical and horizontal passes, boxes), keys (luma, linear),
    wipe masks, borders; clean → PGM; whole-frame parity.
 4. Selection, self-test, fallback, metrics; the image with `libvulkan1`;
    `.lmjob.yml` runs the parity suite on lavapipe.
-5. On an NVIDIA host: `bench_frame --backend gpu`, `tests/e2e.py` with
-   `MIXER_BACKEND=gpu`, the budget of §4.2 measured; then the UHD work
-   (zero-copy import, transfer queue, pipelining) where it shows to be
-   needed.
+5. On io1: `bench_frame --backend gpu`, `tests/e2e.py` with
+   `MIXER_BACKEND=gpu`; then pipelining for UHD.
 6. Stack: `catalog/lm-mxl-mixer.yaml` gets `hardware.gpu: optional`,
    `container.gpu_capabilities: compute,graphics,utility` and a
    `MIXER_BACKEND` setting (`auto` default).
@@ -344,7 +390,5 @@ transitions in whole frames, T-bar, keyer fades), the job carries grain
 ## 9. Hardware needed
 
 Neither the dev VM nor the build VM has a GPU. Steps 1–4 are done without
-one (lavapipe). Step 5 needs a host with an NVIDIA GPU (Turing or newer,
-a driver with Vulkan 1.3, the NVIDIA Container Toolkit), on PCIe 4.0 x16
-for UHD, with the mixer's MXL domain on it: e.g. a hetzner GPU server, or
-time on a stack host with a GPU (lm-ob1-io1 has one) with nothing on air.
+one (lavapipe). Step 5 runs on lm-ob1-io1 (RTX 4000 Ada, PCIe 4.0 x8),
+with nothing on air. UHD with many inputs wants a GPU on PCIe 4.0 x16.
