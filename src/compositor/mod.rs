@@ -39,6 +39,6 @@ pub mod v210;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests10;
+pub(crate) mod tests10;
 
 pub use layout::{MixerLayer, MixerLayout};

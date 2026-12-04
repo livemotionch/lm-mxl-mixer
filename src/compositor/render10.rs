@@ -148,7 +148,7 @@ pub enum Keying {
 }
 
 /// The key plane as it is: 64 → transparent, 940 → opaque.
-fn identity_shape() -> KeyShape {
+pub fn identity_shape() -> KeyShape {
     KeyShape::linear(0.0, 1.0, false)
 }
 
@@ -405,14 +405,14 @@ pub struct Prepared10 {
     pub key: LayerKey10,
     /// Unscaled: the source is drawn 1:1 (no tables)
     pub unscaled: bool,
-    luma_x: HTab,
-    chroma_x: HTab,
+    pub luma_x: HTab,
+    pub chroma_x: HTab,
     /// Vertical table, over the rows read (every `vstep`-th from `phase`)
-    y: Table,
-    vstep: usize,
-    phase: usize,
+    pub y: Table,
+    pub vstep: usize,
+    pub phase: usize,
     /// Whole-number box both ways `(kx, ky)`, small enough for 16-bit sums
-    boxed: Option<(usize, usize)>,
+    pub boxed: Option<(usize, usize)>,
 }
 
 /// Whether strong vertical downscales read only some rows

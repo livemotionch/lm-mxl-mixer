@@ -15,7 +15,7 @@ use super::testing::Lcg;
 use super::v210;
 
 /// A v210 (or v210a) frame with known samples.
-struct Frame {
+pub(crate) struct Frame {
     width: usize,
     height: usize,
     /// UYVY16 samples per row
@@ -25,7 +25,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn random(width: usize, height: usize, with_key: bool, rng: &mut Lcg) -> Frame {
+    pub(crate) fn random(width: usize, height: usize, with_key: bool, rng: &mut Lcg) -> Frame {
         let mut smooth = |n: usize, lo: u32, hi: u32| -> Vec<u16> {
             // Random walks: pictures with edges and flat parts.
             let mut v = lo + rng.next_u32() % (hi - lo);
@@ -73,12 +73,17 @@ impl Frame {
         }
     }
 
-    fn source(&self) -> Source10<'_> {
+    /// Where its bytes are (which frame a source is).
+    pub(crate) fn bytes_ptr(&self) -> *const u8 {
+        self.bytes.as_ptr()
+    }
+
+    pub(crate) fn source(&self) -> Source10<'_> {
         Source10::new(&self.bytes, self.width, self.height, self.key.is_some()).unwrap()
     }
 }
 
-fn read_canvas(bytes: &[u8], width: usize, height: usize) -> Vec<Vec<u16>> {
+pub(crate) fn read_canvas(bytes: &[u8], width: usize, height: usize) -> Vec<Vec<u16>> {
     let stride = v210::line_bytes(width);
     (0..height)
         .map(|y| {
@@ -345,7 +350,7 @@ fn with_source<'a>(f: &'a Frame, layer: CompositionLayer) -> (Layer10<'a>, Optio
     )
 }
 
-fn compare(got: &[Vec<u16>], want: &[Vec<u16>], tolerance: i32, what: &str) {
+pub(crate) fn compare(got: &[Vec<u16>], want: &[Vec<u16>], tolerance: i32, what: &str) {
     let mut worst = (0, 0, 0);
     for (y, (g, w)) in got.iter().zip(want).enumerate() {
         for (s, (&a, &b)) in g.iter().zip(w).enumerate() {
@@ -404,7 +409,7 @@ fn mixes_and_fills_match_the_reference() {
     }
 }
 
-fn random_layer<'a>(rng: &mut Lcg, frames: &'a [Frame], round: usize, same_size: bool) -> (Layer10<'a>, Option<&'a Frame>) {
+pub(crate) fn random_layer<'a>(rng: &mut Lcg, frames: &'a [Frame], round: usize, same_size: bool) -> (Layer10<'a>, Option<&'a Frame>) {
     let f = |rng: &mut Lcg, lo: f64, hi: f64| lo + (rng.next_u32() % 10_000) as f64 / 10_000.0 * (hi - lo);
     if rng.next_u32() % 8 == 0 {
         let argb = 0xFF00_0000 | (rng.next_u32() & 0xFF_FFFF);
@@ -599,7 +604,7 @@ impl Frame {
     /// The same picture with its fill premultiplied by its key (in floating
     /// point, rounded): `black + (v − black) · α`, a chroma sample with the
     /// mean α of its two pixels. What a CG sends on a fill+key pair.
-    fn premultiplied(&self) -> Frame {
+    pub(crate) fn premultiplied(&self) -> Frame {
         let key = self.key.as_ref().expect("a key");
         let alpha = |k: u16| ((k as f64 - 64.0) / 876.0).clamp(0.0, 1.0);
         let samples = self
@@ -626,7 +631,7 @@ impl Frame {
 }
 
 /// A layer of `f` keyed with its key plane as it is, premultiplied or not.
-fn keyed<'a>(f: &'a Frame, layer: CompositionLayer, premultiplied: bool) -> (Layer10<'a>, Option<&'a Frame>) {
+pub(crate) fn keyed<'a>(f: &'a Frame, layer: CompositionLayer, premultiplied: bool) -> (Layer10<'a>, Option<&'a Frame>) {
     let (mut l, f) = with_source(f, layer);
     l.source = l.source.map(|s| s.with_premultiplied(premultiplied));
     l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));

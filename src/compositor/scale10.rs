@@ -215,7 +215,7 @@ pub fn hbox_scalar(out: &mut [u16], sums: &[u16], k: usize, div: u32) {
 }
 
 /// `round(32768 / div)`: `(s · m + 2^14) >> 15` is `pmulhrsw`.
-fn hbox_mul(div: u32) -> i16 {
+pub fn hbox_mul(div: u32) -> i16 {
     ((32768.0 / div.max(2) as f64).round() as i32).min(i16::MAX as i32) as i16
 }
 

@@ -1,0 +1,751 @@
+//! The GPU compositor (feature `gpu`, docs/gpu-backend.md): the frame job
+//! drawn with Vulkan compute.
+//!
+//! Per frame: the host sources the job shows (inputs' grains, stills,
+//! players, clip frames) are uploaded; each drawing gets the same plan and
+//! filter tables as on the CPU ([`Mixer10::plan`], [`Prepared10`]), and is
+//! drawn by the kernels of `compose.wgsl` into v210 frames in device memory
+//! (scenes and MEs keep theirs, sources of what follows); the outputs are
+//! read back and written through the sink. The arithmetic is the CPU's
+//! (integer Q15 blends, the same tables, premultiplied as 2.2 does it), so
+//! both backends draw the same frames (tests: within 1–2 codes).
+
+mod vk;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::compositor::config::PixelRect;
+use crate::compositor::job::{Compositor, FrameJob, JobSrc, OutputDrawn, OutputSink, Sources, SrcRef, Target};
+use crate::compositor::kernels10::{argb_to_ycbcr10, KeyShape, ONE};
+use crate::compositor::layout::{crop_rect, Item};
+use crate::compositor::mixer10::{Layer, Mixer10};
+use crate::compositor::render10::{decimate, identity_shape, Keying, LayerKey10, Prepared10, WipePattern};
+use crate::compositor::scale10::{hbox_mul, HTab};
+use crate::compositor::v210;
+use vk::{Buf, Kind, Vk};
+
+/// Parameter indices of a dispatch (compose.wgsl).
+mod p {
+    pub const CANVAS_STRIDE: usize = 0;
+    pub const Y0: usize = 1;
+    pub const ROWS: usize = 2;
+    pub const W0: usize = 3;
+    pub const WORDS: usize = 4;
+    pub const S0: usize = 5;
+    pub const S1: usize = 6;
+    pub const COLOR_Y: usize = 7;
+    pub const COLOR_CB: usize = 8;
+    pub const COLOR_CR: usize = 9;
+    pub const COLOR_A: usize = 10;
+    pub const PIC_X: usize = 7;
+    pub const PIC_Y: usize = 8;
+    pub const SRC_STRIDE: usize = 9;
+    pub const KEY_OFF: usize = 10;
+    pub const KEY_STRIDE: usize = 11;
+    pub const SRC_W: usize = 12;
+    pub const SRC_H: usize = 13;
+    pub const CROP_X0: usize = 14;
+    pub const CROP_Y0: usize = 15;
+    pub const FLAGS: usize = 16;
+    pub const OPACITY: usize = 17;
+    pub const LUT: usize = 18;
+    pub const MASK_PATTERN: usize = 19;
+    pub const MASK_PROGRESS: usize = 20;
+    pub const MASK_SOFT: usize = 21;
+    pub const CANVAS_W: usize = 22;
+    pub const CANVAS_H: usize = 23;
+    pub const J0: usize = 24;
+    pub const BASE_L: usize = 25;
+    pub const WL: usize = 26;
+    pub const BASE_C: usize = 27;
+    pub const WC: usize = 28;
+    pub const PLANE_Y: usize = 29;
+    pub const PLANE_K: usize = 30;
+    pub const PLANE_CB: usize = 31;
+    pub const PLANE_CR: usize = 32;
+    pub const LT_START: usize = 33;
+    pub const LT_W: usize = 34;
+    pub const LT_TAPS: usize = 35;
+    pub const CT_START: usize = 36;
+    pub const CT_W: usize = 37;
+    pub const CT_TAPS: usize = 38;
+    pub const HBOX_K: usize = 39;
+    pub const HBOX_M: usize = 40;
+    pub const H_INV: usize = 41;
+    pub const Y_START: usize = 42;
+    pub const Y_W: usize = 43;
+    pub const Y_TAPS: usize = 44;
+    pub const V_SCALE: usize = 45;
+    pub const VSTEP: usize = 46;
+    pub const PHASE: usize = 47;
+    pub const HBOX_DIV: usize = 48;
+    pub const H_INV_C: usize = 49;
+    pub const LEN: usize = 50;
+
+    pub const F_SCALED: u32 = 1;
+    pub const F_PLAIN: u32 = 2;
+    pub const F_MASK: u32 = 64;
+    pub const F_REVERSE: u32 = 128;
+    pub const F_PREMULTIPLY: u32 = 256;
+    pub const F_KEY_PLANE: u32 = 512;
+    pub const F_BOXED: u32 = 1024;
+}
+
+const GROUP: u32 = 64;
+
+/// Where a dispatch reads its source.
+#[derive(Clone, Copy)]
+enum From {
+    /// The frame's `n`-th host source
+    Slot(usize),
+    Target(Target),
+}
+
+enum Op {
+    Upload { slot: usize, at: u64, size: u64 },
+    Zero(Target),
+    Copy { from: Target, to: Target },
+    Fill { target: Target, off: u32, groups: (u32, u32) },
+    VPass { target: Target, src: From, off: u32, groups: (u32, u32) },
+    Layer { target: Target, src: From, off: u32, groups: (u32, u32) },
+    Readback { target: Target, at: u64 },
+}
+
+pub struct GpuCompositor {
+    vk: Vk,
+    /// Frames of scenes, MEs and outputs
+    targets: HashMap<Target, Buf>,
+    /// The host sources of a frame, in the order of [`FrameJob::host_sources`]
+    slots: Vec<Buf>,
+    staging: Option<Buf>,
+    readback: Option<Buf>,
+    params: Option<Buf>,
+    scratch: Option<Buf>,
+    /// Tables per drawing's layer
+    prepared: HashMap<(Target, usize), Box<Prepared10>>,
+    errors: u64,
+}
+
+// SAFETY: the mapped pointers are only used by the thread that owns the
+// compositor (the engine's); Vulkan handles may move between threads.
+unsafe impl Send for GpuCompositor {}
+
+impl GpuCompositor {
+    /// The GPU `pick` (`MIXER_GPU`: an index or part of a name; else the
+    /// first hardware one). A software device (lavapipe) only with
+    /// `allow_software` (tests).
+    pub fn new(pick: Option<&str>, allow_software: bool) -> Result<GpuCompositor, String> {
+        Ok(GpuCompositor {
+            vk: Vk::new(pick, allow_software)?,
+            targets: HashMap::new(),
+            slots: Vec::new(),
+            staging: None,
+            readback: None,
+            params: None,
+            scratch: None,
+            prepared: HashMap::new(),
+            errors: 0,
+        })
+    }
+
+    /// The adapter and its driver.
+    pub fn adapter(&self) -> &str {
+        &self.vk.name
+    }
+
+    /// Whether it is a software device (lavapipe).
+    pub fn software(&self) -> bool {
+        self.vk.software
+    }
+
+    /// `buf` with at least `size` bytes.
+    fn ensure(vk: &Vk, buf: &mut Option<Buf>, size: u64, kind: Kind) -> Result<(), String> {
+        if buf.as_ref().is_none_or(|b| b.size < size) {
+            if let Some(b) = buf.take() {
+                vk.free(b);
+            }
+            // Room to grow without a new buffer every frame.
+            *buf = Some(vk.buffer(size + size / 4, kind)?);
+        }
+        Ok(())
+    }
+
+    /// Draw `job`; the outputs' bytes are in the read-back buffer at the
+    /// offsets returned.
+    fn draw(&mut self, job: &FrameJob, sources: &dyn Sources) -> Result<Vec<(usize, u64)>, String> {
+        let (width, height) = (job.width, job.height);
+        let frame_bytes = v210::frame_bytes(width, height, false) as u64;
+        let mut ops: Vec<Op> = Vec::new();
+        let mut params: Vec<u32> = Vec::new();
+
+        // Host sources: into the staging buffer, then their slots.
+        let host = job.host_sources();
+        let frames: Vec<Option<crate::compositor::render10::Source10>> = host.iter().map(|&at| sources.source(at)).collect();
+        let slot_of: HashMap<SrcRef, usize> = host.iter().enumerate().map(|(i, &at)| (at, i)).collect();
+        let sizes: Vec<u64> = frames
+            .iter()
+            .map(|f| f.map_or(0, |s| v210::frame_bytes(s.width, s.height, s.key.is_some()) as u64))
+            .collect();
+        let total: u64 = sizes.iter().sum();
+        Self::ensure(&self.vk, &mut self.staging, total, Kind::Upload)?;
+        let staging = self.staging.as_ref().unwrap();
+        let mut at = 0u64;
+        for (i, f) in frames.iter().enumerate() {
+            let Some(s) = f else { continue };
+            let n = sizes[i];
+            if self.slots.len() <= i {
+                self.slots.push(self.vk.buffer(n, Kind::Device)?);
+            } else if self.slots[i].size < n {
+                let old = std::mem::replace(&mut self.slots[i], self.vk.buffer(n, Kind::Device)?);
+                self.vk.free(old);
+            }
+            // SAFETY: the staging buffer has `total` bytes, mapped.
+            unsafe { std::ptr::copy_nonoverlapping(s.data.as_ptr(), staging.ptr.add(at as usize), n as usize) };
+            ops.push(Op::Upload { slot: i, at, size: n });
+            at += n;
+        }
+
+        // Every frame a drawing makes or reads.
+        let mut wanted: Vec<Target> = Vec::new();
+        for d in &job.drawings {
+            wanted.push(d.target);
+            for l in d.layers.iter().chain(d.over.iter().flat_map(|(_, t)| t.iter())) {
+                match l.source.map(|s| s.at) {
+                    Some(SrcRef::Scene(k)) => wanted.push(Target::Scene(k)),
+                    Some(SrcRef::Me(m)) => wanted.push(Target::Me(m)),
+                    _ => {}
+                }
+            }
+        }
+        for t in wanted {
+            // New, or of another size (the house format is fixed in the
+            // engine; tests change it): a zeroed frame.
+            if self.targets.get(&t).is_none_or(|b| b.size != frame_bytes.max(16)) {
+                let b = self.vk.buffer(frame_bytes, Kind::Device)?;
+                if let Some(old) = self.targets.insert(t, b) {
+                    self.vk.free(old);
+                }
+                if !ops.iter().any(|o| matches!(o, Op::Zero(z) if *z == t)) {
+                    ops.push(Op::Zero(t));
+                }
+            }
+        }
+
+        let canvas_stride = (v210::line_bytes(width) / 4) as u32;
+        let mut scratch_words = 0u64;
+        let mut luts: Vec<(KeyShape, u32)> = Vec::new();
+        let mut drawn: Vec<Target> = Vec::new();
+        let mut outputs: Vec<(usize, Target)> = Vec::new();
+        for d in &job.drawings {
+            let target = d.target;
+            let (layers, background) = match &d.over {
+                Some((base, top)) if drawn.contains(base) => {
+                    ops.push(Op::Copy { from: *base, to: target });
+                    (top, None)
+                }
+                _ => (&d.layers, d.background),
+            };
+            // A host source that isn't there (any more) shows nothing.
+            let layers: Vec<Layer<JobSrc>> = layers
+                .iter()
+                .map(|l| l.map_source(|s| (!s.at.is_host() || frames[slot_of[&s.at]].is_some()).then_some(*s)))
+                .collect();
+            let plan = Mixer10::plan(&layers, width, height);
+            if let Some(bg) = background {
+                for r in &plan.background {
+                    if let Some(off) = fill_params(&mut params, r, canvas_stride, width, height, bg, ONE) {
+                        ops.push(Op::Fill { target, off: off.0, groups: off.1 });
+                    }
+                }
+            }
+            for item in &plan.items {
+                match item {
+                    Item::Fill { rect, argb, alpha } => {
+                        let a = (*alpha as u32 * ONE + 127) / 255;
+                        if a == 0 {
+                            continue;
+                        }
+                        if let Some(off) = fill_params(&mut params, rect, canvas_stride, width, height, argb_to_ycbcr10(*argb), a) {
+                            ops.push(Op::Fill { target, off: off.0, groups: off.1 });
+                        }
+                    }
+                    Item::Layer {
+                        index,
+                        picture,
+                        visible,
+                        opacity,
+                    } => {
+                        let l = &layers[*index];
+                        let Some(src) = l.source else { continue };
+                        let crop = crop_rect(&l.layer.crop, src.width as u32, src.height as u32);
+                        let key = LayerKey10 {
+                            width: src.width,
+                            height: src.height,
+                            crop,
+                            size: (picture.width, picture.height),
+                        };
+                        let prep = self.prepared.entry((target, *index)).or_insert_with(|| Box::new(Prepared10::with_options(key.clone(), decimate())));
+                        if prep.key != key {
+                            **prep = Prepared10::with_options(key, decimate());
+                        }
+                        let from = match src.at {
+                            SrcRef::Scene(k) => From::Target(Target::Scene(k)),
+                            SrcRef::Me(m) => From::Target(Target::Me(m)),
+                            at => From::Slot(slot_of[&at]),
+                        };
+                        let opacity = (*opacity as u32 * ONE + 127) / 255;
+                        let mut lp = LayerParams::new(l, &src, prep, opacity, width, height, canvas_stride, &mut luts, &mut params);
+                        for r in visible {
+                            let Some(rect) = lp.rect(r, picture, prep, width, height, &mut params) else { continue };
+                            scratch_words = scratch_words.max(rect.scratch);
+                            if let Some(groups) = rect.vgroups {
+                                ops.push(Op::VPass { target, src: from, off: rect.off, groups });
+                            }
+                            ops.push(Op::Layer {
+                                target,
+                                src: from,
+                                off: rect.off,
+                                groups: rect.groups,
+                            });
+                        }
+                        lp.done();
+                    }
+                }
+            }
+            drawn.push(target);
+            match (target, d.output) {
+                (Target::Output(o), _) | (_, Some(o)) => outputs.push((o, target)),
+                _ => {}
+            }
+        }
+        let mut result = Vec::new();
+        for (i, (o, t)) in outputs.iter().enumerate() {
+            let at = i as u64 * frame_bytes;
+            ops.push(Op::Readback { target: *t, at });
+            result.push((*o, at));
+        }
+
+        // Buffers, parameters, commands.
+        Self::ensure(&self.vk, &mut self.readback, outputs.len() as u64 * frame_bytes, Kind::Readback)?;
+        Self::ensure(&self.vk, &mut self.params, params.len() as u64 * 4, Kind::Upload)?;
+        Self::ensure(&self.vk, &mut self.scratch, scratch_words * 4, Kind::Device)?;
+        let (staging, readback, pbuf, scratch) = (
+            self.staging.as_ref().unwrap(),
+            self.readback.as_ref().unwrap(),
+            self.params.as_ref().unwrap(),
+            self.scratch.as_ref().unwrap(),
+        );
+        // SAFETY: the parameters buffer has room for them, mapped.
+        unsafe { std::ptr::copy_nonoverlapping(params.as_ptr() as *const u8, pbuf.ptr, params.len() * 4) };
+        let vk = &self.vk;
+        vk.begin()?;
+        let buf_of = |f: From| -> &Buf {
+            match f {
+                From::Slot(i) => &self.slots[i],
+                From::Target(t) => &self.targets[&t],
+            }
+        };
+        let mut uploads = false;
+        for op in &ops {
+            match op {
+                Op::Upload { slot, at, size } => {
+                    vk.copy(staging, *at, &self.slots[*slot], 0, *size);
+                    uploads = true;
+                }
+                Op::Zero(t) => {
+                    vk.zero(&self.targets[t]);
+                    uploads = true;
+                }
+                _ => {}
+            }
+        }
+        if uploads {
+            vk.barrier();
+        }
+        for op in &ops {
+            match op {
+                Op::Upload { .. } | Op::Zero(_) => {}
+                Op::Copy { from, to } => {
+                    vk.copy(&self.targets[from], 0, &self.targets[to], 0, frame_bytes);
+                    vk.barrier();
+                }
+                Op::Fill { target, off, groups } => {
+                    let t = &self.targets[target];
+                    vk.dispatch(vk.pipelines.fill, [t, pbuf, pbuf, scratch], *off, *groups);
+                    vk.barrier();
+                }
+                Op::VPass { target, src, off, groups } => {
+                    let t = &self.targets[target];
+                    vk.dispatch(vk.pipelines.vpass, [t, buf_of(*src), pbuf, scratch], *off, *groups);
+                    vk.barrier();
+                }
+                Op::Layer { target, src, off, groups } => {
+                    let t = &self.targets[target];
+                    vk.dispatch(vk.pipelines.layer, [t, buf_of(*src), pbuf, scratch], *off, *groups);
+                    vk.barrier();
+                }
+                Op::Readback { target, at } => vk.copy(&self.targets[target], 0, readback, *at, frame_bytes),
+            }
+        }
+        vk.barrier();
+        vk.submit_and_wait()?;
+        Ok(result)
+    }
+}
+
+/// A fill over `r` (all its rows): its parameters' offset and groups.
+fn fill_params(
+    params: &mut Vec<u32>,
+    r: &PixelRect,
+    canvas_stride: u32,
+    width: usize,
+    height: usize,
+    c: [u16; 3],
+    a: u32,
+) -> Option<(u32, (u32, u32))> {
+    let (x0, x1) = span_x(r, width)?;
+    let (y0, y1) = span_y(r, height)?;
+    let off = params.len() as u32;
+    let mut b = [0u32; p::LEN];
+    let words = words_of(x0, x1, &mut b);
+    b[p::CANVAS_STRIDE] = canvas_stride;
+    b[p::Y0] = y0 as u32;
+    b[p::ROWS] = (y1 - y0) as u32;
+    b[p::COLOR_Y] = c[0] as u32;
+    b[p::COLOR_CB] = c[1] as u32;
+    b[p::COLOR_CR] = c[2] as u32;
+    b[p::COLOR_A] = a;
+    params.extend_from_slice(&b);
+    Some((off, (words.div_ceil(GROUP), (y1 - y0) as u32)))
+}
+
+/// Pixels `x0..x1` of a rectangle's rows: even, inside the canvas
+/// (render10's `span`).
+fn span_x(r: &PixelRect, width: usize) -> Option<(usize, usize)> {
+    if r.is_empty() {
+        return None;
+    }
+    let w = (width & !1) as i32;
+    let x0 = (r.x.clamp(0, w) & !1) as usize;
+    let x1 = (((r.x + r.width).clamp(0, w) + 1) & !1).min(w) as usize;
+    (x0 < x1).then_some((x0, x1))
+}
+
+fn span_y(r: &PixelRect, height: usize) -> Option<(usize, usize)> {
+    let y0 = r.y.max(0) as usize;
+    let y1 = (r.y + r.height).clamp(0, height as i32) as usize;
+    (y0 < y1).then_some((y0, y1))
+}
+
+/// The words of samples `2·x0..2·x1` into `b`; their number.
+fn words_of(x0: usize, x1: usize, b: &mut [u32; p::LEN]) -> u32 {
+    let (s0, s1) = (2 * x0, 2 * x1);
+    let (w0, w1) = (s0 / 3, s1.div_ceil(3));
+    b[p::W0] = w0 as u32;
+    b[p::WORDS] = (w1 - w0) as u32;
+    b[p::S0] = s0 as u32;
+    b[p::S1] = s1 as u32;
+    (w1 - w0) as u32
+}
+
+/// A table in the kernels' form: `start` per output, `taps` weights each.
+fn put_htab(params: &mut Vec<u32>, t: &HTab) -> (u32, u32, u32) {
+    let start = params.len() as u32;
+    params.extend(t.start[..t.len].iter().map(|&s| s as u32));
+    let w = params.len() as u32;
+    let stride = t.len + 8;
+    let taps = 2 * t.pairs;
+    for j in 0..t.len {
+        for pr in 0..t.pairs {
+            let v = t.weights[pr * stride + j];
+            params.push((v & 0xFFFF) as u32);
+            params.push(((v >> 16) & 0xFFFF) as u32);
+        }
+    }
+    (start, w, taps as u32)
+}
+
+/// The parameters of one layer item, shared by its rectangles.
+struct LayerParams {
+    base: [u32; p::LEN],
+    scaled: bool,
+    key_plane: bool,
+}
+
+/// One rectangle of a layer.
+struct RectParams {
+    off: u32,
+    groups: (u32, u32),
+    vgroups: Option<(u32, u32)>,
+    scratch: u64,
+}
+
+impl LayerParams {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        l: &Layer<JobSrc>,
+        src: &JobSrc,
+        prep: &Prepared10,
+        opacity: u32,
+        width: usize,
+        height: usize,
+        canvas_stride: u32,
+        luts: &mut Vec<(KeyShape, u32)>,
+        params: &mut Vec<u32>,
+    ) -> LayerParams {
+        let scaled = !prep.unscaled;
+        let has_key = src.has_key;
+        // As render10's draw_span: a premultiplied source keyed with its
+        // key, or a straight one keyed with its key as it is and scaled.
+        let premultiplied = match &l.keying {
+            Keying::Linear(_) if has_key && src.premultiplied => true,
+            Keying::Linear(shape) if has_key && scaled => *shape == identity_shape(),
+            _ => false,
+        };
+        let plain = matches!(l.keying, Keying::None) && l.mask.is_none();
+        let (keying, shape) = match &l.keying {
+            Keying::None => (0, None),
+            Keying::Luma(s) => (1, Some(*s)),
+            Keying::Linear(s) if has_key => (2, Some(if premultiplied { identity_shape() } else { *s })),
+            Keying::Linear(_) => (0, None),
+        };
+        let mut b = [0u32; p::LEN];
+        b[p::CANVAS_STRIDE] = canvas_stride;
+        b[p::SRC_STRIDE] = (v210::line_bytes(src.width) / 4) as u32;
+        b[p::KEY_OFF] = (v210::line_bytes(src.width) * src.height / 4) as u32;
+        b[p::KEY_STRIDE] = (v210::key_line_bytes(src.width) / 4) as u32;
+        b[p::SRC_W] = src.width as u32;
+        b[p::SRC_H] = src.height as u32;
+        b[p::CROP_X0] = prep.key.crop.0;
+        b[p::CROP_Y0] = prep.key.crop.1;
+        b[p::OPACITY] = opacity;
+        b[p::CANVAS_W] = width as u32;
+        b[p::CANVAS_H] = height as u32;
+        let key_plane = scaled && matches!(l.keying, Keying::Linear(_)) && has_key;
+        let mut flags = (keying << 2) | if premultiplied { if l.mask.is_some() { 2 << 4 } else { 1 << 4 } } else { 0 };
+        if scaled {
+            flags |= p::F_SCALED;
+        }
+        if plain {
+            flags |= p::F_PLAIN;
+        }
+        if key_plane {
+            flags |= p::F_KEY_PLANE;
+            if premultiplied && !src.premultiplied {
+                flags |= p::F_PREMULTIPLY;
+            }
+        }
+        if let Some(m) = &l.mask {
+            flags |= p::F_MASK;
+            if m.reverse {
+                flags |= p::F_REVERSE;
+            }
+            b[p::MASK_PATTERN] = WipePattern::ALL.iter().position(|x| *x == m.pattern).unwrap_or(0) as u32;
+            b[p::MASK_PROGRESS] = m.progress.to_bits();
+            b[p::MASK_SOFT] = m.soft.to_bits();
+        }
+        if let Some(shape) = shape {
+            b[p::LUT] = match luts.iter().find(|(s, _)| *s == shape) {
+                Some((_, off)) => *off,
+                None => {
+                    let off = params.len() as u32;
+                    params.extend(shape.table().iter().map(|&v| v as u32));
+                    luts.push((shape, off));
+                    off
+                }
+            };
+        }
+        if scaled {
+            let (s, w, taps) = put_htab(params, &prep.luma_x);
+            b[p::LT_START] = s;
+            b[p::LT_W] = w;
+            b[p::LT_TAPS] = taps;
+            let (s, w, taps) = put_htab(params, &prep.chroma_x);
+            b[p::CT_START] = s;
+            b[p::CT_W] = w;
+            b[p::CT_TAPS] = taps;
+            let y = &prep.y;
+            b[p::Y_START] = params.len() as u32;
+            params.extend(y.start.iter().copied());
+            b[p::Y_W] = params.len() as u32;
+            params.extend(y.weight.iter().map(|&v| v as u32));
+            b[p::Y_TAPS] = y.taps as u32;
+            b[p::V_SCALE] = (32.0 / y.total.max(1) as f32).to_bits();
+            b[p::VSTEP] = prep.vstep as u32;
+            b[p::PHASE] = prep.phase as u32;
+            b[p::H_INV] = prep.luma_x.inv.to_bits();
+            b[p::H_INV_C] = prep.chroma_x.inv.to_bits();
+            if let Some((kx, ky)) = prep.boxed {
+                flags |= p::F_BOXED;
+                let div = (kx * ky) as u32;
+                b[p::HBOX_DIV] = div;
+                if matches!(kx, 1 | 2 | 4 | 8) {
+                    b[p::HBOX_K] = kx as u32;
+                    b[p::HBOX_M] = hbox_mul(div) as u32;
+                } else {
+                    let inv = (1.0 / div as f32).to_bits();
+                    b[p::H_INV] = inv;
+                    b[p::H_INV_C] = inv;
+                }
+            }
+        }
+        b[p::FLAGS] = flags;
+        LayerParams { base: b, scaled, key_plane }
+    }
+
+    /// The parameters of the visible rectangle `r`.
+    fn rect(
+        &mut self,
+        r: &PixelRect,
+        picture: &PixelRect,
+        prep: &Prepared10,
+        width: usize,
+        height: usize,
+        params: &mut Vec<u32>,
+    ) -> Option<RectParams> {
+        let (x0, x1) = span_x(r, width)?;
+        let (y0, y1) = span_y(r, height)?;
+        let mut b = self.base;
+        let words = words_of(x0, x1, &mut b);
+        let rows = (y1 - y0) as u32;
+        b[p::Y0] = y0 as u32;
+        b[p::ROWS] = rows;
+        b[p::PIC_X] = picture.x as u32;
+        b[p::PIC_Y] = picture.y as u32;
+        let mut vgroups = None;
+        let mut scratch = 0u64;
+        if self.scaled {
+            let (lt, ct) = (&prep.luma_x, &prep.chroma_x);
+            let ox0 = (x0 as i64 - picture.x as i64) as usize;
+            let ox1 = ox0 + (x1 - x0);
+            if ox1 > lt.len {
+                return None;
+            }
+            let j0 = (y0 as i64 - picture.y as i64) as usize;
+            if j0 + rows as usize > prep.y.len {
+                return None;
+            }
+            let base_l = lt.start[ox0] as usize;
+            let wl = lt.start[ox1 - 1] as usize + 2 * lt.pairs - base_l;
+            let (oc0, oc1) = (ox0 / 2, ox1.div_ceil(2).min(ct.len));
+            let base_c = ct.start[oc0] as usize;
+            let wc = if oc1 > oc0 { ct.start[oc1 - 1] as usize + 2 * ct.pairs - base_c } else { 0 };
+            b[p::J0] = j0 as u32;
+            b[p::BASE_L] = base_l as u32;
+            b[p::WL] = wl as u32;
+            b[p::BASE_C] = base_c as u32;
+            b[p::WC] = wc as u32;
+            let (wl, wc, rows64) = (wl as u64, wc as u64, rows as u64);
+            b[p::PLANE_Y] = 0;
+            let mut at = rows64 * wl;
+            b[p::PLANE_K] = at as u32;
+            if self.key_plane {
+                at += rows64 * wl;
+            }
+            b[p::PLANE_CB] = at as u32;
+            at += rows64 * wc;
+            b[p::PLANE_CR] = at as u32;
+            at += rows64 * wc;
+            scratch = at;
+            vgroups = Some(((wl.max(wc) as u32).div_ceil(GROUP), rows));
+        }
+        let off = params.len() as u32;
+        params.extend_from_slice(&b);
+        Some(RectParams {
+            off,
+            groups: (words.div_ceil(GROUP), rows),
+            vgroups,
+            scratch,
+        })
+    }
+
+    fn done(self) {}
+}
+
+impl Compositor for GpuCompositor {
+    fn name(&self) -> &'static str {
+        "gpu"
+    }
+
+    fn render(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Vec<OutputDrawn> {
+        let started = Instant::now();
+        let outputs: Vec<usize> = job
+            .drawings
+            .iter()
+            .filter_map(|d| match (d.target, d.output) {
+                (Target::Output(o), _) | (_, Some(o)) => Some(o),
+                _ => None,
+            })
+            .collect();
+        match self.draw(job, sources) {
+            Ok(list) => {
+                let seconds = started.elapsed().as_secs_f64();
+                let rb = self.readback.as_ref().expect("read-back buffer");
+                let n = v210::frame_bytes(job.width, job.height, false);
+                list.into_iter()
+                    .map(|(o, at)| {
+                        // SAFETY: the read-back buffer holds the frame at `at`;
+                        // the GPU finished writing it (fence).
+                        let frame = unsafe { std::slice::from_raw_parts(rb.ptr.add(at as usize), n) };
+                        let ok = sink
+                            .write(o, &mut |p| {
+                                let m = p.len().min(frame.len());
+                                p[..m].copy_from_slice(&frame[..m]);
+                            })
+                            .is_ok();
+                        OutputDrawn {
+                            output: o,
+                            seconds,
+                            parallel: false,
+                            ok,
+                        }
+                    })
+                    .collect()
+            }
+            Err(e) => {
+                self.errors += 1;
+                if self.errors == 1 || self.errors % 250 == 0 {
+                    tracing::error!("GPU frame {}: {e} ({} so far)", job.index, self.errors);
+                }
+                outputs
+                    .into_iter()
+                    .map(|o| OutputDrawn {
+                        output: o,
+                        seconds: 0.0,
+                        parallel: false,
+                        ok: false,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn outputs_changed(&mut self) {
+        let gone: Vec<Target> = self.targets.keys().filter(|t| matches!(t, Target::Output(_))).copied().collect();
+        for t in gone {
+            if let Some(b) = self.targets.remove(&t) {
+                self.vk.free(b);
+            }
+        }
+        self.prepared.retain(|(t, _), _| !matches!(t, Target::Output(_)));
+    }
+}
+
+impl Drop for GpuCompositor {
+    fn drop(&mut self) {
+        let bufs: Vec<Buf> = self
+            .targets
+            .drain()
+            .map(|(_, b)| b)
+            .chain(self.slots.drain(..))
+            .chain([self.staging.take(), self.readback.take(), self.params.take(), self.scratch.take()].into_iter().flatten())
+            .collect();
+        for b in bufs {
+            self.vk.free(b);
+        }
+    }
+}

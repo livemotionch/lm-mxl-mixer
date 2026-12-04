@@ -5,6 +5,8 @@ pub mod clips;
 pub mod config;
 pub mod control;
 pub mod engine;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod media;
 pub mod compositor;
 pub mod migrate;
