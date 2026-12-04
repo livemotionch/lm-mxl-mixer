@@ -69,6 +69,9 @@ struct Open {
     flow: InputFlow,
     rate: mxl_sys::Rational,
     inode: Option<u64>,
+    /// Lives as long as the reader, and so its grains' mappings: a GPU keeps
+    /// grain memory it imported while this lives
+    mapped: Arc<()>,
 }
 
 /// One input.
@@ -92,9 +95,11 @@ pub struct VideoInput {
 }
 
 /// The frame of an input to draw.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct InputFrame {
     pub grain: Grain,
+    /// The reader's mappings (see `Open::mapped`)
+    pub mapped: Arc<()>,
     pub width: usize,
     pub height: usize,
     pub has_key: bool,
@@ -225,6 +230,7 @@ impl VideoInput {
                 flow,
                 rate,
                 inode: mxlio::flow_inode(&route.domain, route.flow),
+                mapped: Arc::new(()),
             })
         })();
         match result {
@@ -372,6 +378,7 @@ impl VideoInput {
         let o = if in_stale { self.stale.as_ref() } else { self.open.as_ref() }?;
         Some(InputFrame {
             grain,
+            mapped: o.mapped.clone(),
             width: o.flow.width,
             height: o.flow.height,
             has_key: o.flow.has_key(),

@@ -542,6 +542,13 @@ impl Sources for EngineSources<'_> {
         }
     }
 
+    fn mapped(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        match at {
+            SrcRef::Input(i) => Some(self.frames.get(i)?.as_ref()?.mapped.clone()),
+            _ => None,
+        }
+    }
+
     fn owner(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         Some(match at {
             SrcRef::Still(j) => self.stills.get(j)?.clone()?,

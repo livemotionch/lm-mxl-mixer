@@ -65,6 +65,9 @@ pub struct Vk {
     pub name: String,
     /// A software device (lavapipe): tests only
     pub software: bool,
+    /// Host memory imported as GPU buffers (`VK_EXT_external_memory_host`)
+    /// and the alignment it needs
+    host: Option<(ash::ext::external_memory_host::Device, usize)>,
 }
 
 /// The SPIR-V of the kernels.
@@ -127,6 +130,7 @@ impl Vk {
                 instance.destroy_instance(None);
                 return Err(format!("{name}: no VK_KHR_push_descriptor"));
             }
+            let import = has(ash::ext::external_memory_host::NAME);
             let family = instance
                 .get_physical_device_queue_family_properties(pd)
                 .iter()
@@ -134,11 +138,21 @@ impl Vk {
                 .ok_or("no compute queue")? as u32;
             let prio = [1.0f32];
             let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-            let ext_names = [ash::khr::push_descriptor::NAME.as_ptr()];
+            let mut ext_names = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+            if import {
+                ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
             let device = instance
                 .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&ext_names), None)
                 .map_err(e("vkCreateDevice"))?;
             let push = ash::khr::push_descriptor::Device::new(&instance, &device);
+            let host = import.then(|| {
+                let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+                instance.get_physical_device_properties2(pd, &mut p2);
+                let align = hp.min_imported_host_pointer_alignment as usize;
+                (ash::ext::external_memory_host::Device::new(&instance, &device), align.max(1))
+            });
             let queue = device.get_device_queue(family, 0);
             let mem = instance.get_physical_device_memory_properties(pd);
 
@@ -221,6 +235,7 @@ impl Vk {
                 tick_ns,
                 name,
                 software,
+                host,
             })
         }
     }
@@ -269,6 +284,64 @@ impl Vk {
                 p
             };
             Ok(Buf { buffer, memory, size, ptr })
+        }
+    }
+
+    /// Whether host memory can be imported.
+    pub fn can_import(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// `len` bytes of host memory at `ptr` as a GPU buffer (no copy: the GPU
+    /// reads and writes them there). `ptr` must be aligned to the device's
+    /// import alignment; the range is rounded up to it (the memory up to
+    /// there must be mapped: pages are). The memory must stay mapped while
+    /// the buffer lives.
+    pub fn import(&self, ptr: *const u8, len: usize) -> Result<Buf> {
+        let Some((ext, align)) = &self.host else {
+            return Err("no VK_EXT_external_memory_host".into());
+        };
+        if ptr as usize % align != 0 {
+            return Err(format!("{ptr:p} is not aligned to {align}"));
+        }
+        let size = (len.div_ceil(*align) * align) as u64;
+        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        // SAFETY: the caller keeps the memory mapped while the buffer lives.
+        unsafe {
+            let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const _, &mut hp);
+            if r != vk::Result::SUCCESS {
+                return Err(format!("host pointer: {r:?}"));
+            }
+            let mut ext_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let buffer = self
+                .device
+                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut ext_info), None)
+                .map_err(e("buffer"))?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let Some(ty) = (0..self.mem.memory_type_count).find(|&i| (hp.memory_type_bits & req.memory_type_bits) & (1 << i) != 0) else {
+                self.device.destroy_buffer(buffer, None);
+                return Err("no memory type for imported host memory".into());
+            };
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut _);
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut import),
+                None,
+            ) {
+                Ok(m) => m,
+                Err(r) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(format!("import: {r:?}"));
+                }
+            };
+            self.device.bind_buffer_memory(buffer, memory, 0).map_err(e("bind"))?;
+            Ok(Buf {
+                buffer,
+                memory,
+                size,
+                ptr: std::ptr::null_mut(),
+            })
         }
     }
 

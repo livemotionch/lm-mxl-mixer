@@ -121,6 +121,17 @@ struct Resident {
     used: u64,
 }
 
+/// Host memory imported (an input's grain), while its mapping lives.
+struct Imported {
+    buf: Buf,
+    mapped: std::sync::Weak<dyn Any + Send + Sync>,
+    used: u64,
+}
+
+/// Frames an imported grain is kept unused (a ring's grains come round
+/// again within its history).
+const KEEP_IMPORT: u64 = 100;
+
 /// Frames a still stays on the GPU after it was last shown; a clip's frame
 /// goes once the next one is shown.
 const KEEP_STILL: u64 = 250;
@@ -161,6 +172,8 @@ impl Copies {
 
 enum Op {
     Upload { slot: usize, at: u64, size: u64 },
+    /// An imported grain into its slot (DMA, no CPU copy)
+    Import { key: (usize, usize), slot: usize, size: u64 },
     UploadResident { key: ResidentKey, at: u64, size: u64 },
     Zero(Target),
     Copy { from: Target, to: Target },
@@ -178,6 +191,10 @@ pub struct GpuCompositor {
     slots: Vec<Buf>,
     /// Stills, players' stills and clip frames kept on the GPU
     resident: HashMap<ResidentKey, Resident>,
+    /// Input grains imported, by address and length
+    imports: HashMap<(usize, usize), Imported>,
+    /// Importing works (false after it failed once: copied instead)
+    import: bool,
     /// Frames drawn
     frame: u64,
     /// Threads for the copies in and out of host memory
@@ -224,6 +241,11 @@ impl GpuCompositor {
             targets: HashMap::new(),
             slots: Vec::new(),
             resident: HashMap::new(),
+            imports: HashMap::new(),
+            // MXL readers map grains read-only, and NVIDIA's driver does not
+            // import read-only pages (ERROR_OUT_OF_DEVICE_MEMORY, which also
+            // fails the next allocation): only when asked for.
+            import: std::env::var("MIXER_GPU_IMPORT").as_deref() == Ok("1"),
             frame: 0,
             pool: StripPool::new(threads.max(1)),
             staging: None,
@@ -366,6 +388,18 @@ impl GpuCompositor {
         Ok(())
     }
 
+    /// Slot `i` with at least `size` bytes.
+    fn slot(&mut self, i: usize, size: u64) -> Result<(), String> {
+        while self.slots.len() <= i {
+            self.slots.push(self.vk.buffer(size, Kind::Device)?);
+        }
+        if self.slots[i].size < size {
+            let old = std::mem::replace(&mut self.slots[i], self.vk.buffer(size, Kind::Device)?);
+            self.vk.free(old);
+        }
+        Ok(())
+    }
+
     /// `buf` with at least `size` bytes.
     fn ensure(vk: &Vk, buf: &mut Option<Buf>, size: u64, kind: Kind) -> Result<(), String> {
         if buf.as_ref().is_none_or(|b| b.size < size) {
@@ -398,6 +432,43 @@ impl GpuCompositor {
         for (i, (&at, f)) in host.iter().zip(&frames).enumerate() {
             let Some(src) = f else { continue };
             let n = v210::frame_bytes(src.width, src.height, src.key.is_some());
+            if self.import && self.vk.can_import() {
+                if let Some(mapped) = sources.mapped(at) {
+                    let key = (src.data.as_ptr() as usize, n);
+                    let live = self
+                        .imports
+                        .get(&key)
+                        .is_some_and(|im| im.mapped.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &mapped)));
+                    if !live {
+                        if let Some(old) = self.imports.remove(&key) {
+                            self.vk.free(old.buf);
+                        }
+                        match self.vk.import(src.data.as_ptr(), n) {
+                            Ok(buf) => {
+                                self.imports.insert(
+                                    key,
+                                    Imported {
+                                        buf,
+                                        mapped: Arc::downgrade(&mapped),
+                                        used: self.frame,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                self.import = false;
+                                tracing::warn!("GPU: input grains can't be imported ({e}): they are copied");
+                            }
+                        }
+                    }
+                    if let Some(im) = self.imports.get_mut(&key) {
+                        im.used = self.frame;
+                        self.slot(i, n as u64)?;
+                        ops.push(Op::Import { key, slot: i, size: n as u64 });
+                        from_of.insert(at, From::Slot(i));
+                        continue;
+                    }
+                }
+            }
             if let Some(owner) = sources.owner(at) {
                 let base = Arc::as_ptr(&owner) as *const () as usize;
                 let key = (base, if let SrcRef::Clip { frame, .. } = at { frame + 1 } else { 0 });
@@ -419,13 +490,13 @@ impl GpuCompositor {
         }
         let t0 = Instant::now();
         Self::ensure(&self.vk, &mut self.staging, total, Kind::Upload)?;
-        let staging = self.staging.as_ref().unwrap();
+        let staging_ptr = self.staging.as_ref().unwrap().ptr;
         let mut at = 0u64;
         let mut host_copies = Vec::new();
         let mut kept = keep.into_iter().peekable();
         for &(ptr, i, n) in &copies {
             // SAFETY: the staging buffer has `total` bytes, mapped.
-            host_copies.push((ptr, unsafe { staging.ptr.add(at as usize) }, n));
+            host_copies.push((ptr, unsafe { staging_ptr.add(at as usize) }, n));
             let resident = kept.peek().is_some_and(|k| k.2 == at);
             if resident {
                 let (key, owner, _) = kept.next().unwrap();
@@ -440,14 +511,7 @@ impl GpuCompositor {
                 );
                 ops.push(Op::UploadResident { key, at, size: n as u64 });
             } else {
-                if self.slots.len() <= i {
-                    while self.slots.len() <= i {
-                        self.slots.push(self.vk.buffer(n as u64, Kind::Device)?);
-                    }
-                } else if self.slots[i].size < n as u64 {
-                    let old = std::mem::replace(&mut self.slots[i], self.vk.buffer(n as u64, Kind::Device)?);
-                    self.vk.free(old);
-                }
+                self.slot(i, n as u64)?;
                 ops.push(Op::Upload { slot: i, at, size: n as u64 });
             }
             at += n as u64;
@@ -464,6 +528,18 @@ impl GpuCompositor {
         for k in gone {
             if let Some(r) = self.resident.remove(&k) {
                 self.vk.free(r.buf);
+            }
+        }
+        // Imports of closed readers, or not used for a while, go.
+        let gone: Vec<(usize, usize)> = self
+            .imports
+            .iter()
+            .filter(|(_, im)| im.mapped.strong_count() == 0 || now - im.used > KEEP_IMPORT)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in gone {
+            if let Some(im) = self.imports.remove(&k) {
+                self.vk.free(im.buf);
             }
         }
         self.times.stage_in = t0.elapsed().as_secs_f64() * 1e3;
@@ -622,6 +698,10 @@ impl GpuCompositor {
                     vk.copy(staging, *at, &self.resident[key].buf, 0, *size);
                     uploads = true;
                 }
+                Op::Import { key, slot, size } => {
+                    vk.copy(&self.imports[key].buf, 0, &self.slots[*slot], 0, *size);
+                    uploads = true;
+                }
                 Op::Zero(t) => {
                     vk.zero(&self.targets[t]);
                     uploads = true;
@@ -635,7 +715,7 @@ impl GpuCompositor {
         vk.stamp(1);
         for op in &ops {
             match op {
-                Op::Upload { .. } | Op::UploadResident { .. } | Op::Zero(_) => {}
+                Op::Upload { .. } | Op::UploadResident { .. } | Op::Import { .. } | Op::Zero(_) => {}
                 Op::Copy { from, to } => {
                     vk.copy(&self.targets[from], 0, &self.targets[to], 0, frame_bytes);
                     vk.barrier();
@@ -1066,6 +1146,7 @@ impl Drop for GpuCompositor {
             .map(|(_, b)| b)
             .chain(self.slots.drain(..))
             .chain(self.resident.drain().map(|(_, r)| r.buf))
+            .chain(self.imports.drain().map(|(_, im)| im.buf))
             .chain([self.staging.take(), self.readback.take(), self.params.take(), self.scratch.take()].into_iter().flatten())
             .collect();
         for b in bufs {

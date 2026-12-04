@@ -159,6 +159,13 @@ pub trait Sources {
     fn owner(&self, _at: SrcRef) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
         None
     }
+
+    /// What lives exactly as long as a source's memory stays mapped where it
+    /// is (an input's reader): a GPU may import the memory and read it
+    /// there while this lives. `None`: not importable.
+    fn mapped(&self, _at: SrcRef) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
 }
 
 /// The output grains of this frame: `write` opens output `output`'s grain,
