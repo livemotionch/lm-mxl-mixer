@@ -19,7 +19,9 @@
 
 pub mod color;
 pub mod config;
+pub mod cpu;
 pub mod formats;
+pub mod job;
 pub mod kernels;
 pub mod kernels10;
 pub mod layout;
