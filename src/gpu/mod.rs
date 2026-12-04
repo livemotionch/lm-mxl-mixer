@@ -181,6 +181,18 @@ enum Op {
     VPass { target: Target, src: From, off: u32, groups: (u32, u32) },
     Layer { target: Target, src: From, off: u32, groups: (u32, u32) },
     Readback { target: Target, at: u64 },
+    /// Into an output's grain (imported)
+    ReadbackTo { target: Target, key: (usize, usize), size: u64 },
+}
+
+/// How an output's frame reaches its grain.
+enum Out {
+    /// The GPU wrote it into the grain: commit
+    Direct,
+    /// From the read-back buffer at `at` into the open grain, then commit
+    Fill { at: u64, ptr: *mut u8, len: usize },
+    /// From the read-back buffer through the sink's `write`
+    Write { at: u64 },
 }
 
 pub struct GpuCompositor {
@@ -195,6 +207,8 @@ pub struct GpuCompositor {
     imports: HashMap<(usize, usize), Imported>,
     /// Importing works (false after it failed once: copied instead)
     import: bool,
+    /// Outputs opened at the sink this frame (cancelled if it fails)
+    opened: Vec<usize>,
     /// Frames drawn
     frame: u64,
     /// Threads for the copies in and out of host memory
@@ -242,10 +256,11 @@ impl GpuCompositor {
             slots: Vec::new(),
             resident: HashMap::new(),
             imports: HashMap::new(),
-            // MXL readers map grains read-only, and NVIDIA's driver does not
-            // import read-only pages (ERROR_OUT_OF_DEVICE_MEMORY, which also
-            // fails the next allocation): only when asked for.
-            import: std::env::var("MIXER_GPU_IMPORT").as_deref() == Ok("1"),
+            // Grains are imported from writable views only (NVIDIA's driver
+            // refuses read-only pages; Sources::importable, the sink's open
+            // grains). MIXER_GPU_IMPORT=0: copied instead.
+            import: std::env::var("MIXER_GPU_IMPORT").as_deref() != Ok("0"),
+            opened: Vec::new(),
             frame: 0,
             pool: StripPool::new(threads.max(1)),
             staging: None,
@@ -388,6 +403,44 @@ impl GpuCompositor {
         Ok(())
     }
 
+    /// `len` bytes at `ptr` imported (kept while `mapped` lives and they
+    /// are used): their key, or `None` when importing doesn't work here.
+    fn import_cached(&mut self, ptr: *const u8, len: usize, mapped: Arc<dyn Any + Send + Sync>) -> Option<(usize, usize)> {
+        if !self.import || !self.vk.can_import() {
+            return None;
+        }
+        let key = (ptr as usize, len);
+        let live = self
+            .imports
+            .get(&key)
+            .is_some_and(|im| im.mapped.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &mapped)));
+        if !live {
+            if let Some(old) = self.imports.remove(&key) {
+                self.vk.free(old.buf);
+            }
+            match self.vk.import(ptr, len) {
+                Ok(buf) => {
+                    self.imports.insert(
+                        key,
+                        Imported {
+                            buf,
+                            mapped: Arc::downgrade(&mapped),
+                            used: self.frame,
+                        },
+                    );
+                }
+                Err(e) => {
+                    self.import = false;
+                    tracing::warn!("GPU: grains can't be imported ({e}): they are copied");
+                    return None;
+                }
+            }
+        }
+        let im = self.imports.get_mut(&key)?;
+        im.used = self.frame;
+        Some(key)
+    }
+
     /// Slot `i` with at least `size` bytes.
     fn slot(&mut self, i: usize, size: u64) -> Result<(), String> {
         while self.slots.len() <= i {
@@ -414,7 +467,7 @@ impl GpuCompositor {
 
     /// Draw `job`; the outputs' bytes are in the read-back buffer at the
     /// offsets returned.
-    fn draw(&mut self, job: &FrameJob, sources: &dyn Sources) -> Result<Vec<(usize, u64)>, String> {
+    fn draw(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Result<Vec<(usize, Out)>, String> {
         let (width, height) = (job.width, job.height);
         let frame_bytes = v210::frame_bytes(width, height, false) as u64;
         let mut ops: Vec<Op> = Vec::new();
@@ -432,41 +485,12 @@ impl GpuCompositor {
         for (i, (&at, f)) in host.iter().zip(&frames).enumerate() {
             let Some(src) = f else { continue };
             let n = v210::frame_bytes(src.width, src.height, src.key.is_some());
-            if self.import && self.vk.can_import() {
-                if let Some(mapped) = sources.mapped(at) {
-                    let key = (src.data.as_ptr() as usize, n);
-                    let live = self
-                        .imports
-                        .get(&key)
-                        .is_some_and(|im| im.mapped.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &mapped)));
-                    if !live {
-                        if let Some(old) = self.imports.remove(&key) {
-                            self.vk.free(old.buf);
-                        }
-                        match self.vk.import(src.data.as_ptr(), n) {
-                            Ok(buf) => {
-                                self.imports.insert(
-                                    key,
-                                    Imported {
-                                        buf,
-                                        mapped: Arc::downgrade(&mapped),
-                                        used: self.frame,
-                                    },
-                                );
-                            }
-                            Err(e) => {
-                                self.import = false;
-                                tracing::warn!("GPU: input grains can't be imported ({e}): they are copied");
-                            }
-                        }
-                    }
-                    if let Some(im) = self.imports.get_mut(&key) {
-                        im.used = self.frame;
-                        self.slot(i, n as u64)?;
-                        ops.push(Op::Import { key, slot: i, size: n as u64 });
-                        from_of.insert(at, From::Slot(i));
-                        continue;
-                    }
+            if let Some((ptr, mapped)) = sources.importable(at) {
+                if let Some(key) = self.import_cached(ptr, n, mapped) {
+                    self.slot(i, n as u64)?;
+                    ops.push(Op::Import { key, slot: i, size: n as u64 });
+                    from_of.insert(at, From::Slot(i));
+                    continue;
                 }
             }
             if let Some(owner) = sources.owner(at) {
@@ -657,15 +681,39 @@ impl GpuCompositor {
                 _ => {}
             }
         }
+        // Outputs: straight into their grains where the sink opens them and
+        // they can be imported; else through the read-back buffer.
         let mut result = Vec::new();
-        for (i, (o, t)) in outputs.iter().enumerate() {
-            let at = i as u64 * frame_bytes;
-            ops.push(Op::Readback { target: *t, at });
-            result.push((*o, at));
+        let mut at = 0u64;
+        self.opened.clear();
+        for (o, t) in &outputs {
+            let how = match sink.open(*o) {
+                Ok(g) => {
+                    self.opened.push(*o);
+                    let n = g.len.min(frame_bytes as usize);
+                    match self.import_cached(g.ptr, n, g.mapped) {
+                        Some(key) => {
+                            ops.push(Op::ReadbackTo { target: *t, key, size: n as u64 });
+                            Out::Direct
+                        }
+                        None => {
+                            ops.push(Op::Readback { target: *t, at });
+                            at += frame_bytes;
+                            Out::Fill { at: at - frame_bytes, ptr: g.ptr, len: n }
+                        }
+                    }
+                }
+                Err(_) => {
+                    ops.push(Op::Readback { target: *t, at });
+                    at += frame_bytes;
+                    Out::Write { at: at - frame_bytes }
+                }
+            };
+            result.push((*o, how));
         }
 
         // Buffers, parameters, commands.
-        Self::ensure(&self.vk, &mut self.readback, outputs.len() as u64 * frame_bytes, Kind::Readback)?;
+        Self::ensure(&self.vk, &mut self.readback, at.max(16), Kind::Readback)?;
         Self::ensure(&self.vk, &mut self.params, params.len() as u64 * 4, Kind::Upload)?;
         Self::ensure(&self.vk, &mut self.scratch, scratch_words * 4, Kind::Device)?;
         let (staging, readback, pbuf, scratch) = (
@@ -741,6 +789,13 @@ impl GpuCompositor {
                         read = true;
                     }
                     vk.copy(&self.targets[target], 0, readback, *at, frame_bytes)
+                }
+                Op::ReadbackTo { target, key, size } => {
+                    if !read {
+                        vk.stamp(2);
+                        read = true;
+                    }
+                    vk.copy(&self.targets[target], 0, &self.imports[key].buf, 0, *size)
                 }
             }
         }
@@ -1079,25 +1134,34 @@ impl Compositor for GpuCompositor {
                 _ => None,
             })
             .collect();
-        match self.draw(job, sources) {
+        match self.draw(job, sources, sink) {
             Ok(list) => {
                 let seconds = started.elapsed().as_secs_f64();
                 let rb = self.readback.as_ref().expect("read-back buffer");
                 let n = v210::frame_bytes(job.width, job.height, false);
                 let t0 = Instant::now();
+                let pool = &self.pool;
                 let drawn = list
                     .into_iter()
-                    .map(|(o, at)| {
-                        // SAFETY: the read-back buffer holds the frame at `at`;
-                        // the GPU finished writing it (fence).
-                        let frame = unsafe { std::slice::from_raw_parts(rb.ptr.add(at as usize), n) };
-                        let pool = &self.pool;
-                        let ok = sink
-                            .write(o, &mut |p| {
-                                let m = p.len().min(frame.len());
-                                Copies(vec![(frame.as_ptr(), p.as_mut_ptr(), m)]).run(pool);
-                            })
-                            .is_ok();
+                    .map(|(o, how)| {
+                        // SAFETY (read-back): the buffer holds the frame at
+                        // `at`; the GPU finished writing it (fence).
+                        let frame = |at: u64| unsafe { std::slice::from_raw_parts(rb.ptr.add(at as usize), n) };
+                        let ok = match how {
+                            Out::Direct => sink.commit(o).is_ok(),
+                            Out::Fill { at, ptr, len } => {
+                                Copies(vec![(frame(at).as_ptr(), ptr, len)]).run(pool);
+                                sink.commit(o).is_ok()
+                            }
+                            Out::Write { at } => {
+                                let f = frame(at);
+                                sink.write(o, &mut |p| {
+                                    let m = p.len().min(f.len());
+                                    Copies(vec![(f.as_ptr(), p.as_mut_ptr(), m)]).run(pool);
+                                })
+                                .is_ok()
+                            }
+                        };
                         OutputDrawn {
                             output: o,
                             seconds,
@@ -1106,10 +1170,14 @@ impl Compositor for GpuCompositor {
                         }
                     })
                     .collect();
+                self.opened.clear();
                 self.times.stage_out = t0.elapsed().as_secs_f64() * 1e3;
                 drawn
             }
             Err(e) => {
+                for o in self.opened.drain(..) {
+                    sink.cancel(o);
+                }
                 self.errors += 1;
                 if self.errors == 1 || self.errors % 250 == 0 {
                     tracing::error!("GPU frame {}: {e} ({} so far)", job.index, self.errors);

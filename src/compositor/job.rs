@@ -160,18 +160,43 @@ pub trait Sources {
         None
     }
 
-    /// What lives exactly as long as a source's memory stays mapped where it
-    /// is (an input's reader): a GPU may import the memory and read it
-    /// there while this lives. `None`: not importable.
-    fn mapped(&self, _at: SrcRef) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    /// The source's bytes in memory a GPU may import (a writable view of an
+    /// input's grain), and what lives exactly as long as they stay mapped
+    /// there. `None`: not importable (copied).
+    fn importable(&self, _at: SrcRef) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
         None
     }
 }
 
 /// The output grains of this frame: `write` opens output `output`'s grain,
 /// hands its bytes to `f` and commits it.
+///
+/// A GPU fills the grains itself: `open` opens a grain and leaves it open
+/// (its memory stays where it is) until `commit` or `cancel`. A sink
+/// without that (`open` gives `Err`) is written with `write`.
 pub trait OutputSink {
     fn write(&mut self, output: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<(), String>;
+
+    fn open(&mut self, _output: usize) -> Result<OpenOutput, String> {
+        Err("not supported".into())
+    }
+
+    /// Commit a grain filled after `open`.
+    fn commit(&mut self, _output: usize) -> Result<(), String> {
+        Err("not open".into())
+    }
+
+    /// Give a grain opened with `open` up.
+    fn cancel(&mut self, _output: usize) {}
+}
+
+/// An output's grain opened for writing.
+pub struct OpenOutput {
+    pub ptr: *mut u8,
+    pub len: usize,
+    /// Lives as long as the grain's memory stays mapped where it is (the
+    /// writer): a GPU may import it while this lives
+    pub mapped: std::sync::Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// What an output's drawing cost.
