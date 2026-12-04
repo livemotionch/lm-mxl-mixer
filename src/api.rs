@@ -863,7 +863,14 @@ async fn tally(State(app): State<App>) -> Json<Value> {
         .sources
         .iter()
         .zip(&c.tally)
-        .map(|(s, t)| json!({"id": s.id, "label": s.label, "program": t.program, "preview": t.preview}))
+        .map(|(s, t)| {
+            let mut v = json!({"id": s.id, "label": s.label, "program": t.program, "preview": t.preview});
+            // The NMOS resource it is the tally of (as the IS-07 senders' tag).
+            if let Some((typ, key)) = crate::tally::resource_of(&s.id) {
+                v["tally_of"] = json!(app.node.resource_id(typ, &key));
+            }
+            v
+        })
         .collect::<Vec<_>>()))
 }
 

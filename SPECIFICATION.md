@@ -392,10 +392,15 @@ boolean IS-07 sources on the NMOS node, each an IS-04 Source
 (`urn:x-nmos:format:data`, `event_type: boolean`), Flow (`application/json`)
 and Sender (`urn:x-nmos:transport:websocket`), labelled `In {n} Tally Program`
 and `In {n} Tally Preview` (keys `in-<n>-tally-program`, `-preview`), the
-`program` and `preview` above; per scene `n` two more, labelled after the
-scene's output, `<MIXER_LABEL> Scene {n} Tally Program` and `… Preview` (keys
-`scene-<n>-tally-program`, `-preview`; registered and taken away with the
-scene), so the stack lights the scene's own Source. The senders' IS-05 `active`:
+`program` and `preview` above; the same two for every other source that has
+an output: each scene (`<MIXER_LABEL> Scene {n} Tally Program`/`Preview`,
+keys `scene-<n>-tally-…`) and, with ME outputs, each re-entered ME's
+programme (`<MIXER_LABEL> ME{n} PGM Tally …`, keys `me-<n>-tally-…`),
+registered and taken away with the output. Media players have none. Every
+tally source, flow and sender has the tag `urn:x-lm:tally-of` = the id of the
+NMOS resource it is the tally of: an input's video receiver, or the output's
+sender. That is the stack's one rule: it lights the Source connected to that
+receiver, or the Source that carries that sender; the labels are for people. The senders' IS-05 `active`:
 `master_enable: true`, `connection_uri` `ws://<host>:<NMOS_PORT>/x-nmos/events/ws`,
 `connection_authorization: false`, `ext_is_07_source_id`,
 `ext_is_07_rest_api_url` (`http://<host>:<NMOS_PORT>/x-nmos/events/v1.0/sources/<id>/`).
@@ -472,7 +477,7 @@ during a transition).
 | `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Delete a clip (a stinger on it has none); its thumbnail (the cut frame, PNG) |
 | `GET /media/clips/{n}/strip` | | Its filmstrip: 10 frames evenly through it, 160 × 90 each, side by side (PNG with alpha), to set the cut on |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
-| `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally, TSL receivers |
+| `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally (`[{id, label, program, preview, tally_of}]`, `tally_of` the NMOS resource as the IS-07 tag), TSL receivers |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters (an input: `flow` with its `alpha`, `alpha` drawn, `alpha_setting`), output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
 | `GET /config`, `/config/export`, `POST /config/import` | | Settings in force; the operator state as one JSON document (with the topology: an import changes it, on air or not) |

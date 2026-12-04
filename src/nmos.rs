@@ -185,8 +185,8 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
         .map_err(err)?;
     }
     for (key, _me, _kind, label, description) in outputs::plan(config, topology) {
+        crate::tally::insert_output_sources(&node, DEVICE, &key, &label).map_err(|e| e.to_string())?;
         insert_output(&node, config, &key, label, description)?;
-        insert_scene_tally(&node, config, &key)?;
     }
     Ok(node)
 }
@@ -200,14 +200,6 @@ fn insert_input(node: &Node, config: &Config, key: &str) -> Result<(), String> {
         crate::tally::insert_sources(node, DEVICE, n).map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-/// A scene output's IS-07 tally sources (`scene-<n>`; other outputs have none).
-fn insert_scene_tally(node: &Node, config: &Config, key: &str) -> Result<(), String> {
-    match crate::tally::scene_number(key) {
-        Some(n) => crate::tally::insert_scene_sources(node, DEVICE, &config.label, n).map_err(|e| e.to_string()),
-        None => Ok(()),
-    }
 }
 
 /// An output's source, flow and sender (always active: the flow is
@@ -297,16 +289,15 @@ pub fn sync(node: &Node, config: &Config, shared: &Shared, old: &Topology, new: 
                 tracing::warn!("NMOS: removing {typ:?} {key}: {e}");
             }
         }
-        if let Some(n) = crate::tally::scene_number(key) {
-            crate::tally::erase_scene_sources(node, n);
-        }
+        crate::tally::erase_output_sources(node, key);
     }
     for (key, _, _, label, description) in now.into_iter().filter(|n| !was.iter().any(|w| w.0 == n.0)) {
-        if let Err(e) = insert_output(node, config, &key, label, description).and_then(|()| insert_scene_tally(node, config, &key)) {
+        let tally = crate::tally::insert_output_sources(node, DEVICE, &key, &label).map_err(|e| e.to_string());
+        if let Err(e) = tally.and_then(|()| insert_output(node, config, &key, label, description)) {
             tracing::error!("NMOS: output {key}: {e}");
         }
     }
-    // The tally of the scenes added, on their new IS-07 sources.
+    // The tally of the outputs added (scenes, ME programmes), on their new IS-07 sources.
     shared.control().tally_changed.notify_one();
 }
 
