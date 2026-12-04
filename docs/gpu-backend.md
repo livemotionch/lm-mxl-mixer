@@ -507,7 +507,7 @@ would matter on a host whose link carries a show's uploads in one interval
 but not the uploads, drawing and downloads in series; a GPU on x16 at
 2160p with ~8 visible inputs is such a case.
 
-### Only what is read is uploaded (2.4.1)
+### Only what is read is uploaded (2.5.1)
 
 The GPU plans each drawing before uploading (the same plan as the CPU's:
 which part of each layer is visible), marks the source rows each visible

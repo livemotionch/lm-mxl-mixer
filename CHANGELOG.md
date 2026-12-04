@@ -2,7 +2,7 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
-## 2.4.1
+## 2.5.1
 
 - **The GPU uploads only what is read**: an input hidden under opaque
   layers not at all, a cropped or partly off-screen layer only the rows of
@@ -10,6 +10,20 @@ Earlier versions (up to 2.0.0) are described in their commit messages.
   shown without its key without its key plane. A show with a scene on
   standby, cropped cameras and an unkeyed graphic on lm-ob1-io1: 88.5 →
   55.3 MB a frame, 10.8 → 8.0 ms. Same frames (docs/gpu-backend.md §12).
+
+## 2.5.0
+
+- **One rule for tally: each tally names the resource it is about.** Every
+  IS-07 tally source, flow and sender carries the tag `urn:x-lm:tally-of`,
+  the id of the NMOS resource whose picture it is the tally of: an input's
+  video receiver, or an output's sender. The stack (lm-mxl-stack
+  0.3.0-dev.170 and later) lights the Source connected to that receiver or
+  the Source that carries that sender, with no label patterns.
+- Tally sources for every source that has an output: inputs, scenes (as in
+  2.3.1) and, with ME outputs, re-entered MEs' programmes (`<label> ME{n}
+  PGM Tally Program`/`Preview`). Media players have none.
+- `GET /api/v1/tally` adds `tally_of` per source (the same id), so the
+  stack's poll while the IS-07 links are down lights the same Sources.
 
 ## 2.4.0
 

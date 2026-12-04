@@ -52,8 +52,9 @@ its audio bars from "VM PGM Audio") and preview.*
   with the still's alpha, or a scene's background).
 - **Tally**: programme red, preview green (through re-entered MEs, keyers and
   scenes: a scene's inputs light with it), as IS-07 events (per input two
-  boolean sources, `In {n} Tally Program` and `In {n} Tally Preview`, per
-  scene `<label> Scene {n} Tally Program`/`Preview`, pushed at once over the node's WebSocket with the
+  boolean sources, `In {n} Tally Program` and `In {n} Tally Preview`, and
+  the same per scene and re-entered ME output, each tagged
+  `urn:x-lm:tally-of` with the receiver or sender it is about, pushed at once over the node's WebSocket with the
   grain of the change as `origin_timestamp`), over TSL UMD 5.0,
   `GET /api/v1/tally` and metrics.
 - **Audio**: audio follows video (equal-power through transitions, silent with

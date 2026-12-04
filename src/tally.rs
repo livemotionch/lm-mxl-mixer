@@ -26,10 +26,22 @@ use mxl_nmos::{EventSource, Node, ResourceType};
 use crate::control::{Control, Tally};
 use crate::engine::Shared;
 
-/// Key of the IS-07 source (and its flow and sender) of input `n`'s
-/// programme (`program`) or preview tally.
+/// Tag of every tally sender (and its source and flow): the id of the NMOS
+/// resource whose picture it is the tally of (lm-mxl-stack
+/// `docs/tally-is07.md` §4.2.1). An input's receiver: the stack lights the
+/// Source connected to it; an output's sender (a scene, a re-entered ME's
+/// programme): the stack lights the Source that carries it.
+pub const TALLY_OF: &str = "urn:x-lm:tally-of";
+
+/// Key of the IS-07 source (and its flow and sender) of the programme
+/// (`program`) or preview tally of mixer source `id` (`in-3`, `scene-1`, `me-2`).
+pub fn key_of(id: &str, program: bool) -> String {
+    format!("{id}-tally-{}", if program { "program" } else { "preview" })
+}
+
+/// Key of input `n`'s tally source (as `key_of("in-<n>")`).
 pub fn event_key(n: usize, program: bool) -> String {
-    format!("in-{n}-tally-{}", if program { "program" } else { "preview" })
+    key_of(&format!("in-{n}"), program)
 }
 
 /// Label of the IS-07 source, flow and sender of input `n`'s tally.
@@ -42,53 +54,39 @@ pub fn input_number(id: &str) -> Option<usize> {
     id.strip_prefix("in-")?.parse().ok()
 }
 
-/// Key of the IS-07 source of scene `n`'s programme or preview tally.
-pub fn scene_event_key(n: usize, program: bool) -> String {
-    format!("scene-{n}-tally-{}", if program { "program" } else { "preview" })
+/// The NMOS resource mixer source `id` is: an input's receiver (`in-<n>`), or
+/// the output sender of a scene (`scene-<n>`) or of a re-entered ME's
+/// programme (`me-<n>` → `me<n>-pgm`, with ME outputs). Media players and
+/// stills have none.
+pub fn resource_of(id: &str) -> Option<(ResourceType, String)> {
+    if input_number(id).is_some() {
+        return Some((ResourceType::Receiver, id.to_string()));
+    }
+    if id.strip_prefix("scene-").is_some_and(|n| n.parse::<usize>().is_ok()) {
+        return Some((ResourceType::Sender, id.to_string()));
+    }
+    let n: usize = id.strip_prefix("me-")?.parse().ok()?;
+    Some((ResourceType::Sender, format!("me{n}-pgm")))
 }
 
-/// Label of scene `n`'s IS-07 tally: its output's (`<label> Scene {n}`)
-/// followed by ` Tally Program` or ` Tally Preview`.
-pub fn scene_event_label(label: &str, n: usize, program: bool) -> String {
-    format!("{label} Scene {n} Tally {}", if program { "Program" } else { "Preview" })
+/// The mixer source an output (by key) carries, when it has a tally: a
+/// scene, a re-entered ME's programme.
+pub fn source_of_output(key: &str) -> Option<String> {
+    if key.strip_prefix("scene-").is_some_and(|n| n.parse::<usize>().is_ok()) {
+        return Some(key.to_string());
+    }
+    let n: usize = key.strip_prefix("me")?.strip_suffix("-pgm")?.parse().ok()?;
+    Some(format!("me-{n}"))
 }
 
-/// The number of a scene's id or output key (`scene-<n>`).
-pub fn scene_number(id: &str) -> Option<usize> {
-    id.strip_prefix("scene-")?.parse().ok()
-}
-
-/// The tally of every mixer input, as `(n, tally)` in the order of the sources.
-pub fn inputs(c: &Control) -> Vec<(usize, Tally)> {
+/// The value of each IS-07 source: `(key, value)`, two per mixer source
+/// that has an NMOS resource.
+pub fn events(c: &Control) -> Vec<(String, bool)> {
     c.sources
         .iter()
         .zip(&c.tally)
-        .filter_map(|(s, t)| Some((input_number(&s.id)?, *t)))
-        .collect()
-}
-
-/// The tally of every scene, as `(n, tally)`.
-pub fn scenes(c: &Control) -> Vec<(usize, Tally)> {
-    c.sources
-        .iter()
-        .zip(&c.tally)
-        .filter_map(|(s, t)| Some((scene_number(&s.id)?, *t)))
-        .collect()
-}
-
-/// The value of each IS-07 source: `(key, value)`, two per input.
-pub fn events(inputs: &[(usize, Tally)]) -> Vec<(String, bool)> {
-    inputs
-        .iter()
-        .flat_map(|(n, t)| [(event_key(*n, true), t.program), (event_key(*n, false), t.preview)])
-        .collect()
-}
-
-/// The value of each scene's IS-07 source: `(key, value)`, two per scene.
-pub fn scene_events(scenes: &[(usize, Tally)]) -> Vec<(String, bool)> {
-    scenes
-        .iter()
-        .flat_map(|(n, t)| [(scene_event_key(*n, true), t.program), (scene_event_key(*n, false), t.preview)])
+        .filter(|(s, _)| resource_of(&s.id).is_some())
+        .flat_map(|(s, t): (_, &Tally)| [(key_of(&s.id, true), t.program), (key_of(&s.id, false), t.preview)])
         .collect()
 }
 
@@ -97,40 +95,44 @@ pub fn timestamp(tai_ns: u64) -> Timestamp {
     Timestamp::new(tai_ns / 1_000_000_000, (tai_ns % 1_000_000_000) as u32)
 }
 
-/// Register the two IS-07 sources of input `n` (they start off).
+/// Register the two IS-07 sources of mixer source `id` (they start off),
+/// labelled `<label> Tally Program`/`Preview`, tagged with its resource.
+fn insert(node: &Node, device: &str, id: &str, label: &str, what: &str) -> Result<(), mxl_nmos::Error> {
+    let Some((typ, key)) = resource_of(id) else { return Ok(()) };
+    let of = node.resource_id(typ, &key).to_string();
+    for program in [true, false] {
+        let mut e = EventSource::boolean(key_of(id, program), device)
+            .label(format!("{label} Tally {}", if program { "Program" } else { "Preview" }))
+            .description(format!("Tally of {what}: {}", if program { "on air on the programme of ME 1 (red)" } else { "on the preview of ME 1 (green)" }));
+        e.tags.insert(TALLY_OF.to_string(), vec![of.clone()]);
+        node.insert_event_source(e)?;
+    }
+    Ok(())
+}
+
+/// Register the two IS-07 sources of input `n`.
 pub fn insert_sources(node: &Node, device: &str, n: usize) -> Result<(), mxl_nmos::Error> {
-    for program in [true, false] {
-        let what = if program { "programme of ME 1 (red)" } else { "preview of ME 1 (green)" };
-        node.insert_event_source(
-            EventSource::boolean(event_key(n, program), device)
-                .label(event_label(n, program))
-                .description(format!("Tally of input {n}: on the {what}")),
-        )?;
-    }
-    Ok(())
+    insert(node, device, &format!("in-{n}"), &format!("In {n}"), &format!("input {n}"))
 }
 
-/// Register the two IS-07 sources of scene `n` (they start off).
-pub fn insert_scene_sources(node: &Node, device: &str, label: &str, n: usize) -> Result<(), mxl_nmos::Error> {
-    for program in [true, false] {
-        let what = if program { "on air on the programme of ME 1 (red)" } else { "on the preview of ME 1 (green)" };
-        node.insert_event_source(
-            EventSource::boolean(scene_event_key(n, program), device)
-                .label(scene_event_label(label, n, program))
-                .description(format!("Tally of scene {n}: {what}")),
-        )?;
-    }
-    Ok(())
-}
-
-/// Take scene `n`'s IS-07 sources away.
-pub fn erase_scene_sources(node: &Node, n: usize) {
-    erase_keys(node, [scene_event_key(n, true), scene_event_key(n, false)]);
+/// Register the two IS-07 sources of output `key` (labelled `label`, e.g.
+/// `VM Scene 1 Video`) when it carries a mixer source with a tally.
+pub fn insert_output_sources(node: &Node, device: &str, key: &str, label: &str) -> Result<(), mxl_nmos::Error> {
+    let Some(id) = source_of_output(key) else { return Ok(()) };
+    let base = label.strip_suffix(" Video").unwrap_or(label);
+    insert(node, device, &id, base, base)
 }
 
 /// Take input `n`'s IS-07 sources away.
 pub fn erase_sources(node: &Node, n: usize) {
     erase_keys(node, [event_key(n, true), event_key(n, false)]);
+}
+
+/// Take output `key`'s IS-07 sources away (when it had any).
+pub fn erase_output_sources(node: &Node, key: &str) {
+    if let Some(id) = source_of_output(key) {
+        erase_keys(node, [key_of(&id, true), key_of(&id, false)]);
+    }
 }
 
 fn erase_keys(node: &Node, keys: [String; 2]) {
@@ -148,9 +150,7 @@ fn erase_keys(node: &Node, keys: [String; 2]) {
 pub fn publish(node: &Node, shared: &Shared) {
     let (values, time) = {
         let c = shared.control();
-        let mut v = events(&inputs(&c));
-        v.extend(scene_events(&scenes(&c)));
-        (v, c.tally_time)
+        (events(&c), c.tally_time)
     };
     let origin = if time == 0 { Timestamp::now() } else { timestamp(time) };
     for (key, value) in values {
@@ -269,27 +269,28 @@ mod tests {
 
     /// `(key, value)` of the sources that are on.
     fn on(c: &Control) -> Vec<String> {
-        events(&inputs(c)).into_iter().filter(|(_, v)| *v).map(|(k, _)| k).collect()
+        events(c).into_iter().filter(|(_, v)| *v).map(|(k, _)| k).collect()
     }
 
     #[test]
-    fn two_sources_per_input() {
+    fn two_sources_per_source_with_a_resource() {
         let c = control();
-        let all: Vec<String> = events(&inputs(&c)).into_iter().map(|(k, _)| k).collect();
-        assert_eq!(
-            all,
-            [1, 2, 3, 4]
-                .iter()
-                .flat_map(|n| [format!("in-{n}-tally-program"), format!("in-{n}-tally-preview")])
-                .collect::<Vec<_>>(),
-            "ME re-entry, players and scenes have none"
-        );
+        let all: Vec<String> = events(&c).into_iter().filter(|(k, _)| k.ends_with("-program")).map(|(k, _)| k).collect();
+        let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).filter(|id| !id.starts_with("mp-")).collect();
+        assert_eq!(all, ids.iter().map(|id| format!("{id}-tally-program")).collect::<Vec<_>>(), "players have none");
         assert_eq!(event_label(3, true), "In 3 Tally Program");
-        assert_eq!(scene_event_label("VM", 2, false), "VM Scene 2 Tally Preview");
-        assert_eq!((scene_number("scene-2"), scene_number("in-2")), (Some(2), None));
-        assert_eq!(event_label(3, false), "In 3 Tally Preview");
+        assert_eq!(event_key(3, false), "in-3-tally-preview");
         assert_eq!(input_number("in-12"), Some(12));
         assert_eq!(input_number("me-2"), None);
+        // Inputs are their receivers, scenes and re-entered MEs their output senders.
+        assert_eq!(resource_of("in-2"), Some((ResourceType::Receiver, "in-2".into())));
+        assert_eq!(resource_of("scene-1"), Some((ResourceType::Sender, "scene-1".into())));
+        assert_eq!(resource_of("me-2"), Some((ResourceType::Sender, "me2-pgm".into())));
+        assert_eq!(resource_of("mp-1"), None);
+        assert_eq!(source_of_output("me2-pgm").as_deref(), Some("me-2"));
+        assert_eq!(source_of_output("scene-3").as_deref(), Some("scene-3"));
+        assert_eq!(source_of_output("pgm"), None);
+        assert_eq!(source_of_output("me2-pvw"), None);
     }
 
     #[test]
@@ -339,11 +340,11 @@ mod tests {
         c.key_onair(1, 0, false, Some(false), true).unwrap();
         c.frame(2);
         assert_eq!(on(&c), ["in-1-tally-program", "in-2-tally-preview"]);
-        // ME 2 on the programme of ME 1: its programme is on air.
+        // ME 2 on the programme of ME 1: its programme is on air, and what it shows.
         c.program(2, Some("in-3")).unwrap();
         c.program(1, Some("me-2")).unwrap();
         c.frame(3);
-        assert_eq!(on(&c), ["in-2-tally-preview", "in-3-tally-program"]);
+        assert_eq!(on(&c), ["in-2-tally-preview", "in-3-tally-program", "me-2-tally-program"]);
     }
 
     #[test]
@@ -356,7 +357,7 @@ mod tests {
         t.inputs = crate::topology::Ids::upto(5);
         c.set_topology(t, true).unwrap();
         assert_eq!(on(&c), ["in-2-tally-program", "in-3-tally-preview"]);
-        assert_eq!(inputs(&c).len(), 5);
+        assert_eq!(events(&c).iter().filter(|(k, _)| k.starts_with("in-") && k.ends_with("-program")).count(), 5);
     }
 
     #[test]

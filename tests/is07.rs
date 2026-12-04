@@ -63,9 +63,17 @@ async fn a_cut_reaches_a_subscriber() {
             assert_eq!(s["transport"], "urn:x-nmos:transport:websocket");
         }
     }
+    let scene_pvw = format!("{} Scene 1 Tally Preview", config.label);
+    // Each tally sender names the resource whose picture it is about.
+    let receivers = get(&format!("{base}/x-nmos/node/v1.3/receivers/")).await;
+    let id_of = |list: &Value, label: &str| -> String {
+        list.as_array().unwrap().iter().find(|r| r["label"] == label).unwrap_or_else(|| panic!("no {label}"))["id"].as_str().unwrap().to_string()
+    };
+    let tally_of = |label: &str| sender(label)["tags"][tally::TALLY_OF][0].as_str().unwrap_or_default().to_string();
+    assert_eq!(tally_of("In 2 Tally Program"), id_of(&receivers, &format!("{} In 2 Video", config.label)), "an input: its receiver");
+    assert_eq!(tally_of(&scene_pvw), id_of(&senders, &format!("{} Scene 1 Video", config.label)), "a scene: its output sender");
     // IS-05 active: the four parameters of §4.2.1.
     let mut subs = Vec::new();
-    let scene_pvw = format!("{} Scene 1 Tally Preview", config.label);
     for (key, label) in [("p1", "In 1 Tally Program"), ("p2", "In 2 Tally Program"), ("v1", "In 1 Tally Preview"), ("s1", scene_pvw.as_str())] {
         let id = sender(label)["id"].as_str().unwrap().to_string();
         let active = get(&format!("{base}/x-nmos/connection/v1.2/single/senders/{id}/active")).await;
