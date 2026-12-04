@@ -139,7 +139,11 @@ impl OutputSink for Grains {
     }
 }
 
-fn job(f: &Frames, wipe: bool) -> FrameJob {
+/// `standby`: what a live show often has besides: scene 1 on standby (a
+/// full-frame camera over its quad, the quad's inputs hidden), scene 2's
+/// boxes cameras cropped top and bottom by a quarter, ME 2's preview a
+/// v210a graphic shown without its key.
+fn job(f: &Frames, wipe: bool, standby: bool) -> FrameJob {
     let (w, h) = (f.w, f.h);
     let src = |at: SrcRef| JobSrc::of(at, &f.source(at).unwrap());
     let inp = |n: usize| src(SrcRef::Input(n - 1));
@@ -166,12 +170,22 @@ fn job(f: &Frames, wipe: bool) -> FrameJob {
         l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
         l
     };
-    let scene1: Vec<_> = (0..4).map(|i| boxed(inp(5 + i), (i % 2) as f64 * 0.5, (i / 2) as f64 * 0.5, 0.5, 0.5, 0)).collect();
+    let mut scene1: Vec<_> = (0..4).map(|i| boxed(inp(5 + i), (i % 2) as f64 * 0.5, (i / 2) as f64 * 0.5, 0.5, 0.5, 0)).collect();
+    if standby {
+        scene1.push(Layer::full(inp(4)));
+    }
+    let crop = |mut l: Layer<JobSrc>| {
+        if standby {
+            l.layer.crop.top = 0.25;
+            l.layer.crop.bottom = 0.25;
+        }
+        l
+    };
     let scene2 = vec![
-        boxed(inp(9), 0.03, 0.2, 0.6, 0.6, 4),
-        boxed(inp(10), 0.62, 0.1, 0.36, 0.36, 4),
-        boxed(inp(11), 0.62, 0.54, 0.36, 0.36, 4),
-        boxed(inp(12), 0.05, 0.05, 0.3, 0.3, 4),
+        crop(boxed(inp(9), 0.03, 0.2, 0.6, 0.6, 4)),
+        crop(boxed(inp(10), 0.62, 0.1, 0.36, 0.36, 4)),
+        crop(boxed(inp(11), 0.62, 0.54, 0.36, 0.36, 4)),
+        crop(boxed(inp(12), 0.05, 0.05, 0.3, 0.3, 4)),
         linear(src(SrcRef::Still(0))),
     ];
     let me2 = vec![Layer::full(inp(13)), boxed(inp(14), 0.65, 0.05, 0.3, 0.3, 4), linear(inp(15))];
@@ -214,7 +228,7 @@ fn job(f: &Frames, wipe: bool) -> FrameJob {
             d(Target::Scene(0), Some(5), scene1, None),
             d(Target::Scene(1), Some(6), scene2, None),
             d(Target::Me(1), Some(3), me2, None),
-            d(Target::Output(4), None, vec![Layer::full(inp(1))], None),
+            d(Target::Output(4), None, vec![Layer::full(if standby { inp(15) } else { inp(1) })], None),
             d(Target::Output(2), None, clean, None),
             d(Target::Output(0), None, pgm, Some((Target::Output(2), dsks))),
             d(Target::Output(1), None, vec![Layer::full(inp(2)), pip], None),
@@ -257,8 +271,9 @@ fn main() {
     });
     let mut cpu = CpuCompositor::new(threads);
     let what = if backend == "cpu" { format!("cpu, {threads} threads") } else { backend.clone() };
-    for wipe in [false, true] {
-        let jobs = [job(&f, wipe), job(&f, wipe)];
+    for (wipe, standby) in [(false, false), (true, false), (false, true)] {
+        let jobs = [job(&f, wipe, standby), job(&f, wipe, standby)];
+        let mut mb = 0.0;
         let mut ms = Vec::with_capacity(frames);
         #[cfg(feature = "gpu")]
         let mut times = [0f64; 7];
@@ -283,6 +298,7 @@ fn main() {
                     for (a, b) in times.iter_mut().zip([t.stage_in, t.record, t.upload, t.draw, t.download, t.wait, t.stage_out]) {
                         *a += b / frames as f64;
                     }
+                    mb += t.uploaded as f64 / 1e6 / frames as f64;
                 }
             }
         }
@@ -290,7 +306,11 @@ fn main() {
         let avg = ms.iter().sum::<f64>() / ms.len() as f64;
         println!(
             "{h}p50, {} ({what}): avg {avg:6.2} ms  p99 {:6.2}  max {:6.2}  ({:3.0}% of 20 ms)",
-            if wipe { "soft iris wipe" } else { "mix" },
+            match (wipe, standby) {
+                (true, _) => "soft iris wipe",
+                (_, true) => "mix, standby show",
+                _ => "mix",
+            },
             ms[ms.len() * 99 / 100],
             ms[ms.len() - 1],
             avg / 20.0 * 100.0
@@ -299,7 +319,7 @@ fn main() {
         if gpu.is_some() {
             let t = times;
             println!(
-                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU done at: uploads {:.2}, drawing {:.2}, downloads {:.2} (submit to the end {:.2})",
+                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU done at: uploads {:.2}, drawing {:.2}, downloads {:.2} (submit to the end {:.2}); uploaded {mb:.1} MB",
                 t[0], t[1], t[6], t[2], t[3], t[4], t[5]
             );
         }

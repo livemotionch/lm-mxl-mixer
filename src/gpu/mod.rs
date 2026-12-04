@@ -171,9 +171,11 @@ impl Copies {
 }
 
 enum Op {
-    Upload { slot: usize, at: u64, size: u64 },
-    /// An imported grain into its slot (DMA, no CPU copy)
-    Import { key: (usize, usize), slot: usize, size: u64 },
+    /// Regions (staging offset, frame offset, length) into a slot
+    Upload { slot: usize, regions: Vec<(u64, u64, u64)> },
+    /// Regions (frame offset in the grain, in the slot, length) of an
+    /// imported grain into its slot (DMA, no CPU copy)
+    Import { key: (usize, usize), slot: usize, regions: Vec<(u64, u64, u64)> },
     UploadResident { key: ResidentKey, at: u64, size: u64 },
     Zero(Target),
     Copy { from: Target, to: Target },
@@ -243,6 +245,8 @@ pub struct Times {
     pub wait: f64,
     /// The outputs copied into their grains (CPU)
     pub stage_out: f64,
+    /// Bytes uploaded (inputs' rows that are read, new stills)
+    pub uploaded: u64,
 }
 
 // SAFETY: the mapped pointers are only used by the thread that owns the
@@ -483,74 +487,40 @@ impl GpuCompositor {
         let mut ops: Vec<Op> = Vec::new();
         let mut params: Vec<u32> = Vec::new();
 
-        // Host sources: those kept on the GPU as they are; the rest (and new
-        // ones to keep) into the staging buffer, then their buffers.
+        // Host sources: stills kept on the GPU as they are (new ones go up
+        // whole, once); inputs are uploaded after planning, only the rows
+        // the drawings read (`need`).
         self.frame += 1;
         let host = job.host_sources();
         let frames: Vec<Option<crate::compositor::render10::Source10>> = host.iter().map(|&at| sources.source(at)).collect();
         let mut from_of: HashMap<SrcRef, From> = HashMap::new();
-        let mut copies: Vec<(*const u8, usize, usize)> = Vec::new();
-        let mut keep: Vec<(ResidentKey, Arc<dyn Any + Send + Sync>, u64)> = Vec::new();
-        let mut total = 0u64;
+        // Inputs by slot: where their bytes are, imported or not
+        let mut inputs: Vec<(usize, *const u8, Option<(usize, usize)>)> = Vec::new();
+        let mut keep: Vec<(ResidentKey, Arc<dyn Any + Send + Sync>, *const u8, usize)> = Vec::new();
         for (i, (&at, f)) in host.iter().zip(&frames).enumerate() {
             let Some(src) = f else { continue };
             let n = v210::frame_bytes(src.width, src.height, src.key.is_some());
-            if let Some((ptr, mapped)) = sources.importable(at) {
-                if let Some(key) = self.import_cached(ptr, n, mapped) {
-                    self.slot(i, n as u64)?;
-                    ops.push(Op::Import { key, slot: i, size: n as u64 });
-                    from_of.insert(at, From::Slot(i));
-                    continue;
-                }
-            }
             if let Some(owner) = sources.owner(at) {
                 let base = Arc::as_ptr(&owner) as *const () as usize;
                 let key = (base, if let SrcRef::Clip { frame, .. } = at { frame + 1 } else { 0 });
                 if let Some(r) = self.resident.get_mut(&key) {
                     r.used = self.frame;
-                    from_of.insert(at, From::Resident(key));
-                    continue;
+                } else {
+                    keep.push((key, owner, src.data.as_ptr(), n));
                 }
-                keep.push((key, owner, total));
                 from_of.insert(at, From::Resident(key));
-            } else {
-                from_of.insert(at, From::Slot(i));
+                continue;
             }
-            if self.frame <= 2 {
-                tracing::debug!("GPU: source {at:?} at {:p} ({} into its page), {n} bytes", src.data.as_ptr(), src.data.as_ptr() as usize % 4096);
-            }
-            copies.push((src.data.as_ptr(), i, n));
-            total += n as u64;
+            let import = match sources.importable(at) {
+                Some((ptr, mapped)) => self.import_cached(ptr, n, mapped),
+                None => None,
+            };
+            self.slot(i, n as u64)?;
+            inputs.push((i, src.data.as_ptr(), import));
+            from_of.insert(at, From::Slot(i));
         }
-        let t0 = Instant::now();
-        Self::ensure(&self.vk, &mut self.staging, total, Kind::Upload)?;
-        let staging_ptr = self.staging.as_ref().unwrap().ptr;
-        let mut at = 0u64;
-        let mut host_copies = Vec::new();
-        let mut kept = keep.into_iter().peekable();
-        for &(ptr, i, n) in &copies {
-            // SAFETY: the staging buffer has `total` bytes, mapped.
-            host_copies.push((ptr, unsafe { staging_ptr.add(at as usize) }, n));
-            let resident = kept.peek().is_some_and(|k| k.2 == at);
-            if resident {
-                let (key, owner, _) = kept.next().unwrap();
-                let buf = self.vk.buffer(n as u64, Kind::Device)?;
-                self.resident.insert(
-                    key,
-                    Resident {
-                        buf,
-                        _owner: owner,
-                        used: self.frame,
-                    },
-                );
-                ops.push(Op::UploadResident { key, at, size: n as u64 });
-            } else {
-                self.slot(i, n as u64)?;
-                ops.push(Op::Upload { slot: i, at, size: n as u64 });
-            }
-            at += n as u64;
-        }
-        Copies(host_copies).run(&self.pool);
+        // Per slot: the source rows read, and whether its key plane is
+        let mut need: HashMap<usize, (Vec<bool>, bool)> = HashMap::new();
         // Stills not shown for a while, clip frames shown before, go.
         let now = self.frame;
         let gone: Vec<ResidentKey> = self
@@ -576,7 +546,6 @@ impl GpuCompositor {
                 self.vk.free(im.buf);
             }
         }
-        self.times.stage_in = t0.elapsed().as_secs_f64() * 1e3;
         let t0 = Instant::now();
         // Every frame a drawing makes or reads.
         let mut wanted: Vec<Target> = Vec::new();
@@ -671,6 +640,13 @@ impl GpuCompositor {
                         let mut lp = LayerParams::new(l, &src, prep, opacity, width, height, canvas_stride, &mut luts, &mut params);
                         for r in visible {
                             let Some(rect) = lp.rect(r, picture, prep, width, height, &mut params) else { continue };
+                            if let From::Slot(k) = from {
+                                let (rows, key) = need.entry(k).or_insert_with(|| (vec![false; src.height], false));
+                                *key |= matches!(l.keying, Keying::Linear(_)) && src.has_key;
+                                if let Some((y0, y1)) = span_y(r, height) {
+                                    mark_rows(rows, prep, picture, y0, y1);
+                                }
+                            }
                             scratch_words = scratch_words.max(rect.scratch);
                             if let Some(groups) = rect.vgroups {
                                 ops.push(Op::VPass { target, src: from, off: rect.off, groups });
@@ -692,6 +668,52 @@ impl GpuCompositor {
                 _ => {}
             }
         }
+        // Uploads: new stills whole; each input's rows that are read (and its
+        // key plane's, if keyed), as runs of rows, imported or through the
+        // staging buffer. An input no drawing reads is not uploaded.
+        let mut staged: Vec<(*const u8, u64, u64)> = Vec::new();
+        let mut total = 0u64;
+        for (key, owner, ptr, n) in keep {
+            let buf = self.vk.buffer(n as u64, Kind::Device)?;
+            self.resident.insert(key, Resident { buf, _owner: owner, used: self.frame });
+            ops.push(Op::UploadResident { key, at: total, size: n as u64 });
+            staged.push((ptr, total, n as u64));
+            total += n as u64;
+        }
+        let mut uploaded = total;
+        for (slot, ptr, import) in inputs {
+            let (Some((rows, key)), Some(src)) = (need.get(&slot), frames[slot].as_ref()) else { continue };
+            let runs = row_runs(rows, src.width, src.height, src.key.is_some() && *key);
+            if runs.is_empty() {
+                continue;
+            }
+            uploaded += runs.iter().map(|r| r.1).sum::<u64>();
+            match import {
+                Some(k) => ops.push(Op::Import {
+                    key: k,
+                    slot,
+                    regions: runs.iter().map(|&(off, len)| (off, off, len)).collect(),
+                }),
+                None => {
+                    let mut regions = Vec::with_capacity(runs.len());
+                    for (off, len) in runs {
+                        // SAFETY: inside the source frame.
+                        staged.push((unsafe { ptr.add(off as usize) }, total, len));
+                        regions.push((total, off, len));
+                        total += len;
+                    }
+                    ops.push(Op::Upload { slot, regions });
+                }
+            }
+        }
+        self.times.uploaded = uploaded;
+        let t1 = Instant::now();
+        Self::ensure(&self.vk, &mut self.staging, total, Kind::Upload)?;
+        let staging_ptr = self.staging.as_ref().unwrap().ptr;
+        // SAFETY: the staging buffer has `total` bytes, mapped.
+        Copies(staged.iter().map(|&(p, at, n)| (p, unsafe { staging_ptr.add(at as usize) }, n as usize)).collect()).run(&self.pool);
+        self.times.stage_in = t1.elapsed().as_secs_f64() * 1e3;
+
         // Outputs: straight into their grains where the sink opens them and
         // they can be imported; else through the read-back buffer.
         let mut result = Vec::new();
@@ -796,8 +818,8 @@ impl GpuCompositor {
         for (k, op) in inputs.iter().enumerate() {
             vk.open(Q::Up)?;
             match op {
-                Op::Upload { slot, at, size } => vk.copy(staging, *at, &slots[*slot], 0, *size),
-                Op::Import { key, slot, size } => vk.copy(&imports[key].buf, 0, &slots[*slot], 0, *size),
+                Op::Upload { slot, regions } => vk.copy_regions(staging, &slots[*slot], regions),
+                Op::Import { key, slot, regions } => vk.copy_regions(&imports[key].buf, &slots[*slot], regions),
                 _ => {}
             }
             if k + 1 == inputs.len() {
@@ -900,6 +922,68 @@ fn test_frame(width: usize, height: usize, seed: u32, with_key: bool) -> Vec<u8>
         }
     }
     bytes
+}
+
+/// Mark the source rows a layer reads for canvas rows `y0..y1` of its
+/// picture (as the kernels read them: unscaled one row per row; scaled the
+/// rows of the vertical table with a weight, every `vstep`-th when strong
+/// downscales are decimated).
+fn mark_rows(rows: &mut [bool], prep: &Prepared10, picture: &PixelRect, y0: usize, y1: usize) {
+    let h = rows.len();
+    if h == 0 {
+        return;
+    }
+    for y in y0..y1 {
+        let j = y as i64 - picture.y as i64;
+        if j < 0 {
+            continue;
+        }
+        let j = j as usize;
+        if prep.unscaled {
+            let sy = prep.key.crop.1 as usize + j;
+            if sy < h {
+                rows[sy] = true;
+            }
+            continue;
+        }
+        let t = &prep.y;
+        if j >= t.len {
+            continue;
+        }
+        let start = t.start[j] as usize;
+        for (k, &w) in t.weights(j).iter().enumerate() {
+            if w != 0 {
+                rows[((start + k) * prep.vstep + prep.phase).min(h - 1)] = true;
+            }
+        }
+    }
+}
+
+/// The byte ranges `(offset, length)` of a v210 frame (`width × height`)
+/// holding the marked rows, runs of rows merged; with `key`, those of the
+/// key plane after the fill too.
+fn row_runs(rows: &[bool], width: usize, height: usize, key: bool) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let stride = v210::line_bytes(width) as u64;
+    let kstride = v210::key_line_bytes(width) as u64;
+    let key_base = stride * height as u64;
+    let mut y = 0;
+    while y < rows.len() {
+        if !rows[y] {
+            y += 1;
+            continue;
+        }
+        let y0 = y;
+        while y < rows.len() && rows[y] {
+            y += 1;
+        }
+        let n = (y - y0) as u64;
+        out.push((y0 as u64 * stride, n * stride));
+        if key {
+            out.push((key_base + y0 as u64 * kstride, n * kstride));
+        }
+    }
+    out
 }
 
 /// A fill over `r` (all its rows): its parameters' offset and groups.

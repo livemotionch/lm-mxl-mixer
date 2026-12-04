@@ -343,3 +343,40 @@ fn resident_stills_follow_their_owner() {
     s.stills[0] = Arc::new(Frame::random(w, h, true, &mut rng));
     cmp(&mut g, &s, "replaced");
 }
+
+/// Only what the drawings read is uploaded: an input under an opaque
+/// full-frame layer not at all, a v210a input shown without its key without
+/// its key plane, a cropped input only its rows; the pictures are the CPU's.
+#[test]
+fn uploads_only_what_is_read() {
+    let Some(mut g) = gpu() else { return };
+    let mut rng = Lcg(31);
+    let (w, h) = (96, 40);
+    let frames = [
+        Frame::random(w, h, false, &mut rng),
+        Frame::random(w, h, true, &mut rng),
+        Frame::random(w, h, false, &mut rng),
+    ];
+    let sources = TestSources {
+        frames: frames.iter().collect(),
+        premultiplied: vec![false; 3],
+    };
+    let src = |i: usize| JobSrc::of(SrcRef::Input(i), &sources.source(SrcRef::Input(i)).unwrap());
+    let fill = v210::line_bytes(w) as u64 * h as u64;
+    // Input 0 under input 1 (v210a, not keyed): input 1's fill only.
+    let job = one(vec![Layer::full(src(0)), Layer::full(src(1))], w, h);
+    same(&mut g, &job, &sources, 0, "covered");
+    assert_eq!(g.times.uploaded, fill, "only input 1's fill");
+    // Input 2 cropped to its top quarter, stretched over the frame.
+    let mut cropped = Layer::full(src(2));
+    cropped.layer.crop.bottom = 0.75;
+    let job = one(vec![cropped], w, h);
+    same(&mut g, &job, &sources, 1, "cropped");
+    assert!(g.times.uploaded <= fill / 4 + 2 * v210::line_bytes(w) as u64, "{} of {fill}", g.times.uploaded);
+    // Input 1 keyed with its key: the key plane goes up too.
+    let mut keyed = Layer::full(src(1));
+    keyed.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
+    let job = one(vec![Layer::full(src(0)), keyed], w, h);
+    same(&mut g, &job, &sources, 0, "keyed");
+    assert_eq!(g.times.uploaded, 2 * fill + v210::key_line_bytes(w) as u64 * h as u64);
+}

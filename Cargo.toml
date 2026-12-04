@@ -1,6 +1,6 @@
 [package]
 name = "lm-mxl-mixer"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 rust-version = "1.97"
 description = "Vision mixer for MXL, drawn on the CPU or a GPU"

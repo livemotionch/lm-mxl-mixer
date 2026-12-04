@@ -2,6 +2,15 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.4.1
+
+- **The GPU uploads only what is read**: an input hidden under opaque
+  layers not at all, a cropped or partly off-screen layer only the rows of
+  its visible part, a strong downscale only the rows it reads, a v210a input
+  shown without its key without its key plane. A show with a scene on
+  standby, cropped cameras and an unkeyed graphic on lm-ob1-io1: 88.5 →
+  55.3 MB a frame, 10.8 → 8.0 ms. Same frames (docs/gpu-backend.md §12).
+
 ## 2.4.0
 
 - **The GPU compositor without CPU copies, overlapping.** The GPU reads an

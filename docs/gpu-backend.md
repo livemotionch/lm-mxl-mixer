@@ -506,3 +506,26 @@ are ~35 ms over the x8 link, longer than the interval in any arrangement. It
 would matter on a host whose link carries a show's uploads in one interval
 but not the uploads, drawing and downloads in series; a GPU on x16 at
 2160p with ~8 visible inputs is such a case.
+
+### Only what is read is uploaded (2.4.1)
+
+The GPU plans each drawing before uploading (the same plan as the CPU's:
+which part of each layer is visible), marks the source rows each visible
+part reads and whether it reads the key plane, and uploads those rows (runs
+of rows, one copy command per input). An input under opaque layers is not
+uploaded at all; a cropped or partly off-canvas layer sends only the rows
+of its visible part; a strong downscale (7.5:1 or more, decimated) only the
+rows it reads; a v210a input not keyed with its key plane only its fill.
+The device buffer keeps the frame's layout: the kernels are unchanged and
+read only the rows that are there (tests: the parity tests with buffers
+reused between layouts, and `uploads_only_what_is_read`).
+
+lm-ob1-io1, `bench_job` 1080p50:
+
+| | uploaded per frame | GPU | CPU, 4 threads |
+| --- | --- | --- | --- |
+| the show (every input visible, scaled boxes read whole) | 94 → 88.5 MB | 10.8 ms | 8.1 ms |
+| the same show with what a live show often has besides: scene 1 on standby under a full-frame camera, scene 2's cameras cropped top and bottom by a quarter, a v210a graphic shown without its key | 55.3 MB | **8.0 ms** | 6.8 ms |
+
+A normally scaled box (a PiP, a split-screen tile) still needs every row:
+the area filter averages all of them.

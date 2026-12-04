@@ -564,6 +564,23 @@ impl Vk {
         unsafe { self.device.cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r) }
     }
 
+    /// Regions `(source offset, destination offset, length)` in one command.
+    pub fn copy_regions(&self, src: &Buf, dst: &Buf, regions: &[(u64, u64, u64)]) {
+        let r: Vec<vk::BufferCopy> = regions
+            .iter()
+            .map(|&(src_offset, dst_offset, size)| vk::BufferCopy {
+                src_offset,
+                dst_offset,
+                size,
+            })
+            .collect();
+        if r.is_empty() {
+            return;
+        }
+        // SAFETY: recording; the regions are inside both buffers.
+        unsafe { self.device.cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r) }
+    }
+
     pub fn zero(&self, b: &Buf) {
         // SAFETY: recording.
         unsafe { self.device.cmd_fill_buffer(self.cur.get().0, b.buffer, 0, vk::WHOLE_SIZE, 0) }
