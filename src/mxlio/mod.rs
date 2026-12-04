@@ -210,6 +210,7 @@ impl Instance {
                 instance: self.clone(),
                 raw,
                 info,
+                mapped: Arc::new(()),
             },
             created,
         ))
@@ -277,6 +278,13 @@ impl VideoReader {
         let mut info: FlowConfigInfo = unsafe { std::mem::zeroed() };
         check(unsafe { self.instance.api.flow_reader_get_config_info(self.raw, &mut info) })?;
         Ok(info.common.grainRate)
+    }
+
+    /// Grains in the flow's ring.
+    pub fn grain_count(&self) -> Result<u32, MxlError> {
+        let mut info: FlowConfigInfo = unsafe { std::mem::zeroed() };
+        check(unsafe { self.instance.api.flow_reader_get_config_info(self.raw, &mut info) })?;
+        Ok(unsafe { info.__bindgen_anon_1.discrete.grainCount })
     }
 
     /// Grain `index` if it is complete and in the ring now (never waits).
@@ -353,7 +361,22 @@ pub struct RawWriter {
     instance: Arc<Instance>,
     raw: FlowWriter,
     pub info: FlowConfigInfo,
+    /// Lives as long as the writer, and so its grains' mappings (a GPU
+    /// keeps grain memory it imported while this lives)
+    pub mapped: Arc<()>,
 }
+
+/// A grain opened for writing ([`RawWriter::open_grain`]): its payload
+/// stays where it is until [`RawWriter::commit_grain`] or
+/// [`RawWriter::cancel_grain`].
+pub struct OpenGrain {
+    info: GrainInfo,
+    pub ptr: *mut u8,
+    pub len: usize,
+}
+
+// SAFETY: a view of the writer's shared memory, used by its thread.
+unsafe impl Send for OpenGrain {}
 
 unsafe impl Send for RawWriter {}
 
@@ -377,6 +400,32 @@ impl RawWriter {
         info.flags = 0;
         check(unsafe { self.instance.api.flow_writer_commit_grain(self.raw, &info) })?;
         Ok(r)
+    }
+
+    /// Open grain `index` for writing; fill it (here or by a device) and
+    /// commit or cancel it before opening another.
+    pub fn open_grain(&mut self, index: u64) -> Result<OpenGrain, MxlError> {
+        let mut info: GrainInfo = unsafe { std::mem::zeroed() };
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        check(unsafe { self.instance.api.flow_writer_open_grain(self.raw, index, &mut info, &mut ptr) })?;
+        if ptr.is_null() {
+            unsafe { self.instance.api.flow_writer_cancel_grain(self.raw) };
+            return Err(MxlError::InvalidArg);
+        }
+        let len = info.grainSize as usize;
+        Ok(OpenGrain { info, ptr, len })
+    }
+
+    /// Commit an open grain whole.
+    pub fn commit_grain(&mut self, mut g: OpenGrain) -> Result<(), MxlError> {
+        g.info.validSlices = g.info.totalSlices;
+        g.info.flags = 0;
+        check(unsafe { self.instance.api.flow_writer_commit_grain(self.raw, &g.info) })
+    }
+
+    /// Give an open grain up.
+    pub fn cancel_grain(&mut self, _g: OpenGrain) {
+        unsafe { self.instance.api.flow_writer_cancel_grain(self.raw) };
     }
 
     /// Open `count` samples at `index` (the last sample), let `f` fill each
@@ -475,6 +524,59 @@ impl Drop for AudioReader {
     fn drop(&mut self) {
         unsafe {
             self.instance.api.release_flow_reader(self.instance.raw, self.raw);
+        }
+    }
+}
+
+/// Where a grain's payload starts in its file (libmxl: the grain header is
+/// 8192 bytes, `MXL_GRAIN_PAYLOAD_OFFSET`).
+const GRAIN_PAYLOAD_OFFSET: usize = 8192;
+
+/// A flow's grain files (`grains/data.<slot>`, grain `i` in slot `i %
+/// count`) mapped readable and writable, as libmxl lays them out. A reader
+/// maps them read-only; NVIDIA's driver imports only writable pages, so a
+/// GPU reads an input's grains through this second view of the same
+/// memory. Nothing is ever written through it.
+pub struct GrainFiles {
+    maps: Vec<(*mut u8, usize)>,
+}
+
+// SAFETY: plain shared mappings, unmapped on drop.
+unsafe impl Send for GrainFiles {}
+
+impl GrainFiles {
+    pub fn open(domain: &Path, flow: Uuid, count: u32) -> std::io::Result<GrainFiles> {
+        use std::os::unix::io::AsRawFd;
+        let dir = flow_dir(domain, flow).join("grains");
+        let mut out = GrainFiles { maps: Vec::with_capacity(count as usize) };
+        for k in 0..count {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dir.join(format!("data.{k}")))?;
+            let len = f.metadata()?.len() as usize;
+            // SAFETY: a shared mapping of the whole file, unmapped on drop.
+            let p = unsafe {
+                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0)
+            };
+            if p == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            out.maps.push((p as *mut u8, len));
+        }
+        Ok(out)
+    }
+
+    /// The payload of grain `index` (`len` bytes) in this view.
+    pub fn payload(&self, index: u64, len: usize) -> Option<*const u8> {
+        let (p, n) = *self.maps.get((index % self.maps.len().max(1) as u64) as usize)?;
+        // SAFETY: inside the mapping.
+        (GRAIN_PAYLOAD_OFFSET + len <= n).then(|| unsafe { p.add(GRAIN_PAYLOAD_OFFSET) } as *const u8)
+    }
+}
+
+impl Drop for GrainFiles {
+    fn drop(&mut self) {
+        for &(p, n) in &self.maps {
+            // SAFETY: mapped in `open`.
+            unsafe { libc::munmap(p as *mut libc::c_void, n) };
         }
     }
 }

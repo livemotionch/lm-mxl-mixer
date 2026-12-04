@@ -55,24 +55,28 @@ fn frame(w: usize, h: usize, seed: u32, key: Option<bool>) -> Vec<u8> {
     bytes
 }
 
-/// `bytes` in a shared, read-only mapping of their own, as an MXL reader
-/// has a grain (page-aligned).
-fn grain(bytes: &[u8]) -> &'static [u8] {
+/// `bytes` in a shared mapping of their own, page-aligned, as an MXL grain
+/// (the engine reads inputs through a writable view of the same memory).
+fn grain(bytes: &[u8]) -> &'static mut [u8] {
     let n = bytes.len().div_ceil(4096) * 4096;
-    // SAFETY: a fresh anonymous mapping, filled, then made read-only; never unmapped.
+    // SAFETY: a fresh anonymous mapping, filled; never unmapped.
     unsafe {
         let p = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0);
         assert!(p != libc::MAP_FAILED, "mmap");
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
-        libc::mprotect(p, n, libc::PROT_READ);
-        std::slice::from_raw_parts(p as *const u8, bytes.len())
+        std::slice::from_raw_parts_mut(p as *mut u8, bytes.len())
     }
+}
+
+/// `NO_IMPORT=1`: grains copied, as before 2.4.
+fn import() -> bool {
+    std::env::var("NO_IMPORT").is_err()
 }
 
 struct Frames {
     w: usize,
     h: usize,
-    inputs: Vec<[&'static [u8]; 2]>,
+    inputs: Vec<[&'static mut [u8]; 2]>,
     /// The inputs' mappings live as long as this
     mapped: std::sync::Arc<()>,
     stills: Vec<std::sync::Arc<Vec<u8>>>,
@@ -82,15 +86,15 @@ struct Frames {
 impl Sources for Frames {
     fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
         match at {
-            SrcRef::Input(i) => Source10::new(self.inputs.get(i)?[self.grain], self.w, self.h, i >= 14),
+            SrcRef::Input(i) => Source10::new(&*self.inputs.get(i)?[self.grain], self.w, self.h, i >= 14),
             SrcRef::Still(j) => Source10::new(self.stills.get(j)?, self.w, self.h, true),
             _ => None,
         }
     }
 
-    fn mapped(&self, at: SrcRef) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    fn importable(&self, at: SrcRef) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
         match at {
-            SrcRef::Input(_) if std::env::var("NO_IMPORT").is_err() => Some(self.mapped.clone()),
+            SrcRef::Input(i) if import() => Some((self.inputs.get(i)?[self.grain].as_ptr(), self.mapped.clone())),
             _ => None,
         }
     }
@@ -106,13 +110,31 @@ impl Sources for Frames {
 
 /// The outputs' grains (a ring of two each).
 struct Grains {
-    out: Vec<[Vec<u8>; 2]>,
+    out: Vec<[&'static mut [u8]; 2]>,
     grain: usize,
+    mapped: std::sync::Arc<()>,
 }
 
 impl OutputSink for Grains {
     fn write(&mut self, o: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
-        f(&mut self.out[o][self.grain]);
+        f(self.out[o][self.grain]);
+        Ok(())
+    }
+
+    /// As MXL's writer: the GPU fills the grain, then it is committed.
+    fn open(&mut self, o: usize) -> Result<lm_mxl_mixer::compositor::job::OpenOutput, String> {
+        if !import() {
+            return Err("copied".into());
+        }
+        let g = &mut self.out[o][self.grain];
+        Ok(lm_mxl_mixer::compositor::job::OpenOutput {
+            ptr: g.as_mut_ptr(),
+            len: g.len(),
+            mapped: self.mapped.clone(),
+        })
+    }
+
+    fn commit(&mut self, _o: usize) -> Result<(), String> {
         Ok(())
     }
 }
@@ -223,8 +245,9 @@ fn main() {
     };
     let fb = v210::frame_bytes(w, h, false);
     let mut sink = Grains {
-        out: (0..7).map(|_| [vec![0u8; fb], vec![0u8; fb]]).collect(),
+        out: (0..7).map(|_| [grain(&vec![0u8; fb]), grain(&vec![0u8; fb])]).collect(),
         grain: 0,
+        mapped: std::sync::Arc::new(()),
     };
     #[cfg(feature = "gpu")]
     let mut gpu = (backend == "gpu").then(|| {
@@ -276,7 +299,7 @@ fn main() {
         if gpu.is_some() {
             let t = times;
             println!(
-                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU: upload {:.2}, draw {:.2}, download {:.2} (submit to fence {:.2})",
+                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU done at: uploads {:.2}, drawing {:.2}, downloads {:.2} (submit to the end {:.2})",
                 t[0], t[1], t[6], t[2], t[3], t[4], t[5]
             );
         }

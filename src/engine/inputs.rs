@@ -72,6 +72,11 @@ struct Open {
     /// Lives as long as the reader, and so its grains' mappings: a GPU keeps
     /// grain memory it imported while this lives
     mapped: Arc<()>,
+    domain: PathBuf,
+    flow_id: Uuid,
+    /// The grains mapped writable for a GPU ([`mxlio::GrainFiles`]); `None`
+    /// not tried yet, `Some(None)` failed
+    files: Option<Option<mxlio::GrainFiles>>,
 }
 
 /// One input.
@@ -92,6 +97,9 @@ pub struct VideoInput {
     pub counters: InputCounters,
     /// The operator's setting (2.2): `auto` takes the flow's tag
     pub alpha_setting: AlphaSetting,
+    /// A GPU draws: give it a writable view of the grains
+    /// ([`InputFrame::writable`])
+    pub writable: bool,
 }
 
 /// The frame of an input to draw.
@@ -100,6 +108,9 @@ pub struct InputFrame {
     pub grain: Grain,
     /// The reader's mappings (see `Open::mapped`)
     pub mapped: Arc<()>,
+    /// The same grain in a writable view (a GPU imports it from there), while
+    /// `mapped` lives
+    pub writable: Option<*const u8>,
     pub width: usize,
     pub height: usize,
     pub has_key: bool,
@@ -154,6 +165,7 @@ impl VideoInput {
             error: None,
             counters: InputCounters::default(),
             alpha_setting: AlphaSetting::Auto,
+            writable: false,
         }
     }
 
@@ -231,6 +243,9 @@ impl VideoInput {
                 rate,
                 inode: mxlio::flow_inode(&route.domain, route.flow),
                 mapped: Arc::new(()),
+                domain: route.domain.clone(),
+                flow_id: route.flow,
+                files: None,
             })
         })();
         match result {
@@ -375,10 +390,25 @@ impl VideoInput {
             return None;
         }
         let (grain, in_stale) = self.last?;
-        let o = if in_stale { self.stale.as_ref() } else { self.open.as_ref() }?;
+        let writable = self.writable;
+        let name = &self.name;
+        let o = if in_stale { self.stale.as_mut() } else { self.open.as_mut() }?;
+        if writable && o.files.is_none() {
+            o.files = Some(match o.reader.grain_count().map_err(|e| e.to_string()).and_then(|c| {
+                mxlio::GrainFiles::open(&o.domain, o.flow_id, c).map_err(|e| e.to_string())
+            }) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    tracing::warn!("{name}: grains not mapped for the GPU ({e}): copied");
+                    None
+                }
+            });
+        }
+        let writable = o.files.as_ref().and_then(|f| f.as_ref()).and_then(|f| f.payload(grain.index, grain.len));
         Some(InputFrame {
             grain,
             mapped: o.mapped.clone(),
+            writable,
             width: o.flow.width,
             height: o.flow.height,
             has_key: o.flow.has_key(),

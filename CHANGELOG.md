@@ -2,6 +2,21 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.4.0
+
+- **The GPU compositor without CPU copies, overlapping.** The GPU reads an
+  input's grains where MXL has them (the flow's grain files mapped a second
+  time, writable, since NVIDIA imports only writable pages; nothing is
+  written through it) and writes each output straight into its open grain,
+  committed when the GPU is done. Uploads run on a copy engine, one input
+  after the other in the order the drawings need them; a drawing starts as
+  soon as its inputs are there; an output goes down on a second copy queue
+  as soon as it is drawn. lm-ob1-io1 (PCIe 4.0 x8), 1080p50 with 16 inputs
+  and 7 outputs: 20.3 → 10.8 ms a frame, ~1 ms of it on the CPU (the CPU
+  backend: 7.9 ms on 4 threads); 2160p 84 → 39.8 ms (bound by the x8
+  link). `MIXER_GPU_IMPORT=0` and `MIXER_GPU_OVERLAP=0` turn either off
+  (comparisons). docs/gpu-backend.md §12.
+
 ## 2.3.1
 
 - **Scenes on preview light their inputs**: preview tally (green) now follows
@@ -14,6 +29,14 @@ Earlier versions (up to 2.0.0) are described in their commit messages.
   with the scene. The stack (lm-mxl-stack 0.3.0-dev.169 and later, descriptor
   `api.tally_senders.output_program`) lights the scene's Source with them, so
   a multiview tile showing the scene goes red or green too.
+
+## 2.3.0
+
+- **A GPU compositor** (`MIXER_BACKEND=auto|cpu|gpu`, `MIXER_GPU`): every
+  output frame is one frame job, drawn by the CPU's renderer or with Vulkan
+  compute on a GPU, with the CPU's plan, tables and arithmetic, so both draw
+  the same frames. At start the GPU draws a test frame that must match the
+  CPU's; a GPU that fails hands over to the CPU. docs/gpu-backend.md.
 
 ## 2.1.0
 

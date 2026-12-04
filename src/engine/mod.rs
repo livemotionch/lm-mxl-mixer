@@ -258,8 +258,11 @@ pub fn run(
         // Routes from IS-05.
         {
             let routes = lock(&shared.routes);
+            // A GPU reads the grains through writable views of them.
+            let writable = compositor.name() == "gpu";
             for input in inputs.iter_mut() {
                 input.set_route(routes.get(&input.name).cloned());
+                input.writable = writable;
             }
         }
         let crate::control::FrameAll {
@@ -426,6 +429,7 @@ pub fn run(
                 preview: &shared.preview,
                 pgm,
                 pvw,
+                open: HashMap::new(),
             },
         );
         drop(job);
@@ -542,9 +546,12 @@ impl Sources for EngineSources<'_> {
         }
     }
 
-    fn mapped(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    fn importable(&self, at: SrcRef) -> Option<(*const u8, Arc<dyn std::any::Any + Send + Sync>)> {
         match at {
-            SrcRef::Input(i) => Some(self.frames.get(i)?.as_ref()?.mapped.clone()),
+            SrcRef::Input(i) => {
+                let f = self.frames.get(i)?.as_ref()?;
+                Some((f.writable?, f.mapped.clone()))
+            }
             _ => None,
         }
     }
@@ -567,31 +574,90 @@ struct EngineSink<'a> {
     preview: &'a Mutex<Option<crate::preview::Tap>>,
     pgm: Option<usize>,
     pvw: Option<usize>,
+    /// Grains opened for a GPU, by output
+    open: HashMap<usize, crate::mxlio::OpenGrain>,
+}
+
+impl EngineSink<'_> {
+    /// ME 1's PGM and PVW to the preview tap.
+    fn tap(&self, output: usize, p: &[u8]) {
+        if Some(output) == self.pgm {
+            if let Some(tap) = lock(self.preview).as_mut() {
+                tap.offer_program(p);
+            }
+        } else if Some(output) == self.pvw {
+            if let Some(tap) = lock(self.preview).as_mut() {
+                tap.offer_preview(p);
+            }
+        }
+    }
+}
+
+impl Drop for EngineSink<'_> {
+    /// Grains left open (a frame that failed) are given up.
+    fn drop(&mut self) {
+        let open: Vec<usize> = self.open.keys().copied().collect();
+        for o in open {
+            self.cancel(o);
+        }
+    }
 }
 
 impl OutputSink for EngineSink<'_> {
     fn write(&mut self, output: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
-        let (pgm, pvw, preview, n) = (self.pgm, self.pvw, self.preview, self.n);
+        let (pgm, n) = (self.pgm, self.n);
+        let mut written: Option<(*const u8, usize)> = None;
         let o = self.outputs.list.get_mut(output).ok_or("no such output")?;
         o.writer
             .write_grain(n, |p| {
                 f(p);
-                if Some(output) == pgm {
-                    if let Some(tap) = lock(preview).as_mut() {
-                        tap.offer_program(p);
-                    }
-                } else if Some(output) == pvw {
-                    if let Some(tap) = lock(preview).as_mut() {
-                        tap.offer_preview(p);
-                    }
-                }
+                written = Some((p.as_ptr(), p.len()));
             })
             .map_err(|e| {
                 if Some(output) == pgm {
                     tracing::warn!("PGM grain {n}: {e}");
                 }
                 e.to_string()
-            })
+            })?;
+        if let Some((p, len)) = written {
+            // SAFETY: just committed to our own ring; overwritten a history later.
+            self.tap(output, unsafe { std::slice::from_raw_parts(p, len) });
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, output: usize) -> Result<crate::compositor::job::OpenOutput, String> {
+        let n = self.n;
+        let o = self.outputs.list.get_mut(output).ok_or("no such output")?;
+        let g = o.writer.open_grain(n).map_err(|e| e.to_string())?;
+        let open = crate::compositor::job::OpenOutput {
+            ptr: g.ptr,
+            len: g.len,
+            mapped: o.writer.mapped.clone(),
+        };
+        self.open.insert(output, g);
+        Ok(open)
+    }
+
+    fn commit(&mut self, output: usize) -> Result<(), String> {
+        let g = self.open.remove(&output).ok_or("not open")?;
+        let (p, len) = (g.ptr as *const u8, g.len);
+        let o = self.outputs.list.get_mut(output).ok_or("no such output")?;
+        if let Err(e) = o.writer.commit_grain(g) {
+            if Some(output) == self.pgm {
+                tracing::warn!("PGM grain {}: {e}", self.n);
+            }
+            return Err(e.to_string());
+        }
+        // SAFETY: as in `write`.
+        self.tap(output, unsafe { std::slice::from_raw_parts(p, len) });
+        Ok(())
+    }
+
+    fn cancel(&mut self, output: usize) {
+        if let (Some(g), Some(o)) = (self.open.remove(&output), self.outputs.list.get_mut(output)) {
+            o.writer.cancel_grain(g);
+        }
     }
 }
 

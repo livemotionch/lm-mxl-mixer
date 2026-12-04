@@ -5,7 +5,8 @@ topology, scenes and layouts, keyers and DSKs, media pool, transitions,
 tally, NMOS, migration) stays shared; only the per-frame drawing has a CPU
 and a GPU implementation. Same features, API, state and UI on both.
 
-Status (2.3.0): built. The frame job and both compositors, the backend
+Status (2.4.0): built, with the optimizations of §12 (no CPU copies of
+grains, uploads and downloads overlapping the drawing). 2.3.0: The frame job and both compositors, the backend
 chosen at start (`MIXER_BACKEND`), parity tests on lavapipe and on an RTX
 4000 Ada (0 samples off), e2e at 1080p50 on the GPU passes (63 of 63).
 Measured end to end in §10: the drawing is fast, the transfers bound it.
@@ -457,3 +458,51 @@ In the order of what they gain on a host like io1:
    (MXL's reader opens them read-only) or a driver that imports read-only
    pages.
 4. A host with the GPU on x16 halves every transfer.
+
+## 12. Optimized (2.4.0)
+
+Two of §11's items, and why the third is not worth building on io1.
+
+- **No CPU copies of grains.**
+  - *Outputs*: the sink opens every output grain before the GPU starts
+    (`OutputSink::open`, libmxl's open grain), the GPU imports it (a
+    writer's grains are mapped writable) and downloads straight into it;
+    the grain is committed after the GPU is done, cancelled if the frame
+    fails.
+  - *Inputs*: libmxl maps a reader's grains read-only, which NVIDIA does
+    not import. When the GPU draws, the engine maps an input's grain files a
+    second time, writable (`mxlio::GrainFiles`: libmxl's layout,
+    `grains/data.<index % grainCount>`, the payload at 8192; the files are
+    `0664`, the mixer runs as the writers' user), and the GPU imports that
+    view of the same pages and DMAs it into device memory. Nothing is
+    written through it. An import lives while its reader's or writer's
+    token lives (`Weak`, so a later mapping at the same address is never
+    mistaken for it). `MIXER_GPU_IMPORT=0` copies instead.
+- **Overlap**: uploads on a copy engine, each input its own submission in
+  the order the drawings need them; each drawing its own submission on the
+  compute queue, waiting only for its inputs; each output's download on a
+  second copy queue as soon as it is drawn; ordered by a timeline semaphore
+  per queue (buffers shared by the families, `CONCURRENT`). Without a
+  separate copy family (lavapipe) the three are the compute queue in
+  submission order. `MIXER_GPU_OVERLAP=0`: one queue.
+
+lm-ob1-io1, `bench_job` (16 inputs, 7 outputs), ms per frame, average:
+
+| | 2.3.0 | no copies | no copies, overlapped | CPU, 4 threads | CPU, 8 threads |
+| --- | --- | --- | --- | --- | --- |
+| 1080p50 | 20.3 | 13.4 | **10.8** | 7.9 | 6.1 |
+| 2160p50 | 84 | 49 | **39.8** | 30.5 | 25.0 |
+
+At 1080p the uploads are done at 8.4 ms, the drawing at 10.0, the
+downloads at 10.4: a frame is its uploads plus a short tail. The CPU
+spends ~1 ms per frame on it (planning and recording) instead of the CPU
+backend's ~2 cores. e2e at 1080p50, GPU and CPU: 63 of 63.
+
+**Pipelining across frames is not built**: it would draw frame N while
+N−1 is still going down, one frame more latency, so a frame could take up to
+the longest stage instead of their sum. On io1 that changes nothing: at
+1080p a frame already fits (10.8 of 20 ms), and at 2160p the uploads alone
+are ~35 ms over the x8 link, longer than the interval in any arrangement. It
+would matter on a host whose link carries a show's uploads in one interval
+but not the uploads, drawing and downloads in series; a GPU on x16 at
+2160p with ~8 visible inputs is such a case.
