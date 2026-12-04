@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::control::{CommandError, Control, Saved, TransitionSettings};
-use crate::engine::supersource::SsLayout;
+use crate::engine::scenes::Layout;
 use crate::engine::{Shared, BUCKETS_MS};
 use crate::preview::MosaicLayout;
 
@@ -221,16 +221,14 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/keyers/{id}", patch(keyer_patch))
         .route("/api/v1/keyers/{id}/auto", post(keyer_auto))
         .route("/api/v1/keyers/{id}/cut", post(keyer_cut))
-        .route("/api/v1/supersources", get(super_sources))
-        .route("/api/v1/supersources/{id}", patch(super_source_patch))
-        .route("/api/v1/supersources/{id}/boxes/{n}", patch(super_source_box))
-        .route("/api/v1/supersources/{id}/layout", post(super_source_layout))
-        .route("/api/v1/supersources/layouts", get(layouts).post(layout_create))
-        .route("/api/v1/supersources/layouts/{id}", patch(layout_patch).delete(layout_delete))
+        .route("/api/v1/layouts", get(layouts).post(layout_create))
+        .route("/api/v1/layouts/{id}", get(layout_get).put(layout_put).patch(layout_patch).delete(layout_delete))
         .route("/api/v1/scenes", get(scenes).post(scene_add))
         .route("/api/v1/scenes/{id}", get(scene_get).patch(scene_patch).delete(scene_delete))
         .route("/api/v1/scenes/{id}/layers", put(scene_layers).post(scene_layer_add))
         .route("/api/v1/scenes/{id}/layers/{layer}", patch(scene_layer_patch).delete(scene_layer_delete))
+        .route("/api/v1/scenes/{id}/layout", post(scene_layout))
+        .route("/api/v1/scenes/{id}/slots/{n}", put(scene_slot))
         .route("/api/v1/media", get(media))
         .route(
             "/api/v1/media/stills/{n}",
@@ -520,75 +518,66 @@ async fn keyer_cut(State(app): State<App>, Path(id): Path<String>, b: Option<Jso
     command(&app, |c| c.key_onair(me, k, dsk, on, true))
 }
 
-async fn super_sources(State(app): State<App>) -> Json<Value> {
-    Json(app.shared.control().snapshot()["super_sources"].clone())
-}
-
-/// `jump: true` in a patch: the boxes go there at once (a drag), not over
-/// the rate.
+/// `jump: true` in a patch: no fades or moves (a drag), not over the rate.
 fn take_jump(patch: &mut Value) -> bool {
     patch.as_object_mut().and_then(|o| o.remove("jump")).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-/// Patch a SuperSource (`ssrc-<n>`): the fields given are merged in;
-/// `boxes`, when given, is the whole list (patch one box with
-/// `/boxes/{n}`).
-async fn super_source_patch(State(app): State<App>, Path(id): Path<String>, Json(mut patch): Json<Value>) -> ApiResult {
-    let jump = take_jump(&mut patch);
-    let (j, current) = {
-        let c = app.shared.control();
-        let j = c.super_source_index(&id)?;
-        (j, c.super_sources[j].clone())
-    };
-    let cfg = merge(&current, patch)?;
-    command(&app, |c| c.set_super_source_with(j, cfg, !jump))
-}
-
-/// Patch one box of a SuperSource (1-based).
-async fn super_source_box(State(app): State<App>, Path((id, n)): Path<(String, usize)>, Json(mut patch): Json<Value>) -> ApiResult {
-    let jump = take_jump(&mut patch);
-    let (j, mut cfg) = {
-        let c = app.shared.control();
-        let j = c.super_source_index(&id)?;
-        (j, c.super_sources[j].clone())
-    };
-    if n == 0 || n > cfg.boxes.len() {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("no box {n}")));
-    }
-    cfg.boxes[n - 1] = merge(&cfg.boxes[n - 1], patch)?;
-    command(&app, |c| c.set_super_source_with(j, cfg, !jump))
-}
-
 #[derive(Deserialize)]
-struct Recall {
+struct Load {
     layout: String,
-    /// At once, not over the SuperSource's rate
+    /// At once, not over the layers' rates
     #[serde(default)]
     jump: bool,
 }
 
-/// Recall a layout on a SuperSource: its boxes move there, each keeping
-/// its source.
-async fn super_source_layout(State(app): State<App>, Path(id): Path<String>, Json(r): Json<Recall>) -> ApiResult {
-    command(&app, |c| {
-        let j = c.super_source_index(&id)?;
-        c.recall_layout(j, &r.layout, !r.jump)
-    })
+/// Load a layout onto a scene: the layers of the same slot (or fixed
+/// source) move there, the others fade in or out; the slots stay.
+async fn scene_layout(State(app): State<App>, Path(id): Path<String>, Json(r): Json<Load>) -> ApiResult {
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    c.load_layout(j, &r.layout, !r.jump)?;
+    Ok(Json(scene_json(&c, j)))
+}
+
+#[derive(Deserialize)]
+struct Slot {
+    source: Option<String>,
+}
+
+/// What slot `n` (1-based) of a scene shows; a cut.
+async fn scene_slot(State(app): State<App>, Path((id, n)): Path<(String, usize)>, Json(b): Json<Slot>) -> ApiResult {
+    let mut c = app.shared.control();
+    let j = c.scene_index(&id)?;
+    c.set_slot(j, n, b.source)?;
+    Ok(Json(scene_json(&c, j)))
 }
 
 async fn layouts(State(app): State<App>) -> Json<Value> {
-    Json(json!(app.shared.control().ss_layouts))
+    Json(json!(app.shared.control().layouts))
 }
 
-/// A new layout or a layout's change: `from` (`ssrc-<n>`) takes that
-/// SuperSource's boxes (which are then in it), else `boxes`.
+async fn layout_get(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
+    let c = app.shared.control();
+    Ok(Json(json!(c.layout(&id)?)))
+}
+
+/// A new layout or a layout's change: `from` (`scene-<n>`) takes that
+/// scene's layers and background (the scene is then in it), else
+/// `layers` (and `background`).
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct LayoutBody {
     id: Option<String>,
     name: Option<String>,
     from: Option<String>,
-    boxes: Option<Value>,
+    /// `null`: the scene keeps its own
+    background: Option<Option<String>>,
+    layers: Option<Value>,
+}
+
+fn layers_of(v: Value) -> Result<Vec<LayerConfig>, CommandError> {
+    serde_json::from_value(v).map_err(|e| CommandError::bad(format!("layers: {e}")))
 }
 
 /// Add a layout (`id` optional: `layout-<n>`). The answer is the state
@@ -599,20 +588,18 @@ async fn layout_create(State(app): State<App>, Json(b): Json<LayoutBody>) -> Api
     if c.layout(&id).is_ok() {
         return Err(ApiError(StatusCode::CONFLICT, format!("layout {id:?} exists")));
     }
-    match (&b.from, b.boxes) {
-        (Some(from), _) => {
-            let j = c.super_source_index(from)?;
+    match &b.from {
+        Some(from) => {
+            let j = c.scene_index(from)?;
             c.save_layout(j, &id, Some(b.name.as_deref().unwrap_or("")))?;
         }
-        (None, boxes) => {
-            let boxes = match boxes {
-                Some(v) => serde_json::from_value(v).map_err(|e| bad(format!("boxes: {e}")))?,
-                None => SsLayout::default().boxes,
-            };
-            c.set_layout(SsLayout {
+        None => {
+            let layers = b.layers.map(layers_of).transpose()?.unwrap_or_default();
+            c.set_layout(Layout {
                 id: id.clone(),
                 name: b.name.unwrap_or_default(),
-                boxes,
+                background: b.background.flatten(),
+                layers,
             })?;
         }
     }
@@ -621,24 +608,33 @@ async fn layout_create(State(app): State<App>, Json(b): Json<LayoutBody>) -> Api
     Ok(Json(v))
 }
 
-/// Change a layout: `name`, `boxes` (the whole list), or `from` a
-/// SuperSource (its boxes now; it is in the layout then). The SuperSources
-/// in it do not move.
+/// Change a layout: `name`, `background`, `layers` (the whole list), or
+/// `from` a scene (its layers now; it is in the layout then). The scenes
+/// in it do not change.
 async fn layout_patch(State(app): State<App>, Path(id): Path<String>, Json(b): Json<LayoutBody>) -> ApiResult {
     command(&app, |c| {
         let mut l = c.layout(&id)?.clone();
         if let Some(from) = &b.from {
-            let j = c.super_source_index(from)?;
+            let j = c.scene_index(from)?;
             return c.save_layout(j, &id, b.name.as_deref());
         }
         if let Some(name) = b.name {
             l.name = name;
         }
-        if let Some(v) = b.boxes {
-            l.boxes = serde_json::from_value(v).map_err(|e| CommandError::bad(format!("boxes: {e}")))?;
+        if let Some(bg) = b.background {
+            l.background = bg;
+        }
+        if let Some(v) = b.layers {
+            l.layers = layers_of(v)?;
         }
         c.set_layout(l)
     })
+}
+
+/// Replace a layout (or add it with this id).
+async fn layout_put(State(app): State<App>, Path(id): Path<String>, Json(mut l): Json<Layout>) -> ApiResult {
+    l.id = id;
+    command(&app, |c| c.set_layout(l))
 }
 
 async fn layout_delete(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
@@ -920,21 +916,24 @@ async fn scene_get(State(app): State<App>, Path(id): Path<String>) -> ApiResult 
 }
 
 /// A new scene, the next number after the highest (its output and NMOS
-/// sender with it); the body, if any, its settings (`background`, `layers`).
+/// sender with it); the body, if any, its settings (`background`, `layers`,
+/// `slots`; `layout`: loaded into it).
 async fn scene_add(State(app): State<App>, body: Option<Json<Value>>) -> ApiResult {
     let (old, new, j) = {
         let mut c = app.shared.control();
-        let cfg: SceneConfig = match body {
-            Some(Json(v)) if !v.is_null() => merge(&SceneConfig::default(), v)?,
-            _ => SceneConfig::default(),
-        };
+        let mut v = body.map(|b| b.0).filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+        let layout = v.as_object_mut().and_then(|o| o.remove("layout")).and_then(|l| l.as_str().map(str::to_string));
+        if let Some(l) = &layout {
+            c.layout(l)?;
+        }
+        let cfg: SceneConfig = merge(&SceneConfig::default(), v)?;
         let old = c.topology().clone();
         let mut t = old.clone();
         let n = t.scenes.next();
         t.scenes.0.push(n);
         c.set_topology(t, false)?;
         let j = c.topology().scenes.position(n).unwrap_or(0);
-        if let Err(e) = c.set_scene(j, cfg, false) {
+        if let Err(e) = c.set_scene(j, cfg, false).and_then(|_| layout.map_or(Ok(()), |l| c.load_layout(j, &l, false))) {
             // Not made: the topology as it was.
             let _ = c.set_topology(old.clone(), true);
             return Err(e.into());
@@ -1197,15 +1196,16 @@ mod tests {
     }
 
     #[test]
-    fn layout_routes_sit_beside_the_supersources() {
-        // As in `router`: a static `layouts` next to `{id}` (axum panics on a clash).
+    fn scene_routes_do_not_clash() {
+        // As in `router` (axum panics on a clash).
         let h = || async { "" };
         let _: Router = Router::new()
-            .route("/api/v1/supersources/{id}", patch(h))
-            .route("/api/v1/supersources/{id}/boxes/{n}", patch(h))
-            .route("/api/v1/supersources/{id}/layout", post(h))
-            .route("/api/v1/supersources/layouts", get(h).post(h))
-            .route("/api/v1/supersources/layouts/{id}", patch(h).delete(h));
+            .route("/api/v1/layouts", get(h).post(h))
+            .route("/api/v1/layouts/{id}", get(h).put(h).patch(h).delete(h))
+            .route("/api/v1/scenes/{id}", get(h).patch(h).delete(h))
+            .route("/api/v1/scenes/{id}/layers/{layer}", patch(h).delete(h))
+            .route("/api/v1/scenes/{id}/layout", post(h))
+            .route("/api/v1/scenes/{id}/slots/{n}", put(h));
     }
 
     #[test]

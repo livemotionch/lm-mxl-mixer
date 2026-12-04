@@ -1,5 +1,5 @@
 //! The mixer's topology: how many inputs, MEs (each with its
-//! own upstream keyers and DSKs), SuperSources, media players and media
+//! own upstream keyers and DSKs), media players, scenes and media
 //! pool slots it has. It is kept in the saved state and changed at run time
 //! (`PUT /api/v1/topology`): the engine, the NMOS node and the sources
 //! follow between two frames, nothing restarts.
@@ -102,8 +102,6 @@ pub struct Topology {
     pub inputs: Ids,
     /// MEs `me-1`… in order (at least one), each with its keyers
     pub mes: Vec<MeShape>,
-    /// SuperSources `ssrc-<n>`
-    pub super_sources: Ids,
     /// Media players `mp-<n>`
     pub media_players: Ids,
     /// Scenes `scene-<n>`, each also an output (missing before 1.1: none)
@@ -121,7 +119,6 @@ pub struct Limits {
     pub mes: usize,
     pub keyers: usize,
     pub dsks: usize,
-    pub super_sources: usize,
     pub media_players: usize,
     pub stills: usize,
     pub clips: usize,
@@ -139,7 +136,6 @@ pub const LIMITS: Limits = Limits {
     mes: MAX_EACH,
     keyers: MAX_EACH,
     dsks: MAX_EACH,
-    super_sources: MAX_EACH,
     media_players: MAX_EACH,
     stills: MAX_EACH,
     clips: MAX_EACH,
@@ -154,9 +150,8 @@ impl Topology {
         Topology {
             inputs: Ids::upto(c.inputs),
             mes: vec![MeShape { keyers: Ids::upto(c.keyers_per_me), dsks: Ids::upto(c.dsks) }; c.mes],
-            super_sources: Ids::upto(c.super_sources),
             media_players: Ids::upto(c.media_players),
-            scenes: Ids::default(),
+            scenes: Ids::upto(c.scenes),
         }
     }
 
@@ -177,7 +172,6 @@ impl Topology {
             s.keyers.check(&format!("ME {} keyers", m + 1), 0)?;
             s.dsks.check(&format!("ME {} dsks", m + 1), 0)?;
         }
-        self.super_sources.check("super_sources", 0)?;
         self.media_players.check("media_players", 0)?;
         self.scenes.check("scenes", 0)?;
         Ok(())
@@ -185,7 +179,7 @@ impl Topology {
 
     /// The topology of a mixer that ran before topologies were saved
     /// (0.6.0 and older), from its saved state: a label per source, the
-    /// settings of every ME, keyer, DSK, SuperSource and player. Counts its
+    /// settings of every ME, keyer, DSK, scene and player. Counts its
     /// environment sets (`env`) win.
     pub fn infer(saved: &Saved, env: &EnvSizes, defaults: &Topology, _media: &Path) -> Topology {
         let count = |prefix: &str| {
@@ -224,9 +218,8 @@ impl Topology {
         let t = Topology {
             inputs: Ids::upto(or_saved(env.inputs, count("in-"), defaults.inputs.len())),
             mes,
-            super_sources: Ids::upto(env.super_sources.unwrap_or(saved.super_sources.len())),
             media_players: Ids::upto(env.media_players.unwrap_or(saved.media_players.len())),
-            scenes: Ids::default(),
+            scenes: Ids::upto(env.scenes.unwrap_or(saved.scenes.len())),
         };
         t.clamped()
     }
@@ -252,18 +245,16 @@ impl Topology {
             fix(&mut s.keyers);
             fix(&mut s.dsks);
         }
-        fix(&mut self.super_sources);
         fix(&mut self.media_players);
         fix(&mut self.scenes);
         self
     }
 
     /// The source ids, in the source list's order: inputs, MEs
-    /// 2… (re-entry), SuperSources, media players, scenes.
+    /// 2… (re-entry), media players, scenes.
     pub fn source_ids(&self) -> Vec<String> {
         let mut v = self.receiver_keys();
         v.extend((2..=self.mes.len()).map(|n| format!("me-{n}")));
-        v.extend(self.super_sources.iter().map(|n| format!("ssrc-{n}")));
         v.extend(self.media_players.iter().map(|n| format!("mp-{n}")));
         v.extend(self.scenes.iter().map(|n| format!("scene-{n}")));
         v
@@ -297,7 +288,6 @@ impl Topology {
             ids(&format!("ME {} keyers", m + 1), &a.keyers, &b.keyers);
             ids(&format!("ME {} DSKs", m + 1), &a.dsks, &b.dsks);
         }
-        ids("SuperSources", &self.super_sources, &new.super_sources);
         ids("media players", &self.media_players, &new.media_players);
         ids("scenes", &self.scenes, &new.scenes);
         if self.mes.len() != new.mes.len() {
@@ -318,7 +308,7 @@ pub struct EnvSizes {
     pub mes: Option<usize>,
     pub keyers_per_me: Option<usize>,
     pub dsks: Option<usize>,
-    pub super_sources: Option<usize>,
+    pub scenes: Option<usize>,
     pub media_players: Option<usize>,
     pub stills: Option<usize>,
     pub clips: Option<usize>,
@@ -331,7 +321,7 @@ impl EnvSizes {
             self.mes,
             self.keyers_per_me,
             self.dsks,
-            self.super_sources,
+            self.scenes,
             self.media_players,
             self.stills,
             self.clips,
@@ -368,9 +358,8 @@ mod tests {
         Topology {
             inputs: Ids::upto(8),
             mes: vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(2) }],
-            super_sources: Ids::upto(1),
             media_players: Ids::upto(2),
-            scenes: Ids::default(),
+            scenes: Ids::upto(1),
         }
     }
 
@@ -393,7 +382,7 @@ mod tests {
         let t = Topology::infer(&saved, &EnvSizes::default(), &base(), &dir);
         assert_eq!(t.inputs, Ids::upto(3));
         assert_eq!(t.mes, vec![MeShape { keyers: Ids::upto(3), dsks: Ids::upto(1) }, MeShape { keyers: Ids::upto(1), dsks: Ids::upto(0) }]);
-        assert_eq!(t.super_sources, Ids::upto(0));
+        assert_eq!(t.scenes, Ids::upto(0));
         assert_eq!(t.media_players, Ids::upto(1));
         // The environment's counts win.
         let env = EnvSizes { inputs: Some(12), keyers_per_me: Some(2), ..Default::default() };
@@ -427,11 +416,11 @@ mod tests {
         assert!(Topology { inputs: Ids::upto(0), ..base() }.check().is_err());
         assert!(Topology { mes: vec![], ..base() }.check().is_err());
         // No limit of the mixer's own: 40 inputs, 6 MEs with 8 keys each.
-        assert!(Topology { inputs: Ids::upto(40), mes: vec![MeShape { keyers: Ids::upto(8), dsks: Ids::upto(6) }; 6], super_sources: Ids::upto(4), media_players: Ids::upto(8), ..base() }.check().is_ok());
+        assert!(Topology { inputs: Ids::upto(40), mes: vec![MeShape { keyers: Ids::upto(8), dsks: Ids::upto(6) }; 6], scenes: Ids::upto(4), media_players: Ids::upto(8), ..base() }.check().is_ok());
         assert!(Topology { inputs: Ids::upto(MAX_EACH + 1), ..base() }.check().is_err());
         assert_eq!(
             base().source_ids(),
-            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "ssrc-1", "mp-1", "mp-2"]
+            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "mp-1", "mp-2", "scene-1"]
         );
     }
 }

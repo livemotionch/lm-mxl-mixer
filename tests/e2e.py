@@ -116,11 +116,15 @@ def main():
         "WEB_PORT": str(WEB), "NMOS_PORT": str(NMOS), "MIXER_THREADS": "2", "LOG_LEVEL": "info",
     })
     # A mixer of 1.1 with a key input routed to the key source: 1.2 makes it
-    # input 4 and keeps its route.
+    # input 4 and keeps its route. Its SuperSource (inputs 1 and 2 side by
+    # side): 2.0 makes it scene 1, the boxes' sources in its slots.
     key_domain = json.load(open(f"{ROOT}/keysrc/domain_def.json"))["id"]
     json.dump({"topology": {"inputs": [1, 2, 3], "key_inputs": [1], "mes": [{"keyers": [1, 2], "dsks": [1]}] * 2,
                             "super_sources": [1], "media_players": [1, 2]},
-               "labels": {"key-1": "Key 1"}},
+               "super_sources": [{"background": "#000000", "rate_ms": 0, "boxes": [
+                   {"enabled": True, "source": "in-1", "x": 0, "y": 0, "w": 0.5, "h": 1, "fit": "stretch"},
+                   {"enabled": True, "source": "in-2", "x": 0.5, "y": 0, "w": 0.5, "h": 1, "fit": "stretch"}]}],
+               "labels": {"key-1": "Key 1", "ssrc-1": "Split"}},
               open(f"{ROOT}/state/state.json", "w"))
     json.dump([{"role": "receiver", "key": "key-1", "master_enable": True, "peer_id": None,
                 "mxl_domain_id": key_domain, "mxl_flow_id": key_flow}], open(f"{ROOT}/state/connections.json", "w"))
@@ -260,23 +264,23 @@ def main():
 
     # Scenes (1.1): layers keyed with their alpha; every scene is an output.
     sc = call("POST", f"{API}/scenes", {"layers": [{"source": "in-3", "key": "none"}, {"source": "in-4"}]})
-    check("scene: made", sc["id"] == "scene-1" and [l["id"] for l in sc["config"]["layers"]] == [1, 2], str(sc))
+    check("scene: made", sc["id"] == "scene-2" and [l["id"] for l in sc["config"]["layers"]] == [1, 2], str(sc))
     time.sleep(1.0)
     senders = {s["label"]: s for s in call("GET", f"{node}/x-nmos/node/v1.3/senders")}
-    check("scene: sender VM Scene 1 Video", "VM Scene 1 Video" in senders, sorted(senders))
-    scene_flow = call("GET", f"{node}/x-nmos/connection/v1.2/single/senders/{senders['VM Scene 1 Video']['id']}/active")["transport_params"][0]["mxl_flow_id"]
+    check("scene: sender VM Scene 2 Video", "VM Scene 2 Video" in senders, sorted(senders))
+    scene_flow = call("GET", f"{node}/x-nmos/connection/v1.2/single/senders/{senders['VM Scene 2 Video']['id']}/active")["transport_params"][0]["mxl_flow_id"]
     scene = lambda *p: grab(mixer_dir, scene_flow, *p)
     s_third, s_c = scene(third, c)
     check("scene output: the key source's alpha over input 3", near(s_third, C[0]) and near(s_c, C[2]), f"{s_third} {s_c}")
-    call("PATCH", f"{API}/scenes/scene-1/layers/2", {"on": False, "jump": True}); settle()
+    call("PATCH", f"{API}/scenes/scene-2/layers/2", {"on": False, "jump": True}); settle()
     check("scene output: layer off", near(scene(third)[0], C[2]), f"{scene(third)}")
-    call("PATCH", f"{API}/scenes/scene-1/layers/2", {"on": True, "rate_ms": 0}); settle()
-    call("POST", f"{API}/mixer/program", {"me": 1, "source": "scene-1"}); settle()
+    call("PATCH", f"{API}/scenes/scene-2/layers/2", {"on": True, "rate_ms": 0}); settle()
+    call("POST", f"{API}/mixer/program", {"me": 1, "source": "scene-2"}); settle()
     tally = {t["id"]: t for t in call("GET", f"{API}/tally")}
     check("scene on PGM, its layers on air", near(pgm(third)[0], C[0]) and near(pgm(c)[0], C[2])
-          and tally["scene-1"]["program"] and tally["in-4"]["program"] and tally["in-3"]["program"], f"{pgm(third, c)}")
+          and tally["scene-2"]["program"] and tally["in-4"]["program"] and tally["in-3"]["program"], f"{pgm(third, c)}")
     try:
-        call("DELETE", f"{API}/scenes/scene-1")
+        call("DELETE", f"{API}/scenes/scene-2")
         check("scene: on air is not taken away", False)
     except RuntimeError as e:
         check("scene: on air is not taken away", ": 409 " in str(e), str(e))
@@ -284,7 +288,45 @@ def main():
     sc2 = call("POST", f"{API}/scenes", {})
     r = call("DELETE", f"{API}/scenes/{sc2['id']}")
     time.sleep(0.5)
-    check("scene: added and taken away", r["topology"]["scenes"] == [1] and "VM Scene 2 Video" not in labels_of(node, "senders"), str(r))
+    check("scene: added and taken away", r["topology"]["scenes"] == [1, 2] and "VM Scene 3 Video" not in labels_of(node, "senders"), str(r))
+
+    # 2.0: the SuperSource of 1.1 is scene 1 (its name kept), its boxes
+    # layers of slots 1 and 2. Layouts move the slots' layers; a slot's
+    # source is switched; a scene shows another.
+    st = call("GET", f"{API}/state")
+    s1 = st["scenes"][0]
+    check("SuperSource → scene 1 with its slots", s1["id"] == "scene-1" and s1["config"]["slots"] == ["in-1", "in-2"]
+          and not any(x["id"].startswith("ssrc") for x in st["sources"])
+          and next(x for x in st["sources"] if x["id"] == "scene-1")["label"] == "Split", str(s1))
+    senders = {s["label"]: s for s in call("GET", f"{node}/x-nmos/node/v1.3/senders")}
+    split_flow = call("GET", f"{node}/x-nmos/connection/v1.2/single/senders/{senders['VM Scene 1 Video']['id']}/active")["transport_params"][0]["mxl_flow_id"]
+    split = lambda *p: grab(mixer_dir, split_flow, *p)
+    l, r = split(left, right)
+    check("scene 1 draws the SuperSource's boxes", near(l, C[0]) and near(r, C[1]), f"{l} {r}")
+    call("POST", f"{API}/scenes/scene-1/layout", {"layout": "full", "jump": True}); settle()
+    l, r = split(left, right)
+    check("layout full: slot 1 full frame", near(l, C[0]) and near(r, C[0]), f"{l} {r}")
+    call("PUT", f"{API}/scenes/scene-1/slots/1", {"source": "in-3"}); settle()
+    check("slot 1 switched to input 3", near(split(c)[0], C[2]), f"{split(c)}")
+    sc = call("POST", f"{API}/scenes/scene-1/layout", {"layout": "side", "jump": True}); settle()
+    l, r = split(left, right)
+    check("layout 2-up: the slots kept", near(l, C[2]) and near(r, C[1]) and sc["config"]["slots"][:2] == ["in-3", "in-2"]
+          and sc["config"]["layout"] == "side" and not sc["layout_changed"], f"{l} {r} {sc['config']}")
+    r_ = call("POST", f"{API}/layouts", {"from": "scene-1", "name": "Mine"})
+    check("a scene saved as a layout", r_["layout"] == "layout-1" and r_["scenes"][0]["config"]["layout"] == "layout-1"
+          and any(x["id"] == "layout-1" and x["name"] == "Mine" for x in call("GET", f"{API}/layouts")), str(r_.get("layout")))
+    nested = call("POST", f"{API}/scenes", {"layers": [{"source": "scene-1", "key": "none"}]})
+    time.sleep(1.0)
+    senders = {s["label"]: s for s in call("GET", f"{node}/x-nmos/node/v1.3/senders")}
+    n_flow = call("GET", f"{node}/x-nmos/connection/v1.2/single/senders/{senders['VM Scene 3 Video']['id']}/active")["transport_params"][0]["mxl_flow_id"]
+    l, r = grab(mixer_dir, n_flow, left, right)
+    check("a scene in a scene", nested["id"] == "scene-3" and near(l, C[2]) and near(r, C[1]), f"{l} {r}")
+    try:
+        call("PUT", f"{API}/scenes/scene-1/slots/2", {"source": "scene-3"})
+        check("a scene can't show one that shows it", False)
+    except RuntimeError as e:
+        check("a scene can't show one that shows it", ": 400 " in str(e), str(e))
+    call("DELETE", f"{API}/scenes/scene-3")
 
     # Output timing: every grain of PGM over 3 s.
     watch = subprocess.run([f"{BIN}/mxl-grab", mixer_dir, out["pgm"], "--watch", "3"], capture_output=True, text=True).stdout
@@ -354,7 +396,8 @@ def main():
     st = call("GET", f"{API}/state")
     check("restart restores state and routes", st["mes"][0]["program"] == "me-2" and near(pgm(c)[0], C[1]),
           f"{st['mes'][0]['program']} {pgm(c)}")
-    check("restart keeps the scene and its output", st["topology"]["scenes"] == [1]
+    check("restart keeps the scenes and their output", st["topology"]["scenes"] == [1, 2]
+          and st["scenes"][0]["config"]["layout"] == "layout-1" and st["scenes"][0]["config"]["slots"][:2] == ["in-3", "in-2"]
           and near(grab(mixer_dir, scene_flow, third)[0], C[0]), str(st["topology"]))
     check("restart keeps the topology (not MIXER_INPUTS)", st["topology"]["inputs"] == keep
           and "VM In 5 Video" in labels("receivers"), str(st["topology"]))

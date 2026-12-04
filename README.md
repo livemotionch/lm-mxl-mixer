@@ -36,16 +36,18 @@ its audio bars from "VM PGM Audio") and preview.*
   PiP; DME box with position, size, crop and border), tied to the next
   transition or on their own (cut, auto); downstream keyers (luma, linear). Clean
   feed without DSKs and FTB.
-- **SuperSource**: up to 4 boxes over a background or art, moved eased;
-  stored layouts (where the boxes are, not what they show) recalled on any
-  SuperSource.
-- **Scenes**: layers of inputs, stills and SuperSources, bottom up, each
-  keyed with its alpha (or luma, or opaque) in a box, at an opacity, faded
-  on and off; every scene is also an output (`VM Scene n Video`) for the
-  multiview, an encoder or another function.
+- **Scenes**: layers of inputs, stills, media players and other scenes,
+  bottom up, each keyed with its alpha (or luma, or opaque) in a box, at an
+  opacity, faded on and off; every scene is also an output (`VM Scene n
+  Video`) for the multiview, an encoder or another function. A layer shows a
+  fixed source or one of the scene's **slots**; **layouts** kept by the mixer
+  (2-up, 3-up, PiP, quad, your own) are loaded onto any scene: the slots'
+  layers move to their new place, each keeping its source, so one split
+  screen switches layouts and a slot's camera from a control surface. 2.0:
+  SuperSources are scenes (an older state is made current).
 - **Media pool**: stills uploaded over the API (PNG with alpha, JPEG, …),
   kept at the house format; media players `mp-n` show them as sources (key
-  with the still's alpha, or a SuperSource background).
+  with the still's alpha, or a scene's background).
 - **Tally**: programme red, preview green (through re-entered MEs and keyers),
   over TSL UMD 5.0, `GET /api/v1/tally` and metrics.
 - **Audio**: audio follows video (equal-power through transitions, silent with
@@ -53,10 +55,10 @@ its audio bars from "VM PGM Audio") and preview.*
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
 - **Keys straight from what has alpha**: a key's type is Auto by default (the
   source's alpha when it has one, else its luma), and a key, DSK, scene layer
-  or SuperSource box takes a still of the media pool straight (`still-<n>`),
+  or slot takes a still of the media pool straight (`still-<n>`),
   without a media player.
 - **Topology at run time**: inputs, MEs (each with its own
-  keyers and DSKs), SuperSources, media players and scenes are added and removed
+  keyers and DSKs), media players and scenes are added and removed
   over the API (`PUT /api/v1/topology`, lists of numbers: any one goes, not
   only the last) while it runs: receivers, senders and sources follow,
   nothing restarts, and nothing on air can be taken away. The media pool has
@@ -127,7 +129,7 @@ The mixer's:
 | `MIXER_MES` | `1` | MEs (at least 1)¹ |
 | `MIXER_KEYERS_PER_ME` | `2` | Upstream keyers per ME¹ |
 | `MIXER_DSKS` | `2` | Downstream keyers per ME¹ |
-| `MIXER_SUPERSOURCES` | `1` | SuperSources, sources `ssrc-1`, `ssrc-2`¹ |
+| `MIXER_SCENES` | `1` | Scenes, sources and outputs `scene-1` …, in layout `side`¹ |
 | `MIXER_MEDIA_PLAYERS` | `2` | Media players, sources `mp-1` … showing a still with its alpha as key¹ |
 | `MIXER_CLEAN_FEED` | `true` | Clean feed output of ME 1 |
 | `MIXER_ME_OUTPUTS` | `true` | PGM and PVW outputs of MEs 2 and up |
@@ -174,7 +176,9 @@ curl -X PATCH $U/panels/me-1/transition -H "$J" -d '{"type":"stinger","stinger":
 curl -X PATCH $U/topology -H "$J" -d '{"inputs":[1,2,3,4,5,6,7,8,9]}'  # in-9 added, now
 curl -X PATCH $U/topology -H "$J" -d '{"inputs":[1,3,4,5,6,7,8,9]}'    # in-2 taken away
 curl -X PATCH $U/topology -H "$J" -d '{"mes":[{"keyers":[1,2],"dsks":[1,2]},{"keyers":[1],"dsks":[]}]}'   # a second ME
-curl -X PATCH $U/sources/ssrc-1 -H "$J" -d '{"label":"Split"}'        # rename ("" : its own name again)
+curl -X POST $U/scenes/scene-1/layout -H "$J" -d '{"layout":"three"}'  # 2-up → 3-up, slots kept
+curl -X PUT $U/scenes/scene-1/slots/2 -H "$J" -d '{"source":"in-4"}'  # slot 2 shows In 4
+curl -X PATCH $U/sources/scene-1 -H "$J" -d '{"label":"Split"}'       # rename ("" : its own name again)
 curl -X PUT $U/sources/order -H "$J" -d '{"order":["mp-1","in-1"]}'    # MP 1, In 1 first on the buses
 curl $U/state; curl http://HOST:8180/metrics
 ```

@@ -116,10 +116,9 @@ async fn run(config: Config) -> ExitCode {
     let media_dir = config.state_dir.join("media");
     let (topology, from) = topology::at_start(saved.as_ref(), &config, &media_dir);
     tracing::info!(
-        "topology from {from}: {} inputs, {} ME(s), {} SuperSource(s), {} media player(s), {} scene(s)",
+        "topology from {from}: {} inputs, {} ME(s), {} media player(s), {} scene(s)",
         topology.inputs.len(),
         topology.mes.len(),
-        topology.super_sources.len(),
         topology.media_players.len(),
         topology.scenes.len()
     );

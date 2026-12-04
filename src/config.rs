@@ -28,8 +28,8 @@ pub struct Config {
     pub mes: usize,
     pub keyers_per_me: usize,
     pub dsks: usize,
-    /// SuperSources (`ssrc-<n>`)
-    pub super_sources: usize,
+    /// Scenes (`scene-<n>`) of a first start
+    pub scenes: usize,
     /// Still slots of the media pool
     pub stills: usize,
     /// Media players (`mp-<n>`)
@@ -141,7 +141,11 @@ impl Config {
         let mes = ranged("MIXER_MES", 1, 1, l.mes)?;
         let keyers_per_me = ranged("MIXER_KEYERS_PER_ME", 2, 0, l.keyers)?;
         let dsks = ranged("MIXER_DSKS", 2, 0, l.dsks)?;
-        let super_sources = ranged("MIXER_SUPERSOURCES", 1, 0, l.super_sources)?;
+        if is_set("MIXER_SUPERSOURCES") {
+            // 2.0: SuperSources are scenes.
+            tracing::warn!("MIXER_SUPERSOURCES is not used any more: SuperSources are scenes (MIXER_SCENES)");
+        }
+        let scenes = ranged("MIXER_SCENES", 1, 0, l.scenes)?;
         let stills = ranged("MIXER_STILLS", 20, 0, l.stills)?;
         let media_players = ranged("MIXER_MEDIA_PLAYERS", 2, 0, l.media_players)?;
         let clips = ranged("MIXER_CLIPS", 4, 0, l.clips)?;
@@ -151,7 +155,7 @@ impl Config {
             mes: set("MIXER_MES", mes),
             keyers_per_me: set("MIXER_KEYERS_PER_ME", keyers_per_me),
             dsks: set("MIXER_DSKS", dsks),
-            super_sources: set("MIXER_SUPERSOURCES", super_sources),
+            scenes: set("MIXER_SCENES", scenes),
             media_players: set("MIXER_MEDIA_PLAYERS", media_players),
             stills: set("MIXER_STILLS", stills),
             clips: set("MIXER_CLIPS", clips),
@@ -162,7 +166,7 @@ impl Config {
             mes,
             keyers_per_me,
             dsks,
-            super_sources,
+            scenes,
             stills,
             media_players,
             clips,
