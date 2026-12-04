@@ -515,6 +515,12 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   frame it can't draw) hands over to the CPU between frames, for good
   until a restart (`lm_mixer_backend_fallbacks_total`). `/health`,
   `/state` (`engine`) and `GET /config` say which (`backend`, `adapter`).
+  2.4: the GPU reads an input's grains in MXL's memory (a second, writable
+  mapping of the flow's grain files, never written through) and writes each
+  output into its open grain, committed when the GPU is done (cancelled if
+  the frame fails); uploads, drawing and downloads overlap on the GPU's
+  queues. `MIXER_GPU_IMPORT=0` copies the grains, `MIXER_GPU_OVERLAP=0`
+  uses one queue.
 - Shutdown (SIGTERM, within `SHUTDOWN_TIMEOUT_S`): engine stopped (writers and
   readers released), NMOS resources deleted, state saved, own output domain
   removed with `MXL_CLEANUP_ON_EXIT`.
