@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit};
 use crate::compositor::kernels10::KeyShape;
-use crate::compositor::mixer10::Layer10;
-use crate::compositor::render10::{Keying, Source10};
+use crate::compositor::mixer10::{Layer, SourceInfo};
+use crate::compositor::render10::Keying;
 use crate::engine::scene::{Border, Crop};
 
 /// Most layers a scene takes (a guard, not a limit of the renderer).
@@ -604,10 +604,10 @@ impl SceneFrame {
     }
 
     /// Compositor layers, bottom first.
-    pub fn layers<'a>(&self, frames: &dyn Fn(usize) -> Option<Source10<'a>>) -> Vec<Layer10<'a>> {
+    pub fn layers<S: SourceInfo>(&self, frames: &dyn Fn(usize) -> Option<S>) -> Vec<Layer<S>> {
         let mut out = Vec::with_capacity(self.layers.len() + 1);
         let bg = crate::compositor::config::parse_color(&self.background).unwrap_or(0xFF00_0000);
-        out.push(Layer10::color(bg | 0xFF00_0000, 1.0));
+        out.push(Layer::color(bg | 0xFF00_0000, 1.0));
         for fl in &self.layers {
             let (l, g) = (&fl.cfg, &fl.geometry);
             let alpha = (fl.level * l.opacity).clamp(0.0, 1.0);
@@ -637,8 +637,8 @@ impl SceneFrame {
                     position: BorderPosition::Outside,
                 };
             }
-            let keying = l.keying(src.key.is_some());
-            out.push(Layer10 {
+            let keying = l.keying(src.has_key());
+            out.push(Layer {
                 source: Some(src),
                 layer,
                 fill: None,
@@ -656,6 +656,7 @@ mod tests {
     use super::*;
     use crate::compositor::kernels10::BLACK10;
     use crate::compositor::mixer10::Mixer10;
+    use crate::compositor::render10::Source10;
     use crate::compositor::v210;
 
     const W: usize = 96;
