@@ -165,6 +165,9 @@ The mixer's:
 | `MIXER_GPU` | the first hardware GPU | Which GPU: an index or part of its name |
 | `MIXER_GPU_IMPORT` | `1` | `0`: grains copied to and from the GPU instead of imported (comparisons) |
 | `MIXER_GPU_OVERLAP` | `1` | `0`: uploads, drawing and downloads on one queue instead of overlapping (comparisons) |
+| `MIXER_GPU_FLOWS` | `auto` | GPU copies of MXL flows ([mxl-gpu](https://github.com/livemotionch/mxl-gpu), with the GPU compositor): `auto` takes an input from its flow's GPU copy on the mixer's GPU where there is one (`mxl-gpu-agent` fills it) and publishes every output as a GPU copy too, when libmxl-gpu loads; `off`: host memory only, as 2.5. [docs/gpu-backend.md §13](docs/gpu-backend.md#13-gpu-copies-of-flows-26) |
+| `MIXER_GPU_FLOWS_HOST` | `always` | Outputs published as GPU copies: `always` writes the host grain too; `on-demand` only while a core MXL reader reads the flow (and ME 1's PGM and PVW for the preview), otherwise the host grain is committed without payload, flagged invalid |
+| `MIXER_GPU_FLOWS_WAIT_US` | `1000` | How long a frame waits in all for its inputs' GPU copies (an agent copies a grain within ~1 ms of its end) before it takes them from host memory |
 
 ¹ Only the first start's topology (no `state.json` yet). After that the
 topology is part of the saved state and changes at run time
@@ -286,6 +289,15 @@ CPU backend's 7.9 ms on 4 threads (~2 cores). The PCIe link bounds it:
 at 2160p the uploads alone outlast the frame interval on x8. Measurements:
 [docs/gpu-backend.md](docs/gpu-backend.md).
 
+GPU copies of flows (2.6, `MIXER_GPU_FLOWS`,
+[mxl-gpu](https://github.com/livemotionch/mxl-gpu)): where `mxl-gpu-agent`
+keeps a copy of an input's flow in the GPU's memory, the GPU copies the
+input from there instead of over PCIe (checked after the copy; otherwise
+from host memory as before), and every output is published as a GPU copy
+too, for functions that read it on the same GPU. 16 inputs at 1080p50:
+10.8 → 6.7 ms a frame on lm-ob1-io1, the same output grains bit for bit
+([docs/gpu-backend.md §13](docs/gpu-backend.md#13-gpu-copies-of-flows-26)).
+
 ### 10 bits: native v210 kernels
 
 Cuts, mixes, fills and hard wipes run on the v210 words without unpacking them;
@@ -325,6 +337,8 @@ cargo run --release --example bench_frame  # a whole frame of a realistic show, 
 MIXER_GPU_TEST=require cargo test --release --features gpu gpu::   # the GPU against the CPU (a GPU, or lavapipe)
 cargo run --release --features gpu --example bench_job -- 100 1080 gpu   # the same show end to end on the GPU
 BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mxl/e2e
+BENCH_INPUTS=8 GPU_FLOWS=1 cargo run --release --features gpu --example bench_job -- 300 1080 gpu   # inputs from GPU copies
+python3 tests/gpu_flows_e2e.py --image <mixer image>   # GPU copies of flows against a mixer without (NVIDIA host, docker)
 ```
 
 - **Unit**: the 10-bit renderer against a floating-point reference over random
@@ -346,8 +360,8 @@ BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mx
   missing PGM grains; metrics; config export and import; SIGTERM (exit 143) and
   a restart that restores state and routes. 26 checks, all passing on the VM.
 - **Tools** in the image: `mxl-pattern` (TAI-locked v210/v210a/audio test
-  flows) and `mxl-grab` (pixels, PPM frames, grain timing and audio levels of
-  any flow).
+  flows) and `mxl-grab` (pixels, PPM frames, grain timing, audio levels and
+  per-grain hashes of any flow).
 
 ## Build
 

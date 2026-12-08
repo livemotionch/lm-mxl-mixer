@@ -5,6 +5,8 @@
 //! mxl-grab <domain dir> <flow id> x,y [x,y ...]   # prints "x,y Y Cb Cr" per pixel (10-bit)
 //! mxl-grab <domain dir> <flow id> --ppm out.ppm [--scale 2]
 //! mxl-grab <domain dir> <flow id> --watch 5        # grains per second and gaps over 5 s
+//! mxl-grab <domain dir> <flow id> --sums 10        # every grain over 10 s: "index hash flags"
+//!                                                  # (a 64-bit hash of its payload; compares runs)
 //! mxl-grab <domain dir> <flow id> --audio [ms]     # an audio flow: mean and RMS per channel
 //!                                                  # over the newest ms (default 20)
 //! ```
@@ -52,6 +54,33 @@ fn main() {
     let reader = inst.video_reader(flow).expect("reader");
     let clock = Clock::new(api.clone());
     let rate = reader.grain_rate().unwrap();
+    if args[3] == "--sums" {
+        // Every grain from the next one on, for `secs`: its index, a hash of
+        // its payload (read while the grain is still in the ring) and flags.
+        let secs: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5.0);
+        let start = clock.index_now(&rate) + 1;
+        let end = start + (secs * rate.numerator as f64 / rate.denominator as f64) as u64;
+        let out = std::io::stdout();
+        let mut out = out.lock();
+        for i in start..end {
+            match reader.wait_grain(i, 200_000_000) {
+                Ok(Some(g)) => {
+                    // SAFETY: the reader is open; checked below that the grain is still there.
+                    let h = hash(unsafe { g.data() });
+                    let still = matches!(reader.grain(i), Ok(Some(_)));
+                    if still {
+                        let _ = writeln!(out, "{i} {h:016x} {}", g.flags);
+                    } else {
+                        let _ = writeln!(out, "{i} overrun");
+                    }
+                }
+                _ => {
+                    let _ = writeln!(out, "{i} missing");
+                }
+            }
+        }
+        return;
+    }
     if args[3] == "--watch" {
         let secs: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5.0);
         let start = clock.index_now(&rate);
@@ -116,4 +145,19 @@ fn main() {
         v210::unpack(&data[y * stride..], 0, &mut row);
         println!("{x},{y} {} {} {}", row[2 * x + 1], row[4 * (x / 2)], row[4 * (x / 2) + 2]);
     }
+}
+
+/// A 64-bit hash of a grain's payload (8-byte words mixed; not
+/// cryptographic: tells grains apart).
+fn hash(data: &[u8]) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ data.len() as u64;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }

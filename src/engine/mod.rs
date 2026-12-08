@@ -69,6 +69,9 @@ pub struct InputStatus {
     /// the flow says (`flow.alpha`)
     pub alpha: crate::mxlio::flowdef::Alpha,
     pub alpha_setting: crate::control::AlphaSetting,
+    /// Where the GPU took its last frame from: `gpu-copy` (the flow's GPU
+    /// copy) or `host` (uploaded); `None` when it was not uploaded
+    pub from: Option<&'static str>,
 }
 
 /// An output's state.
@@ -81,6 +84,27 @@ pub struct OutputStatus {
     pub errors: u64,
     pub render: Histogram,
     pub parallel: bool,
+    /// Frames published as the flow's GPU copy (docs/gpu-backend.md §13)
+    pub gpu_copy: u64,
+    /// Host grains committed without payload (flagged invalid,
+    /// `MIXER_GPU_FLOWS_HOST=on-demand` while no core reader reads the flow)
+    pub host_skipped: u64,
+}
+
+/// What the GPU did since the start (sums; the averages per frame are these
+/// over `frames`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GpuTotals {
+    pub frames: u64,
+    /// ms after a frame's start: its uploads done, its drawing done, its
+    /// downloads done (sums)
+    pub upload_ms: f64,
+    pub draw_ms: f64,
+    pub download_ms: f64,
+    /// Bytes uploaded from host memory, and copied on the GPU from inputs'
+    /// GPU copies
+    pub uploaded_bytes: u64,
+    pub device_copied_bytes: u64,
 }
 
 /// What the engine did, for `/metrics` and the UI.
@@ -103,6 +127,9 @@ pub struct EngineStats {
     pub adapter: Option<String>,
     /// Times the GPU failed and the CPU took over
     pub backend_fallbacks: u64,
+    /// GPU copies of flows (docs/gpu-backend.md §13): `on`, or why not
+    pub gpu_flows: String,
+    pub gpu: GpuTotals,
     pub inputs: Vec<InputStatus>,
     pub outputs: Vec<OutputStatus>,
     pub index: u64,
@@ -181,6 +208,7 @@ pub fn run(
         st.simd = crate::compositor::kernels::simd_level();
         st.backend = compositor.name();
         st.adapter = chosen.adapter;
+        st.gpu_flows = chosen.gpu_flows;
     }
     // One decision for the whole frame (on the time of
     // all drawings together): one thread while that takes under 70% of the
@@ -260,9 +288,11 @@ pub fn run(
             let routes = lock(&shared.routes);
             // A GPU reads the grains through writable views of them.
             let writable = compositor.name() == "gpu";
+            let gpu_flows = compositor.gpu_flows();
             for input in inputs.iter_mut() {
                 input.set_route(routes.get(&input.name).cloned());
                 input.writable = writable;
+                input.gpu_flows = gpu_flows;
             }
         }
         let crate::control::FrameAll {
@@ -430,9 +460,27 @@ pub fn run(
                 pgm,
                 pvw,
                 open: HashMap::new(),
+                height,
             },
         );
         drop(job);
+        // Where the GPU took the inputs from, what it published.
+        let report = compositor.report();
+        if let Some(r) = &report {
+            for (i, input) in inputs.iter_mut().enumerate() {
+                input.from = if r.inputs_gpu.contains(&i) {
+                    input.counters.gpu_copy += 1;
+                    Some("gpu-copy")
+                } else if r.inputs_host.contains(&i) {
+                    Some("host")
+                } else {
+                    None
+                };
+                if r.inputs_fallback.contains(&i) {
+                    input.counters.gpu_copy_fallback += 1;
+                }
+            }
+        }
         if compositor.failed() {
             // The GPU can't draw: the CPU does from the next frame on (a
             // restart tries the GPU again).
@@ -443,9 +491,29 @@ pub fn run(
             st.backend = compositor.name();
             st.adapter = None;
             st.backend_fallbacks += 1;
+            st.gpu_flows = "off (drawing on the CPU)".into();
         }
         {
             let mut st = lock(&shared.stats);
+            if let Some(r) = &report {
+                for &o in &r.outputs_gpu {
+                    if let Some(os) = st.outputs.get_mut(o) {
+                        os.gpu_copy += 1;
+                    }
+                }
+                for &o in &r.outputs_skipped {
+                    if let Some(os) = st.outputs.get_mut(o) {
+                        os.host_skipped += 1;
+                    }
+                }
+                let g = &mut st.gpu;
+                g.frames += 1;
+                g.upload_ms += r.gpu_ms[0];
+                g.draw_ms += r.gpu_ms[1];
+                g.download_ms += r.gpu_ms[2];
+                g.uploaded_bytes += r.uploaded;
+                g.device_copied_bytes += r.device_copied;
+            }
             for d in drawn {
                 let Some(os) = st.outputs.get_mut(d.output) else { continue };
                 if d.ok {
@@ -508,6 +576,7 @@ pub fn run(
                     counters: i.counters,
                     alpha: i.alpha(),
                     alpha_setting: i.alpha_setting,
+                    from: i.from,
                 })
                 .collect();
         }
@@ -556,6 +625,17 @@ impl Sources for EngineSources<'_> {
         }
     }
 
+    fn flow_grain(&self, at: SrcRef) -> Option<crate::compositor::job::FlowGrain> {
+        let SrcRef::Input(i) = at else { return None };
+        let f = self.frames.get(i)?.as_ref()?;
+        let (domain, flow) = f.flow.clone()?;
+        Some(crate::compositor::job::FlowGrain {
+            domain,
+            flow,
+            index: f.grain.index,
+        })
+    }
+
     fn owner(&self, at: SrcRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         Some(match at {
             SrcRef::Still(j) => self.stills.get(j)?.clone()?,
@@ -576,6 +656,8 @@ struct EngineSink<'a> {
     pvw: Option<usize>,
     /// Grains opened for a GPU, by output
     open: HashMap<usize, crate::mxlio::OpenGrain>,
+    /// Lines of a frame (the outputs' grain size)
+    height: usize,
 }
 
 impl EngineSink<'_> {
@@ -658,6 +740,28 @@ impl OutputSink for EngineSink<'_> {
         if let (Some(g), Some(o)) = (self.open.remove(&output), self.outputs.list.get_mut(output)) {
             o.writer.cancel_grain(g);
         }
+    }
+
+    fn flow(&self, output: usize) -> Option<crate::compositor::job::OutputFlow> {
+        let o = self.outputs.list.get(output)?;
+        let instance = o.writer.instance().clone();
+        Some(crate::compositor::job::OutputFlow {
+            domain: instance.domain.clone(),
+            flow: o.flow_id,
+            grain_size: o.writer.grain_size(self.height),
+            instance,
+        })
+    }
+
+    /// The preview tap reads ME 1's PGM and PVW grains.
+    fn host_needed(&self, output: usize) -> bool {
+        (Some(output) == self.pgm || Some(output) == self.pvw) && lock(self.preview).is_some()
+    }
+
+    fn skip(&mut self, output: usize) -> Result<(), String> {
+        let n = self.n;
+        let o = self.outputs.list.get_mut(output).ok_or("no such output")?;
+        o.writer.write_invalid(n).map_err(|e| e.to_string())
     }
 }
 

@@ -97,6 +97,12 @@ pub struct Vk {
     /// Host memory imported as GPU buffers (`VK_EXT_external_memory_host`)
     /// and the alignment it needs
     host: Option<(ash::ext::external_memory_host::Device, usize)>,
+    /// The device's UUID (`VkPhysicalDeviceIDProperties`; CUDA's equals it
+    /// on NVIDIA): the GPU of a flow's GPU copy (mxl-gpu)
+    pub uuid: [u8; 16],
+    /// Memory exported by another API or process can be imported as a POSIX
+    /// fd (`VK_KHR_external_memory_fd`, `OPAQUE_FD`): GPU copies of flows
+    pub fd_import: bool,
 }
 
 /// The SPIR-V of the kernels.
@@ -146,8 +152,10 @@ impl Vk {
             };
             let software = p.device_type == vk::PhysicalDeviceType::CPU;
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+            let mut ids = vk::PhysicalDeviceIDProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver).push_next(&mut ids);
             instance.get_physical_device_properties2(pd, &mut p2);
+            let uuid = ids.device_uuid;
             let name = format!(
                 "{} ({})",
                 name_of(&p),
@@ -160,6 +168,7 @@ impl Vk {
                 return Err(format!("{name}: no VK_KHR_push_descriptor"));
             }
             let import = has(ash::ext::external_memory_host::NAME);
+            let fd_import = has(ash::khr::external_memory_fd::NAME);
             let fams = instance.get_physical_device_queue_family_properties(pd);
             let family = fams
                 .iter()
@@ -180,6 +189,9 @@ impl Vk {
             let mut ext_names = vec![ash::khr::push_descriptor::NAME.as_ptr()];
             if import {
                 ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            if fd_import {
+                ext_names.push(ash::khr::external_memory_fd::NAME.as_ptr());
             }
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).host_query_reset(true);
             let device = instance
@@ -297,6 +309,8 @@ impl Vk {
                 name,
                 software,
                 host,
+                uuid,
+                fd_import,
             })
         }
     }
@@ -403,6 +417,62 @@ impl Vk {
         }
     }
 
+    /// GPU memory another process exported as a POSIX fd (a CUDA VMM
+    /// allocation: a flow's GPU copy, mxl-gpu) as a buffer of `size` bytes.
+    /// Vulkan owns the fd once this succeeds; it is closed when it fails.
+    pub fn import_fd(&self, fd: std::os::fd::OwnedFd, size: u64) -> Result<Buf> {
+        use std::os::fd::IntoRawFd;
+        if !self.fd_import {
+            return Err("no VK_KHR_external_memory_fd".into());
+        }
+        let ht = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+        // SAFETY: objects of this device; the fd is Vulkan's after a
+        // successful import and closed here otherwise.
+        unsafe {
+            let mut ext_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let buffer = self
+                .device
+                .create_buffer(&self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ext_info), None)
+                .map_err(e("buffer"))?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let Some(ty) = (0..self.mem.memory_type_count).find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            }) else {
+                self.device.destroy_buffer(buffer, None);
+                return Err("no device-local memory type for an imported fd".into());
+            };
+            let raw = fd.into_raw_fd();
+            let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(ht).fd(raw);
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(size.max(req.size))
+                    .memory_type_index(ty)
+                    .push_next(&mut import),
+                None,
+            ) {
+                Ok(m) => m,
+                Err(r) => {
+                    drop(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw));
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(format!("import (OPAQUE_FD, {size} bytes): {r:?}"));
+                }
+            };
+            if let Err(r) = self.device.bind_buffer_memory(buffer, memory, 0) {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+                return Err(format!("bind imported memory: {r:?}"));
+            }
+            Ok(Buf {
+                buffer,
+                memory,
+                size,
+                ptr: std::ptr::null_mut(),
+            })
+        }
+    }
+
     pub fn free(&self, b: Buf) {
         // SAFETY: the GPU is idle (every frame waits for its fence).
         unsafe {
@@ -497,6 +567,19 @@ impl Vk {
         unsafe {
             self.device
                 .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), 2_000_000_000)
+                .map_err(e("wait"))
+        }
+    }
+
+    /// Wait until queue `q` reached `value` (a submission's), at most
+    /// `timeout_ns`.
+    pub fn wait_for(&self, q: Q, value: u64, timeout_ns: u64) -> Result<()> {
+        let sems = [self.streams[q as usize].sem];
+        let values = [value];
+        // SAFETY: our semaphore.
+        unsafe {
+            self.device
+                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), timeout_ns)
                 .map_err(e("wait"))
         }
     }

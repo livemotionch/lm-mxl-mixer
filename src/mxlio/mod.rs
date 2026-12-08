@@ -128,6 +128,12 @@ impl Instance {
         }))
     }
 
+    /// The `mxlInstance` (for libmxl-gpu's host demand, which reads the
+    /// runtime info of this instance's flows).
+    pub fn raw_ptr(&self) -> *mut std::ffi::c_void {
+        self.raw as *mut std::ffi::c_void
+    }
+
     /// The flow definition (JSON) of a flow in this domain.
     pub fn flow_def(&self, flow: Uuid) -> Result<String, MxlError> {
         let id = CString::new(flow.to_string()).unwrap();
@@ -383,6 +389,30 @@ unsafe impl Send for RawWriter {}
 impl RawWriter {
     pub fn id(&self) -> Uuid {
         Uuid::from_bytes(self.info.common.id)
+    }
+
+    /// The instance (and domain) the writer writes in.
+    pub fn instance(&self) -> &Arc<Instance> {
+        &self.instance
+    }
+
+    /// Bytes of a grain's payload of a video flow `height` lines high: its
+    /// slices (lines of each plane) times the lines.
+    pub fn grain_size(&self, height: usize) -> usize {
+        // SAFETY: a discrete flow's config (video).
+        let slices = unsafe { self.info.__bindgen_anon_1.discrete.sliceSizes };
+        slices.iter().map(|&s| s as usize).sum::<usize>() * height
+    }
+
+    /// Commit grain `index` without writing its payload, flagged invalid
+    /// (its content is elsewhere: a GPU copy; no reader reads the host flow).
+    pub fn write_invalid(&mut self, index: u64) -> Result<(), MxlError> {
+        let mut info: GrainInfo = unsafe { std::mem::zeroed() };
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        check(unsafe { self.instance.api.flow_writer_open_grain(self.raw, index, &mut info, &mut ptr) })?;
+        info.validSlices = info.totalSlices;
+        info.flags = mxl_sys::MXL_GRAIN_FLAG_INVALID;
+        check(unsafe { self.instance.api.flow_writer_commit_grain(self.raw, &info) })
     }
 
     /// Open grain `index`, let `f` fill its payload, commit it whole.

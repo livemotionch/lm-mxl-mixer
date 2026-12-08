@@ -2,7 +2,8 @@
 # lm-mxl-mixer: vision mixer for MXL, drawn on the CPU or a GPU (docs/gpu-backend.md).
 #   docker build -f docker/Dockerfile -t lm-mxl-mixer:dev .
 # MXL pin: dmf-mxl/mxl release/v1.1 218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7, fabrics off
-# (the mxl-stack functions' pin).
+# (the mxl-stack functions' pin). libmxl-gpu (GPU copies of flows,
+# docs/gpu-backend.md §13): livemotionch/mxl-gpu v0.1.0, the library only.
 
 FROM ubuntu:24.04 AS mxl
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -11,6 +12,16 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY scripts/build-mxl.sh /usr/local/bin/build-mxl.sh
 RUN VCPKG_ROOT=/opt/vcpkg MXL_BUILD_DIR=/tmp/mxl /usr/local/bin/build-mxl.sh /opt/mxl \
     && rm -rf /tmp/mxl /opt/vcpkg/buildtrees /opt/vcpkg/downloads
+
+# libmxl-gpu: no link dependencies (libmxl and libcuda are loaded at run time).
+FROM mxl AS mxlgpu
+ARG MXL_GPU_REF=v0.1.0
+RUN git clone --depth 1 --branch ${MXL_GPU_REF} https://github.com/livemotionch/mxl-gpu /tmp/mxl-gpu \
+    && cd /tmp/mxl-gpu \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMXL_GPU_BUILD_AGENT=OFF -DMXL_GPU_BUILD_TESTS=OFF \
+        -DCMAKE_INSTALL_PREFIX=/opt/mxl-gpu \
+    && cmake --build build && cmake --install build \
+    && rm -rf /tmp/mxl-gpu
 
 FROM ubuntu:24.04 AS build
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -39,8 +50,10 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /config && chown 1000:1000 /config
 COPY --from=mxl /opt/mxl/lib/libmxl.so* /usr/local/lib/
+COPY --from=mxlgpu /opt/mxl-gpu/lib/libmxl-gpu.so* /usr/local/lib/
 COPY --from=build /usr/local/bin/lm-mxl-mixer /usr/local/bin/mxl-pattern /usr/local/bin/mxl-grab /usr/local/bin/
 RUN ldconfig && ldd /usr/local/lib/libmxl.so.1 | (! grep -q "not found") \
+    && ldd /usr/local/lib/libmxl-gpu.so.0 | (! grep -q "not found") \
     && ldd /usr/local/bin/lm-mxl-mixer | (! grep -q "not found")
 USER 1000:1000
 ENV MIXER_STATE_DIR=/config
@@ -49,5 +62,6 @@ EXPOSE 8180 3332
 LABEL org.opencontainers.image.title="lm-mxl-mixer" \
       org.opencontainers.image.description="Vision mixer for MXL, CPU or GPU (Livemotion)" \
       org.opencontainers.image.version="${VERSION}" \
-      io.dmf.mxl.revision="${MXL_REF}"
+      io.dmf.mxl.revision="${MXL_REF}" \
+      ch.livemotion.mxl-gpu.version="0.1.0"
 ENTRYPOINT ["/usr/local/bin/lm-mxl-mixer"]

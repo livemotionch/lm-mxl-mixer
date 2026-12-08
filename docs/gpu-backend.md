@@ -5,7 +5,7 @@ topology, scenes and layouts, keyers and DSKs, media pool, transitions,
 tally, NMOS, migration) stays shared; only the per-frame drawing has a CPU
 and a GPU implementation. Same features, API, state and UI on both.
 
-Status (2.4.0): built, with the optimizations of §12 (no CPU copies of
+Status (2.6.0): inputs from and outputs as GPU copies of flows (§13). 2.4.0: built, with the optimizations of §12 (no CPU copies of
 grains, uploads and downloads overlapping the drawing). 2.3.0: The frame job and both compositors, the backend
 chosen at start (`MIXER_BACKEND`), parity tests on lavapipe and on an RTX
 4000 Ada (0 samples off), e2e at 1080p50 on the GPU passes (63 of 63).
@@ -529,3 +529,146 @@ lm-ob1-io1, `bench_job` 1080p50:
 
 A normally scaled box (a PiP, a split-screen tile) still needs every row:
 the area filter averages all of them.
+
+## 13. GPU copies of flows (2.6)
+
+With [mxl-gpu](https://github.com/livemotionch/mxl-gpu) (v0.1.0, protocol 1)
+a flow can also have a GPU copy: a ring of slots in VRAM (grain `i` in slot
+`i % slots`, the host payload's byte layout), shared between processes as a
+CUDA VMM allocation exported as a POSIX fd. Core MXL is unchanged: every
+flow stays an ordinary host flow. `mxl-gpu-agent` (one per host) fills the
+copy of a host flow on a GPU while readers there hold its demand; a
+writer that draws on the GPU fills its own copy (`native`). Frames then
+cross PCIe once per GPU instead of once per function.
+
+`MIXER_GPU_FLOWS=auto` (default) turns it on when the GPU compositor draws
+and `libmxl-gpu.so.0` loads (the image has it; `off`, or without it,
+everything is as in 2.5). `engine.gpu_flows` in `/state` says `on` or why
+not.
+
+**Where it plugs in.** The GPU is named by its UUID: Vulkan's
+`VkPhysicalDeviceIDProperties.deviceUUID`, which is CUDA's on NVIDIA. A
+copy's fd is imported into Vulkan as a buffer
+(`VK_KHR_external_memory_fd`, `OPAQUE_FD`, `VkExternalMemoryBufferCreateInfo`
+on the buffer, a device-local memory type, `allocationSize` the copy's
+`allocSize`; Vulkan owns the fd afterwards). `src/gpu/flows.rs` keeps the
+readers, imports and writers; `src/gpu/mod.rs` does the copies.
+
+**Inputs.** The engine hands the compositor, per input it read from its
+current reader, the flow and grain index (`Sources::flow_grain`; a held
+grain of a reader that went away, after a re-created or re-routed flow, is
+never taken from a copy). After planning (§12, only the rows that are read),
+for each input that is read:
+
+1. its reader (`Reader::new`, holding the demand; it connects to the filler
+   in the background) and the copy's memory imported (again after `Stale`:
+   a new filler, a new generation);
+2. `wait_grain(generation, index)`: all inputs together wait at most
+   `MIXER_GPU_FLOWS_WAIT_US` (1 ms; an agent publishes a grain 0.2–0.8 ms
+   after its end);
+3. the slot's rows that are read are copied into the input's slot buffer
+   on the GPU (one submission for all inputs, first on the upload queue,
+   before the host uploads of the other inputs);
+4. the CPU waits for that submission (its timeline value), then
+   `check_grain` per input: only if the slot still held that grain (and the
+   ring copied from is still the imported one) do the drawings use it. **No
+   drawing is submitted before this check**: the drawings wait for the
+   copies' timeline value only after they passed;
+5. an input whose copy failed anywhere (no reader or memory yet, not there
+   in time, overwritten while copied, the filler gone, a size other than the
+   host grain's) is uploaded from host memory for that frame exactly as
+   before (its staging copy is made only then; imported host grains need
+   none).
+
+An input not read for 250 frames drops its reader (its demand: the agent
+stops uploading it). Readers and writers are released on another thread
+(releasing joins the library's thread).
+
+**Outputs.** Each video output is the native writer of its flow's copy:
+an allocation of 8 slots through the CUDA helper of libmxl-gpu on the CUDA
+ordinal of the mixer's GPU (`cuda_ordinal(uuid)`), a native writer (agents
+keep out), the fd imported into Vulkan; made on a thread of its own (CUDA's
+start and the writer's lock may take a while), the output is published from
+the frame it is ready. Per frame: `begin_grain(N)`, the drawn frame copied
+into the slot on the download queue next to its download, `commit_grain(N)`
+once the GPU finished (after the frame's wait, with the host commit). A frame
+that fails leaves the slot unpublished. An output not drawn for 50 frames
+closes its copy.
+
+`MIXER_GPU_FLOWS_HOST`: `always` (default) writes every host grain too.
+`on-demand` writes the host grain only while a core MXL reader read the
+flow within the last second (`HostDemand::wanted`, core MXL's
+`lastReadTime`) or the preview tap needs it (ME 1's PGM and PVW when there
+is a preview); otherwise the host grain is opened and committed without its
+payload, flagged `MXL_GRAIN_FLAG_INVALID`, and its download is not made. A
+core reader that starts reading gets valid grains after one invalid one.
+The mixer itself never reads its outputs' host grains (scenes and MEs stay
+on the GPU), so only the preview needs them.
+
+**Reported.** Per input `counters.gpu_copy` (frames taken from the copy),
+`counters.gpu_copy_fallback` (wanted but from host memory) and `from`
+(`gpu-copy` or `host`, the last frame); per output `gpu_copy` and
+`host_skipped`; metrics `lm_mixer_input_frames_gpu_copy_total`,
+`lm_mixer_input_frames_gpu_copy_fallback_total`,
+`lm_mixer_output_gpu_copy_frames_total`, `lm_mixer_output_host_skipped_total`,
+`lm_mixer_gpu_flows`. For every GPU frame (with or without copies):
+`lm_mixer_gpu_frames_total`, `lm_mixer_gpu_stage_seconds_total{stage}` (when
+after the frame's start its uploads, drawing and downloads were done, summed)
+and `lm_mixer_gpu_bytes_total{dir="up|device"}`; `engine.gpu` in `/state`.
+
+### Measured (lm-ob1-io1, 2026-12-08)
+
+RTX 4000 Ada on PCIe 4.0 x8, driver 620.70.10. Other tests used the same GPU
+at times, so the averages are a little high.
+
+`bench_job` (the show of §10, 7 outputs, 1080p50; `BENCH_INPUTS=8` reads 8
+different inputs, `GPU_FLOWS=1` takes them from GPU copies in VRAM that
+the bench fills once through CUDA), ms per frame, average (p99):
+
+| | from host memory (2.5) | from GPU copies | GPU: uploads done | uploaded / copied on the GPU |
+| --- | --- | --- | --- | --- |
+| 8 inputs, mix | 8.68 (10.11) | **6.06** (7.29) | 4.46 → 1.02 | 49.8 MB up → 49.8 MB on the GPU |
+| 8 inputs, soft iris wipe | 8.37 (8.58) | **5.89** (7.35) | 4.42 → 0.97 | |
+| 8 inputs, standby show | 7.66 (8.77) | **5.39** (7.14) | 4.24 → 0.93 | |
+| 16 inputs, mix | 10.80 (11.92) | **6.68** (8.12) | 8.45 → 1.75 | 88.5 MB up → 88.5 MB on the GPU |
+| 16 inputs, soft iris wipe | 10.59 (11.58) | **6.38** (7.14) | 8.34 → 1.71 | |
+| 16 inputs, standby show | 8.26 (11.67) | **5.58** (7.34) | 5.24 → 1.10 | 55.3 MB |
+
+- The inputs' 88.5 MB take 1.75 ms on the GPU instead of 8.45 ms over the
+  link; nothing goes over PCIe for them (the agent's upload is once per GPU,
+  shared by every reader on it, and overlaps the source's frame).
+- A frame is now its drawing and downloads: the drawing waits for the
+  CPU's check of the copies (~0.3 ms after they are done; the recording
+  shows ~1–1.5 ms more CPU for it, mostly that wait), then 4 ms of drawing
+  and 0.4 ms of downloads. Outputs' host grains still go down (7 × 5.5 MB);
+  with `on-demand` and no core reader those downloads go too.
+
+`tests/gpu_flows_e2e.py` (in containers on io1): 16 inputs (12
+`mxl-gpu-test host-writer` flows, 3 `mxl-pattern`, one v210a
+`mxl-pattern --key`), the agent filling their copies; mixer A with
+`MIXER_GPU_FLOWS=auto` and mixer B with `off` on the same GPU at the same
+time, the same show (scene 1 a 4×4 grid of all 16 on PGM, scene 2 an input
+with two boxes and the v210a input keyed, on PVW), read offset 3:
+
+- A: every input from its GPU copy (250 of 250 frames each over 5 s, 0
+  fallbacks); every output published as a GPU copy.
+- A's outputs are B's bit for bit: PGM, PVW, clean, both scenes, ~900
+  grains each over 20 s, 0 different (hashes of whole grains at the same
+  index; grains one of them skipped under the load of two mixers are left
+  out).
+- A's PGM: its GPU copy equals its host grain (`mxl-gpu-test gpu-reader
+  --verify host`: 1052 of 1052 the same, 0 different, 0 corrupt).
+- The agent killed in the middle of a 30 s capture and started again 10 s
+  later: A's inputs come from host memory meanwhile (6914 input frames),
+  from the copies again after (a new generation, imported again); PGM and
+  scene 2 stay B's bit for bit throughout (1379 of 1379); A missed 42
+  output grains in that run, B 47 (both mixers and other tests on the
+  host).
+- `MIXER_GPU_FLOWS_HOST=on-demand`: with no core reader, 635 of 655 host
+  grains of every output skipped; read by `mxl-grab`, 999 of 1000 valid (the
+  one before the reader was seen invalid), still B's bit for bit.
+- Live GPU time per frame over the run (both mixers on the GPU at once):
+  A uploads done at 5.1 ms, all done at 15.4 ms, 13 MB uploaded and 78 MB
+  copied on the GPU a frame; B 13.2 and 20.0 ms, 91 MB uploaded.
+
+Parity tests (`gpu::`) unchanged: on the RTX 4000 Ada and on lavapipe.

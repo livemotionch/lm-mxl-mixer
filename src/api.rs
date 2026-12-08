@@ -294,9 +294,11 @@ async fn state(State(app): State<App>) -> Json<Value> {
         "frame_ms_avg": if st.frame.count > 0 { st.frame.sum_ms / st.frame.count as f64 } else { 0.0 },
         "threads": st.threads, "simd": st.simd,
         "backend": st.backend, "adapter": st.adapter, "backend_fallbacks": st.backend_fallbacks,
+        "gpu_flows": st.gpu_flows, "gpu": st.gpu,
         "outputs": st.outputs.iter().map(|o| json!({
             "key": o.key, "label": o.label, "frames": o.frames, "errors": o.errors,
             "render_ms_last": o.render.last_ms, "parallel": o.parallel,
+            "gpu_copy": o.gpu_copy, "host_skipped": o.host_skipped,
         })).collect::<Vec<_>>(),
         "inputs": st.inputs,
     });
@@ -1073,6 +1075,7 @@ async fn config(State(app): State<App>) -> Json<Value> {
         "clean_feed": c.clean_feed, "me_outputs": c.me_outputs,
         "audio": c.audio, "threads": c.threads,
         "backend": c.backend, "gpu": c.gpu,
+        "gpu_flows": c.gpu_flows, "gpu_flows_host": c.gpu_flows_host, "gpu_flows_wait_us": c.gpu_flows_wait_ns / 1000,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),
         "web_port": c.web_port, "nmos_port": c.nmos_port,
         "output_domain": {"dir": c.output_domain_dir, "id": c.output_domain_id},
@@ -1141,6 +1144,27 @@ async fn metrics(State(app): State<App>) -> Response {
     for o in &st.outputs {
         let _ = writeln!(m, "lm_mixer_output_errors_total{{output=\"{}\"}} {}", o.key, o.errors);
     }
+    let _ = writeln!(m, "# HELP lm_mixer_output_gpu_copy_frames_total Output frames published as the flow's GPU copy (mxl-gpu)\n# TYPE lm_mixer_output_gpu_copy_frames_total counter");
+    for o in &st.outputs {
+        let _ = writeln!(m, "lm_mixer_output_gpu_copy_frames_total{{output=\"{}\"}} {}", o.key, o.gpu_copy);
+    }
+    let _ = writeln!(m, "# HELP lm_mixer_output_host_skipped_total Output host grains committed without payload (flagged invalid; no core reader)\n# TYPE lm_mixer_output_host_skipped_total counter");
+    for o in &st.outputs {
+        let _ = writeln!(m, "lm_mixer_output_host_skipped_total{{output=\"{}\"}} {}", o.key, o.host_skipped);
+    }
+    let g = &st.gpu;
+    let _ = writeln!(
+        m,
+        "# HELP lm_mixer_gpu_flows Whether inputs and outputs use GPU copies of flows (mxl-gpu)\n# TYPE lm_mixer_gpu_flows gauge\nlm_mixer_gpu_flows {}",
+        (st.gpu_flows == "on") as u8
+    );
+    let _ = writeln!(m, "# HELP lm_mixer_gpu_frames_total Frames drawn on the GPU\n# TYPE lm_mixer_gpu_frames_total counter\nlm_mixer_gpu_frames_total {}", g.frames);
+    let _ = writeln!(m, "# HELP lm_mixer_gpu_stage_seconds_total Per GPU frame, the time after its start when a stage was done (uploads, drawing, downloads), summed\n# TYPE lm_mixer_gpu_stage_seconds_total counter");
+    for (stage, ms) in [("upload", g.upload_ms), ("draw", g.draw_ms), ("download", g.download_ms)] {
+        let _ = writeln!(m, "lm_mixer_gpu_stage_seconds_total{{stage=\"{stage}\"}} {}", ms / 1e3);
+    }
+    let _ = writeln!(m, "# HELP lm_mixer_gpu_bytes_total Bytes of inputs uploaded from host memory (up) and copied on the GPU from GPU copies (device)\n# TYPE lm_mixer_gpu_bytes_total counter");
+    let _ = writeln!(m, "lm_mixer_gpu_bytes_total{{dir=\"up\"}} {}\nlm_mixer_gpu_bytes_total{{dir=\"device\"}} {}", g.uploaded_bytes, g.device_copied_bytes);
     let _ = writeln!(m, "# HELP lm_mixer_parallel Whether an output is drawn in parallel strips\n# TYPE lm_mixer_parallel gauge");
     for o in &st.outputs {
         let _ = writeln!(m, "lm_mixer_parallel{{output=\"{}\"}} {}", o.key, o.parallel as u8);
@@ -1160,11 +1184,17 @@ async fn metrics(State(app): State<App>) -> Response {
         ("lm_mixer_input_frames_late_total", "Frames drawn from an older grain than wanted (the writer was behind)", 0),
         ("lm_mixer_input_frames_held_total", "Frames drawn from the last grain again", 1),
         ("lm_mixer_input_frames_missed_total", "Frames with nothing to draw (black)", 2),
+        ("lm_mixer_input_frames_gpu_copy_total", "Frames the GPU took from the flow's GPU copy (mxl-gpu)", 3),
+        (
+            "lm_mixer_input_frames_gpu_copy_fallback_total",
+            "Frames whose GPU copy was wanted but not usable (none, not there in time, overwritten): from host memory",
+            4,
+        ),
     ] {
         let _ = writeln!(m, "# HELP {name} {help}\n# TYPE {name} counter");
         for i in &st.inputs {
             let c = &i.counters;
-            let v = [c.late, c.held, c.missed][f];
+            let v = [c.late, c.held, c.missed, c.gpu_copy, c.gpu_copy_fallback][f];
             let _ = writeln!(m, "{name}{{input=\"{}\"}} {v}", i.id);
         }
     }

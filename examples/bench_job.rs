@@ -6,7 +6,14 @@
 //! ```sh
 //! cargo run --release --example bench_job -- 200 1080 cpu 4
 //! cargo run --release --features gpu --example bench_job -- 200 2160 gpu
+//! BENCH_INPUTS=8 GPU_FLOWS=1 cargo run --release --features gpu --example bench_job -- 200 1080 gpu
 //! ```
+//!
+//! `BENCH_INPUTS=n` (default 16): the show's 16 input layers read `n`
+//! different inputs (the last two v210a). `GPU_FLOWS=1` (GPU, needs
+//! libmxl-gpu and libcuda): every input is also a GPU copy (a ring of 8
+//! slots in VRAM, filled once through CUDA, one grain committed per frame),
+//! and the GPU takes the inputs from there (docs/gpu-backend.md §13).
 
 use std::time::Instant;
 
@@ -76,6 +83,11 @@ fn import() -> bool {
 struct Frames {
     w: usize,
     h: usize,
+    /// Inputs (the last two v210a)
+    n: usize,
+    /// The inputs' GPU copies: their domain and flows, the grain shown
+    flows: Option<(std::path::PathBuf, Vec<uuid::Uuid>)>,
+    index: u64,
     inputs: Vec<[&'static mut [u8]; 2]>,
     /// The inputs' mappings live as long as this
     mapped: std::sync::Arc<()>,
@@ -86,7 +98,7 @@ struct Frames {
 impl Sources for Frames {
     fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
         match at {
-            SrcRef::Input(i) => Source10::new(&*self.inputs.get(i)?[self.grain], self.w, self.h, i >= 14),
+            SrcRef::Input(i) => Source10::new(&*self.inputs.get(i)?[self.grain], self.w, self.h, i + 2 >= self.n),
             SrcRef::Still(j) => Source10::new(self.stills.get(j)?, self.w, self.h, true),
             _ => None,
         }
@@ -97,6 +109,16 @@ impl Sources for Frames {
             SrcRef::Input(i) if import() => Some((self.inputs.get(i)?[self.grain].as_ptr(), self.mapped.clone())),
             _ => None,
         }
+    }
+
+    fn flow_grain(&self, at: SrcRef) -> Option<lm_mxl_mixer::compositor::job::FlowGrain> {
+        let (domain, flows) = self.flows.as_ref()?;
+        let SrcRef::Input(i) = at else { return None };
+        Some(lm_mxl_mixer::compositor::job::FlowGrain {
+            domain: domain.clone(),
+            flow: *flows.get(i)?,
+            index: self.index,
+        })
     }
 
     /// Stills don't change: a GPU keeps them.
@@ -146,7 +168,7 @@ impl OutputSink for Grains {
 fn job(f: &Frames, wipe: bool, standby: bool) -> FrameJob {
     let (w, h) = (f.w, f.h);
     let src = |at: SrcRef| JobSrc::of(at, &f.source(at).unwrap());
-    let inp = |n: usize| src(SrcRef::Input(n - 1));
+    let inp = |n: usize| src(SrcRef::Input((n - 1) % f.n));
     let drawn = |at: SrcRef| JobSrc::drawn(at, w, h);
     let boxed = |s: JobSrc, x: f64, y: f64, bw: f64, bh: f64, border: u32| {
         let mut l = Layer::full(s);
@@ -244,12 +266,16 @@ fn main() {
     let backend = args.get(3).cloned().unwrap_or_else(|| "cpu".into());
     let threads: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(4);
     let w = h * 16 / 9;
+    let n: usize = std::env::var("BENCH_INPUTS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(3, 16);
     let mut f = Frames {
         w,
         h,
-        inputs: (1..=16u32)
+        n,
+        flows: None,
+        index: 0,
+        inputs: (1..=n as u32)
             .map(|i| {
-                let key = (i >= 15).then_some(false);
+                let key = (i as usize + 1 >= n).then_some(false);
                 [grain(&frame(w, h, i, key)), grain(&frame(w, h, 100 + i, key))]
             })
             .collect(),
@@ -269,17 +295,48 @@ fn main() {
         println!("GPU: {}", g.adapter());
         g
     });
+    #[cfg(feature = "gpu")]
+    let copies = match gpu.as_mut().filter(|_| std::env::var("GPU_FLOWS").as_deref() == Ok("1")) {
+        Some(g) => {
+            g.enable_flows(lm_mxl_mixer::config::GpuFlowsHost::Always, 5_000_000).expect("libmxl-gpu");
+            let c = copies::Copies::new(g.device_uuid(), &f);
+            f.flows = Some((c.domain.clone(), c.flows.clone()));
+            Some(c)
+        }
+        None => None,
+    };
     let mut cpu = CpuCompositor::new(threads);
-    let what = if backend == "cpu" { format!("cpu, {threads} threads") } else { backend.clone() };
+    let mut what = if backend == "cpu" { format!("cpu, {threads} threads") } else { backend.clone() };
+    what += &format!(", {n} inputs");
+    #[cfg(feature = "gpu")]
+    if copies.is_some() {
+        what += ", from GPU copies";
+    }
     for (wipe, standby) in [(false, false), (true, false), (false, true)] {
         let jobs = [job(&f, wipe, standby), job(&f, wipe, standby)];
         let mut mb = 0.0;
         let mut ms = Vec::with_capacity(frames);
         #[cfg(feature = "gpu")]
         let mut times = [0f64; 7];
-        for k in 0..frames + 5 {
-            f.grain = k % 2;
-            sink.grain = k % 2;
+        let mut device_mb = 0.0;
+        let mut fallbacks = 0usize;
+        // Readers of GPU copies connect in the background: warm up longer.
+        #[cfg(feature = "gpu")]
+        let warm = if copies.is_some() { 50 } else { 5 };
+        #[cfg(not(feature = "gpu"))]
+        let warm = 5;
+        for k in 0..frames + warm {
+            // Grain `index` (its GPU copy's slot holds the same grain).
+            f.index += 1;
+            f.grain = (f.index % 2) as usize;
+            sink.grain = f.grain;
+            #[cfg(feature = "gpu")]
+            if let Some(c) = &copies {
+                c.publish(f.index);
+                if k < warm {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             let t = Instant::now();
             #[cfg(feature = "gpu")]
             let c: &mut dyn Compositor = match gpu.as_mut() {
@@ -290,8 +347,12 @@ fn main() {
             let c: &mut dyn Compositor = &mut cpu;
             let drawn = c.render(&jobs[k % 2], &f, &mut sink);
             assert!(drawn.iter().all(|d| d.ok), "an output was not drawn");
-            if k >= 5 {
+            if k >= warm {
                 ms.push(t.elapsed().as_secs_f64() * 1e3);
+                if let Some(r) = c.report() {
+                    device_mb += r.device_copied as f64 / 1e6 / frames as f64;
+                    fallbacks += r.inputs_fallback.len();
+                }
                 #[cfg(feature = "gpu")]
                 if let Some(g) = gpu.as_ref() {
                     let t = g.times;
@@ -319,9 +380,91 @@ fn main() {
         if gpu.is_some() {
             let t = times;
             println!(
-                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU done at: uploads {:.2}, drawing {:.2}, downloads {:.2} (submit to the end {:.2}); uploaded {mb:.1} MB",
+                "    CPU: copy in {:.2}, record {:.2}, copy out {:.2}; GPU done at: uploads {:.2}, drawing {:.2}, downloads {:.2} (submit to the end {:.2}); uploaded {mb:.1} MB, copied on the GPU {device_mb:.1} MB ({fallbacks} inputs from host instead)",
                 t[0], t[1], t[6], t[2], t[3], t[4], t[5]
             );
+        }
+    }
+}
+
+/// The inputs' GPU copies (`GPU_FLOWS=1`): per input a ring of 8 slots
+/// allocated through libmxl-gpu's CUDA helper, its slots filled with the
+/// input's two grains alternating (through libcuda), and a writer that
+/// commits the frame's grain index each frame (the slot already holds it).
+#[cfg(feature = "gpu")]
+mod copies {
+    use std::ffi::c_void;
+
+    use mxl_gpu::{Api, CudaMemory, Writer};
+
+    pub struct Copies {
+        pub domain: std::path::PathBuf,
+        pub flows: Vec<uuid::Uuid>,
+        writers: Vec<Writer>,
+        _mem: Vec<CudaMemory>,
+        _lib: libloading::Library,
+    }
+
+    impl Copies {
+        pub fn new(uuid: [u8; 16], f: &super::Frames) -> Copies {
+            let api = Api::load().expect("libmxl-gpu");
+            let ordinal = api.cuda_ordinal(&uuid).expect("the GPU in CUDA");
+            // SAFETY: libcuda's driver API with its documented signatures.
+            let lib = unsafe { libloading::Library::new("libcuda.so.1") }.expect("libcuda");
+            unsafe {
+                let init: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> = lib.get(b"cuInit\0").unwrap();
+                let get: libloading::Symbol<unsafe extern "C" fn(*mut i32, i32) -> i32> = lib.get(b"cuDeviceGet\0").unwrap();
+                let retain: libloading::Symbol<unsafe extern "C" fn(*mut *mut c_void, i32) -> i32> =
+                    lib.get(b"cuDevicePrimaryCtxRetain\0").unwrap();
+                let set: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> i32> = lib.get(b"cuCtxSetCurrent\0").unwrap();
+                let (mut dev, mut ctx) = (0i32, std::ptr::null_mut());
+                assert_eq!(init(0), 0);
+                assert_eq!(get(&mut dev, ordinal), 0);
+                assert_eq!(retain(&mut ctx, dev), 0);
+                assert_eq!(set(ctx), 0);
+            }
+            let domain = std::path::PathBuf::from(format!("/dev/shm/bench-job-gpu-flows-{}", std::process::id()));
+            std::fs::create_dir_all(&domain).unwrap();
+            let (mut writers, mut mem, mut flows) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, grains) in f.inputs.iter().enumerate() {
+                let len = grains[0].len() as u64;
+                let (m, cfg) = CudaMemory::allocate(&api, ordinal, len, 8).expect("a ring");
+                for s in 0..8u64 {
+                    // SAFETY: inside the ring (slot s of 8); the source is a grain.
+                    let r = unsafe {
+                        let copy: libloading::Symbol<unsafe extern "C" fn(u64, *const c_void, usize) -> i32> =
+                            lib.get(b"cuMemcpyHtoD_v2\0").unwrap();
+                        copy(m.device_ptr + s * cfg.raw.slot_stride, grains[(s % 2) as usize].as_ptr() as *const c_void, len as usize)
+                    };
+                    assert_eq!(r, 0, "cuMemcpyHtoD");
+                }
+                let flow = uuid::Uuid::from_u128(0x6a5e_0000_0000_4000_8000_0000_0000_0000 + i as u128);
+                writers.push(Writer::new(&api, &domain.to_string_lossy(), &flow.to_string(), &cfg, false, 0).expect("a writer"));
+                mem.push(m);
+                flows.push(flow);
+            }
+            Copies {
+                domain,
+                flows,
+                writers,
+                _mem: mem,
+                _lib: lib,
+            }
+        }
+
+        /// Grain `index` (its slot holds grain `index % 2` already).
+        pub fn publish(&self, index: u64) {
+            for w in &self.writers {
+                w.begin_grain(index).unwrap();
+                w.commit_grain(index).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Copies {
+        fn drop(&mut self) {
+            self.writers.clear();
+            let _ = std::fs::remove_dir_all(&self.domain);
         }
     }
 }

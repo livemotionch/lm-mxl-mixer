@@ -62,6 +62,11 @@ pub struct InputCounters {
     /// Nothing to draw (black)
     pub missed: u64,
     pub reopened: u64,
+    /// Drawn from the flow's GPU copy (mxl-gpu, docs/gpu-backend.md §13)
+    pub gpu_copy: u64,
+    /// The GPU copy was wanted but not usable (none yet, not there in time,
+    /// overwritten while copied): drawn from the host grain
+    pub gpu_copy_fallback: u64,
 }
 
 struct Open {
@@ -100,6 +105,10 @@ pub struct VideoInput {
     /// A GPU draws: give it a writable view of the grains
     /// ([`InputFrame::writable`])
     pub writable: bool,
+    /// The GPU takes grains from GPU copies of flows ([`InputFrame::flow`])
+    pub gpu_flows: bool,
+    /// Where the GPU took the last frame from (`gpu-copy`, `host`)
+    pub from: Option<&'static str>,
 }
 
 /// The frame of an input to draw.
@@ -111,6 +120,9 @@ pub struct InputFrame {
     /// The same grain in a writable view (a GPU imports it from there), while
     /// `mapped` lives
     pub writable: Option<*const u8>,
+    /// The flow (domain, id) the grain is of, when it comes from the current
+    /// reader and a GPU may take it from the flow's GPU copy instead
+    pub flow: Option<(PathBuf, Uuid)>,
     pub width: usize,
     pub height: usize,
     pub has_key: bool,
@@ -166,6 +178,8 @@ impl VideoInput {
             counters: InputCounters::default(),
             alpha_setting: AlphaSetting::Auto,
             writable: false,
+            gpu_flows: false,
+            from: None,
         }
     }
 
@@ -391,6 +405,7 @@ impl VideoInput {
         }
         let (grain, in_stale) = self.last?;
         let writable = self.writable;
+        let gpu_flows = self.gpu_flows;
         let name = &self.name;
         let o = if in_stale { self.stale.as_mut() } else { self.open.as_mut() }?;
         if writable && o.files.is_none() {
@@ -409,6 +424,9 @@ impl VideoInput {
             grain,
             mapped: o.mapped.clone(),
             writable,
+            // A held grain of a reader that went away (its flow re-created
+            // or re-routed) is not the flow's grain of that index any more.
+            flow: (gpu_flows && !in_stale).then(|| (o.domain.clone(), o.flow_id)),
             width: o.flow.width,
             height: o.flow.height,
             has_key: o.flow.has_key(),

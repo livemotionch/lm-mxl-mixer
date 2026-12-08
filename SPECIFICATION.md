@@ -531,6 +531,38 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   the frame fails); uploads, drawing and downloads overlap on the GPU's
   queues. `MIXER_GPU_IMPORT=0` copies the grains, `MIXER_GPU_OVERLAP=0`
   uses one queue.
+- **GPU copies of flows** (2.6, `MIXER_GPU_FLOWS`, default `auto`; only
+  with the GPU compositor and when libmxl-gpu loads, else as 2.5;
+  docs/gpu-backend.md §13; [mxl-gpu](https://github.com/livemotionch/mxl-gpu)
+  protocol 1). *Inputs*: an input read from its current reader holds the
+  demand for its flow's GPU copy on the mixer's GPU (by the Vulkan device
+  UUID); while the copy has the grain drawn (`wait_grain`, all inputs
+  together at most `MIXER_GPU_FLOWS_WAIT_US`), the rows the drawings read
+  are copied from its slot on the GPU instead of uploaded, and no drawing
+  starts before the copy completed and `check_grain` confirmed the slot
+  still held that grain; otherwise (no copy yet, not there in time,
+  overwritten, its filler gone, a new filler: imported again) that input is
+  uploaded from host memory for that frame, as without copies. An input not
+  read for 250 frames drops its demand. A held grain of a reader that went
+  away (re-created or re-routed flow) is always uploaded. *Outputs*: each
+  video output is also the native writer of its flow's GPU copy (8 slots,
+  allocated through CUDA on the same GPU, imported into Vulkan): the drawn
+  frame is copied into grain N's slot on the GPU, committed after the GPU
+  finished. `MIXER_GPU_FLOWS_HOST`: `always` (default) writes every host
+  grain too; `on-demand` writes it only while a core MXL reader read the
+  flow within the last second (`lastReadTime`) or the preview tap needs it
+  (ME 1's PGM and PVW), and otherwise commits the host grain without
+  payload, flagged `MXL_GRAIN_FLAG_INVALID` (a reader that starts gets
+  valid grains after one invalid one). Reported: `engine.gpu_flows` (`on`
+  or why not) in `/state`, per input `counters.gpu_copy` and
+  `counters.gpu_copy_fallback` and `from` (`gpu-copy` or `host`), per
+  output `gpu_copy` and `host_skipped`; metrics
+  `lm_mixer_input_frames_gpu_copy_total`,
+  `lm_mixer_input_frames_gpu_copy_fallback_total`,
+  `lm_mixer_output_gpu_copy_frames_total`,
+  `lm_mixer_output_host_skipped_total`, `lm_mixer_gpu_flows`, and for any
+  GPU frame `lm_mixer_gpu_frames_total`,
+  `lm_mixer_gpu_stage_seconds_total{stage}`, `lm_mixer_gpu_bytes_total{dir}`.
 - Shutdown (SIGTERM, within `SHUTDOWN_TIMEOUT_S`): engine stopped (writers and
   readers released), NMOS resources deleted, state saved, own output domain
   removed with `MXL_CLEANUP_ON_EXIT`.

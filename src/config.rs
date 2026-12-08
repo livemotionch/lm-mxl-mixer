@@ -65,6 +65,12 @@ pub struct Config {
     pub backend: Backend,
     /// Which GPU (`MIXER_GPU`: an index or part of its name)
     pub gpu: Option<String>,
+    /// GPU copies of MXL flows (`MIXER_GPU_FLOWS`, docs/gpu-backend.md §13)
+    pub gpu_flows: GpuFlows,
+    /// The host payload of outputs published as GPU copies (`MIXER_GPU_FLOWS_HOST`)
+    pub gpu_flows_host: GpuFlowsHost,
+    /// How long a frame waits for inputs' GPU copies (`MIXER_GPU_FLOWS_WAIT_US`)
+    pub gpu_flows_wait_ns: u64,
     pub audio: AudioMode,
     pub audio_channels: usize,
     pub preview_publish_url: Option<String>,
@@ -89,6 +95,49 @@ pub enum Backend {
     /// The GPU when there is one (and it draws the test frame as the CPU),
     /// else the CPU
     Auto,
+}
+
+/// GPU copies of MXL flows with the GPU compositor (mxl-gpu,
+/// docs/gpu-backend.md §13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuFlows {
+    /// When the GPU draws and libmxl-gpu loads: inputs from their flows'
+    /// GPU copies when there are, every output also as a GPU copy
+    Auto,
+    /// Host memory only (as 2.5)
+    Off,
+}
+
+impl GpuFlows {
+    pub fn parse(v: Option<&str>) -> Result<GpuFlows, String> {
+        match v {
+            None | Some("auto") => Ok(GpuFlows::Auto),
+            Some("off") => Ok(GpuFlows::Off),
+            Some(v) => Err(format!("MIXER_GPU_FLOWS={v:?}: expected auto or off")),
+        }
+    }
+}
+
+/// The host payload of an output published as a GPU copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuFlowsHost {
+    /// Every grain, as without GPU copies
+    Always,
+    /// Only while core MXL readers read the flow (and for the preview);
+    /// otherwise the host grain is committed flagged invalid
+    OnDemand,
+}
+
+impl GpuFlowsHost {
+    pub fn parse(v: Option<&str>) -> Result<GpuFlowsHost, String> {
+        match v {
+            None | Some("always") => Ok(GpuFlowsHost::Always),
+            Some("on-demand") => Ok(GpuFlowsHost::OnDemand),
+            Some(v) => Err(format!("MIXER_GPU_FLOWS_HOST={v:?}: expected always or on-demand")),
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -214,6 +263,9 @@ impl Config {
             parallel,
             backend,
             gpu: var("MIXER_GPU"),
+            gpu_flows: GpuFlows::parse(var("MIXER_GPU_FLOWS").as_deref())?,
+            gpu_flows_host: GpuFlowsHost::parse(var("MIXER_GPU_FLOWS_HOST").as_deref())?,
+            gpu_flows_wait_ns: parse::<u64>("MIXER_GPU_FLOWS_WAIT_US", 1000)?.min(20_000) * 1000,
             audio,
             audio_channels: ranged("MIXER_AUDIO_CHANNELS", 2, 1, 64)?,
             preview_publish_url: var("PREVIEW_PUBLISH_URL"),
@@ -247,5 +299,24 @@ impl Config {
     /// Frame interval in seconds.
     pub fn interval(&self) -> f64 {
         self.format.frame_ns() as f64 / 1e9
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_flows_settings() {
+        assert_eq!(GpuFlows::parse(None), Ok(GpuFlows::Auto));
+        assert_eq!(GpuFlows::parse(Some("auto")), Ok(GpuFlows::Auto));
+        assert_eq!(GpuFlows::parse(Some("off")), Ok(GpuFlows::Off));
+        assert!(GpuFlows::parse(Some("on")).is_err());
+        assert!(GpuFlows::parse(Some("Auto")).is_err());
+        assert_eq!(GpuFlowsHost::parse(None), Ok(GpuFlowsHost::Always));
+        assert_eq!(GpuFlowsHost::parse(Some("always")), Ok(GpuFlowsHost::Always));
+        assert_eq!(GpuFlowsHost::parse(Some("on-demand")), Ok(GpuFlowsHost::OnDemand));
+        assert!(GpuFlowsHost::parse(Some("never")).is_err());
+        assert!(GpuFlowsHost::parse(Some("ondemand")).is_err());
     }
 }

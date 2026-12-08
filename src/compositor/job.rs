@@ -166,6 +166,58 @@ pub trait Sources {
     fn importable(&self, _at: SrcRef) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
         None
     }
+
+    /// The flow and grain a source's bytes are (an input's grain read from
+    /// its current reader): a GPU may take them from the flow's GPU copy
+    /// (mxl-gpu, docs/gpu-backend.md §13) instead of host memory. `None`:
+    /// from host memory only.
+    fn flow_grain(&self, _at: SrcRef) -> Option<FlowGrain> {
+        None
+    }
+}
+
+/// Grain `index` of flow `flow` in the MXL domain `domain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowGrain {
+    pub domain: std::path::PathBuf,
+    pub flow: uuid::Uuid,
+    pub index: u64,
+}
+
+/// An output's flow, for a GPU that publishes its frames as the flow's GPU
+/// copy too (mxl-gpu, docs/gpu-backend.md §13).
+#[derive(Clone)]
+pub struct OutputFlow {
+    pub domain: std::path::PathBuf,
+    pub flow: uuid::Uuid,
+    /// Bytes of a grain's payload (the GPU copy's slots hold the same)
+    pub grain_size: usize,
+    /// The MXL instance writing the flow (whether core readers read it)
+    pub instance: std::sync::Arc<crate::mxlio::Instance>,
+}
+
+/// Where the GPU took the frame's inputs from and what it published as GPU
+/// copies (docs/gpu-backend.md §13), for the counters.
+#[derive(Debug, Clone, Default)]
+pub struct FlowReport {
+    /// Inputs (source indices) drawn from their flow's GPU copy
+    pub inputs_gpu: Vec<usize>,
+    /// Inputs uploaded from host memory
+    pub inputs_host: Vec<usize>,
+    /// Of those, the inputs that would have been taken from a GPU copy (no
+    /// copy yet, not there in time, overwritten while copied, gone)
+    pub inputs_fallback: Vec<usize>,
+    /// Outputs (indices) published as GPU copies
+    pub outputs_gpu: Vec<usize>,
+    /// Outputs whose host grain was committed without its payload (flagged
+    /// invalid: no core reader reads the flow, `MIXER_GPU_FLOWS_HOST=on-demand`)
+    pub outputs_skipped: Vec<usize>,
+    /// The frame on the GPU (ms after its start): uploads done, drawing done,
+    /// downloads done
+    pub gpu_ms: [f64; 3],
+    /// Bytes uploaded from host memory, and copied on the GPU from GPU copies
+    pub uploaded: u64,
+    pub device_copied: u64,
 }
 
 /// The output grains of this frame: `write` opens output `output`'s grain,
@@ -188,6 +240,24 @@ pub trait OutputSink {
 
     /// Give a grain opened with `open` up.
     fn cancel(&mut self, _output: usize) {}
+
+    /// The output's flow (a GPU publishes its frames as the flow's GPU copy
+    /// too). `None`: host grains only.
+    fn flow(&self, _output: usize) -> Option<OutputFlow> {
+        None
+    }
+
+    /// Whether the output's host grain is needed whatever core readers do
+    /// (the preview tap reads PGM and PVW).
+    fn host_needed(&self, _output: usize) -> bool {
+        true
+    }
+
+    /// Commit the output's grain without its payload, flagged invalid (its
+    /// GPU copy has the frame; no core reader reads the host flow).
+    fn skip(&mut self, _output: usize) -> Result<(), String> {
+        Err("not supported".into())
+    }
 }
 
 /// An output's grain opened for writing.
@@ -221,5 +291,14 @@ pub trait Compositor: Send {
     /// the CPU from the next frame.
     fn failed(&self) -> bool {
         false
+    }
+    /// It takes inputs from GPU copies of their flows and publishes outputs
+    /// as GPU copies (docs/gpu-backend.md §13).
+    fn gpu_flows(&self) -> bool {
+        false
+    }
+    /// The last frame's report (a GPU).
+    fn report(&self) -> Option<FlowReport> {
+        None
     }
 }

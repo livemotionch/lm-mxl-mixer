@@ -11,6 +11,8 @@ pub struct Chosen {
     pub compositor: Box<dyn Compositor>,
     /// The GPU and its driver
     pub adapter: Option<String>,
+    /// GPU copies of flows (docs/gpu-backend.md §13): `on`, or why not
+    pub gpu_flows: String,
 }
 
 impl Chosen {
@@ -18,6 +20,7 @@ impl Chosen {
         Chosen {
             compositor: Box::new(CpuCompositor::new(config.threads)),
             adapter: None,
+            gpu_flows: "off (drawing on the CPU)".into(),
         }
     }
 }
@@ -47,9 +50,24 @@ fn gpu(config: &Config) -> Result<Chosen, String> {
     g.self_test(w, h).map_err(|e| format!("{}: {e}", g.adapter()))?;
     let adapter = g.adapter().to_string();
     tracing::info!("drawing on the GPU: {adapter} (the test frame is the CPU's)");
+    // GPU copies of flows (docs/gpu-backend.md §13): with libmxl-gpu.
+    let gpu_flows = match config.gpu_flows {
+        crate::config::GpuFlows::Off => "off (MIXER_GPU_FLOWS=off)".to_string(),
+        crate::config::GpuFlows::Auto => match g.enable_flows(config.gpu_flows_host, config.gpu_flows_wait_ns) {
+            Ok(()) => {
+                tracing::info!("GPU copies of flows: inputs from them when there are, outputs published as GPU copies (host payload {:?})", config.gpu_flows_host);
+                "on".to_string()
+            }
+            Err(e) => {
+                tracing::info!("no GPU copies of flows: {e}");
+                format!("off ({e})")
+            }
+        },
+    };
     Ok(Chosen {
         compositor: Box::new(g),
         adapter: Some(adapter),
+        gpu_flows,
     })
 }
 

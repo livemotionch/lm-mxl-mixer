@@ -10,6 +10,7 @@
 //! (integer Q15 blends, the same tables, premultiplied as 2.2 does it), so
 //! both backends draw the same frames (tests: within 1–2 codes).
 
+mod flows;
 mod vk;
 
 #[cfg(test)]
@@ -18,10 +19,10 @@ mod tests;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::compositor::config::PixelRect;
-use crate::compositor::job::{Compositor, FrameJob, JobSrc, OutputDrawn, OutputSink, Sources, SrcRef, Target};
+use crate::compositor::job::{Compositor, FlowReport, FrameJob, JobSrc, OutputDrawn, OutputSink, Sources, SrcRef, Target};
 use crate::compositor::kernels10::{argb_to_ycbcr10, KeyShape, ONE};
 use crate::compositor::layout::{crop_rect, Item};
 use crate::compositor::mixer10::{Layer, Mixer10};
@@ -185,6 +186,8 @@ enum Op {
     Readback { target: Target, at: u64, drawing: usize },
     /// Into an output's grain (imported)
     ReadbackTo { target: Target, key: (usize, usize), size: u64, drawing: usize },
+    /// Into the slot at `offset` of an output's GPU copy
+    ToRing { target: Target, flow: uuid::Uuid, offset: u64, size: u64, drawing: usize },
     /// The ops of drawing `n` follow
     Drawing(usize),
 }
@@ -197,6 +200,9 @@ enum Out {
     Fill { at: u64, ptr: *mut u8, len: usize },
     /// From the read-back buffer through the sink's `write`
     Write { at: u64 },
+    /// Not at all: its GPU copy has it, the host grain is committed flagged
+    /// invalid (no core reader reads the flow)
+    Skip,
 }
 
 pub struct GpuCompositor {
@@ -226,6 +232,10 @@ pub struct GpuCompositor {
     errors: u64,
     /// Where the last frame's time went
     pub times: Times,
+    /// GPU copies of flows (docs/gpu-backend.md §13), when enabled
+    flows: Option<flows::Flows>,
+    /// Where the last frame's inputs came from, what it published
+    report: FlowReport,
 }
 
 /// Where a frame's time went (ms).
@@ -284,12 +294,27 @@ impl GpuCompositor {
             prepared: HashMap::new(),
             errors: 0,
             times: Times::default(),
+            flows: None,
+            report: FlowReport::default(),
         })
+    }
+
+    /// Take inputs from GPU copies of their flows where there are, and
+    /// publish every output as a GPU copy too (mxl-gpu, docs/gpu-backend.md
+    /// §13). `Err`: why not (libmxl-gpu missing, no fd import).
+    pub fn enable_flows(&mut self, host: crate::config::GpuFlowsHost, wait_ns: u64) -> Result<(), String> {
+        self.flows = Some(flows::Flows::new(&self.vk, host, wait_ns)?);
+        Ok(())
     }
 
     /// The adapter and its driver.
     pub fn adapter(&self) -> &str {
         &self.vk.name
+    }
+
+    /// The GPU's UUID (CUDA's equals it on NVIDIA).
+    pub fn device_uuid(&self) -> [u8; 16] {
+        self.vk.uuid
     }
 
     /// Whether it is a software device (lavapipe).
@@ -491,6 +516,10 @@ impl GpuCompositor {
         // whole, once); inputs are uploaded after planning, only the rows
         // the drawings read (`need`).
         self.frame += 1;
+        self.report = FlowReport::default();
+        if let Some(f) = &mut self.flows {
+            f.collect(&self.vk, self.frame);
+        }
         let host = job.host_sources();
         let frames: Vec<Option<crate::compositor::render10::Source10>> = host.iter().map(|&at| sources.source(at)).collect();
         let mut from_of: HashMap<SrcRef, From> = HashMap::new();
@@ -681,32 +710,66 @@ impl GpuCompositor {
             total += n as u64;
         }
         let mut uploaded = total;
+        // Inputs whose flow's GPU copy holds their grain: their rows copied
+        // from its slot on the GPU (checked after the copy), the host upload
+        // kept ready in case the check fails (its staging copy only then).
+        let deadline = Instant::now() + Duration::from_nanos(self.flows.as_ref().map_or(0, |f| f.wait_ns()));
+        let mut device: Vec<(usize, flows::InGrain, Vec<(u64, u64, u64)>, u64)> = Vec::new();
+        let mut fallback: HashMap<usize, (Op, Vec<(*const u8, u64, u64)>)> = HashMap::new();
+        let mut device_copied = 0u64;
+        let input_of = |slot: usize| match host[slot] {
+            SrcRef::Input(i) => i,
+            _ => usize::MAX,
+        };
         for (slot, ptr, import) in inputs {
             let (Some((rows, key)), Some(src)) = (need.get(&slot), frames[slot].as_ref()) else { continue };
             let runs = row_runs(rows, src.width, src.height, src.key.is_some() && *key);
             if runs.is_empty() {
                 continue;
             }
-            uploaded += runs.iter().map(|r| r.1).sum::<u64>();
-            match import {
-                Some(k) => ops.push(Op::Import {
+            let bytes = runs.iter().map(|r| r.1).sum::<u64>();
+            let flow_grain = self.flows.as_ref().and_then(|_| sources.flow_grain(host[slot]));
+            let frame_len = v210::frame_bytes(src.width, src.height, src.key.is_some()) as u64;
+            let slot_of_copy = match (&mut self.flows, &flow_grain) {
+                (Some(f), Some(g)) => f.input(&self.vk, self.frame, g, frame_len, deadline),
+                _ => None,
+            };
+            let mut deferred = Vec::new();
+            let upload = match import {
+                Some(k) => Op::Import {
                     key: k,
                     slot,
                     regions: runs.iter().map(|&(off, len)| (off, off, len)).collect(),
-                }),
+                },
                 None => {
                     let mut regions = Vec::with_capacity(runs.len());
-                    for (off, len) in runs {
+                    for &(off, len) in &runs {
                         // SAFETY: inside the source frame.
-                        staged.push((unsafe { ptr.add(off as usize) }, total, len));
+                        deferred.push((unsafe { ptr.add(off as usize) }, total, len));
                         regions.push((total, off, len));
                         total += len;
                     }
-                    ops.push(Op::Upload { slot, regions });
+                    Op::Upload { slot, regions }
+                }
+            };
+            match slot_of_copy {
+                Some(g) => {
+                    let regions = runs.iter().map(|&(off, len)| (g.offset + off, off, len)).collect();
+                    device.push((slot, g, regions, bytes));
+                    fallback.insert(slot, (upload, deferred));
+                    device_copied += bytes;
+                }
+                None => {
+                    if flow_grain.is_some() {
+                        self.report.inputs_fallback.push(input_of(slot));
+                    }
+                    self.report.inputs_host.push(input_of(slot));
+                    staged.extend(deferred);
+                    ops.push(upload);
+                    uploaded += bytes;
                 }
             }
         }
-        self.times.uploaded = uploaded;
         let t1 = Instant::now();
         Self::ensure(&self.vk, &mut self.staging, total, Kind::Upload)?;
         let staging_ptr = self.staging.as_ref().unwrap().ptr;
@@ -719,7 +782,29 @@ impl GpuCompositor {
         let mut result = Vec::new();
         let mut at = 0u64;
         self.opened.clear();
+        let mut published: Vec<(usize, flows::OutGrain)> = Vec::new();
         for &(ref o, ref t, drawing) in &outputs {
+            // Its GPU copy too; its host grain unless that is wanted by no
+            // one (MIXER_GPU_FLOWS_HOST=on-demand).
+            let mut host_wanted = true;
+            if let (Some(f), Some(of)) = (&mut self.flows, sink.flow(*o)) {
+                let size = frame_bytes.min(of.grain_size as u64);
+                if let Some(g) = f.output(&self.vk, self.frame, &of, job.index, size) {
+                    host_wanted = f.host_wanted(&of.flow) || sink.host_needed(*o);
+                    ops.push(Op::ToRing {
+                        target: *t,
+                        flow: g.flow,
+                        offset: g.offset,
+                        size,
+                        drawing,
+                    });
+                    published.push((*o, g));
+                }
+            }
+            if !host_wanted {
+                result.push((*o, Out::Skip));
+                continue;
+            }
             let how = match sink.open(*o) {
                 Ok(g) => {
                     self.opened.push(*o);
@@ -764,6 +849,9 @@ impl GpuCompositor {
             imports,
             targets,
             times,
+            flows,
+            report,
+            pool,
             ..
         } = self;
         let buf_of = |f: From| -> &Buf {
@@ -784,7 +872,7 @@ impl GpuCompositor {
         for op in &ops {
             match op {
                 Op::Drawing(i) => current = Some(*i),
-                Op::Readback { drawing, .. } | Op::ReadbackTo { drawing, .. } => downs[*drawing].push(op),
+                Op::Readback { drawing, .. } | Op::ReadbackTo { drawing, .. } | Op::ToRing { drawing, .. } => downs[*drawing].push(op),
                 Op::Copy { .. } | Op::Fill { .. } | Op::VPass { .. } | Op::Layer { .. } => {
                     let i = current.expect("an op of a drawing");
                     if let Op::VPass { src: From::Slot(k), .. } | Op::Layer { src: From::Slot(k), .. } = op {
@@ -808,6 +896,21 @@ impl GpuCompositor {
             }
         }
         let base = vk.submit(&[])?;
+        // The inputs' slots of GPU copies first (device to device, quick).
+        let copied = if device.is_empty() {
+            None
+        } else {
+            let f = flows.as_ref().expect("GPU copies");
+            vk.open(Q::Up)?;
+            for (slot, g, regions, _) in &device {
+                // (A copy imported again since, for another input of the
+                // same flow, fails its check below.)
+                if let Some(ring) = f.ring(&g.key) {
+                    vk.copy_regions(ring, &slots[*slot], regions);
+                }
+            }
+            Some(vk.submit(&[])?)
+        };
         let mut inputs: Vec<&Op> = ops.iter().filter(|o| matches!(o, Op::Upload { .. } | Op::Import { .. })).collect();
         let slot_of = |o: &Op| match o {
             Op::Upload { slot, .. } | Op::Import { slot, .. } => *slot,
@@ -815,18 +918,46 @@ impl GpuCompositor {
         };
         inputs.sort_by_key(|o| first_use.get(&slot_of(o)).copied().unwrap_or(usize::MAX));
         let mut ready: HashMap<usize, u64> = HashMap::new();
-        for (k, op) in inputs.iter().enumerate() {
+        let upload = |vk: &mut Vk, op: &Op| -> Result<u64, String> {
             vk.open(Q::Up)?;
             match op {
                 Op::Upload { slot, regions } => vk.copy_regions(staging, &slots[*slot], regions),
                 Op::Import { key, slot, regions } => vk.copy_regions(&imports[key].buf, &slots[*slot], regions),
                 _ => {}
             }
-            if k + 1 == inputs.len() {
-                vk.stamp(1);
-            }
-            ready.insert(slot_of(op), vk.submit(&[])?);
+            vk.submit(&[])
+        };
+        for op in &inputs {
+            ready.insert(slot_of(op), upload(vk, op)?);
         }
+        // Nothing is drawn from a GPU copy's slot that was not checked: once
+        // the copies are done, each slot must still hold its grain (else the
+        // filler overwrote or left it meanwhile, and the input goes up from
+        // host memory as without a copy).
+        if let Some(value) = copied {
+            vk.wait_for(Q::Up, value, 1_000_000_000)?;
+            let f = flows.as_ref().expect("GPU copies");
+            for (slot, g, _, bytes) in &device {
+                let i = input_of(*slot);
+                if flows::way(true, true, true, Some(f.check(g))) == flows::Way::GpuCopy {
+                    ready.insert(*slot, value);
+                    report.inputs_gpu.push(i);
+                    continue;
+                }
+                let (op, deferred) = fallback.remove(slot).expect("a fallback");
+                let sp = staging.ptr;
+                // SAFETY: regions of the staging buffer reserved for it.
+                Copies(deferred.iter().map(|&(p, at, n)| (p, unsafe { sp.add(at as usize) }, n as usize)).collect()).run(pool);
+                ready.insert(*slot, upload(vk, &op)?);
+                report.inputs_host.push(i);
+                report.inputs_fallback.push(i);
+                uploaded += bytes;
+                device_copied -= bytes;
+            }
+        }
+        vk.open(Q::Up)?;
+        vk.stamp(1);
+        vk.submit(&[])?;
 
         // Drawings, each when its inputs are there; its outputs go down as
         // soon as it is drawn.
@@ -866,6 +997,9 @@ impl GpuCompositor {
                     match op {
                         Op::Readback { target, at, .. } => vk.copy(&targets[target], 0, readback, *at, frame_bytes),
                         Op::ReadbackTo { target, key, size, .. } => vk.copy(&targets[target], 0, &imports[key].buf, 0, *size),
+                        Op::ToRing { target, flow, offset, size, .. } => {
+                            vk.copy(&targets[target], 0, flows.as_ref().and_then(|f| f.out_ring(flow)).expect("an output's copy"), *offset, *size)
+                        }
                         _ => {}
                     }
                 }
@@ -890,6 +1024,18 @@ impl GpuCompositor {
         times.upload = st[1];
         times.draw = st[2];
         times.download = st[3];
+        times.uploaded = uploaded;
+        // The outputs' GPU copies are written: published.
+        if let Some(f) = flows.as_mut() {
+            for (o, g) in &published {
+                if f.commit(g) {
+                    report.outputs_gpu.push(*o);
+                }
+            }
+        }
+        report.gpu_ms = [st[1], st[2], st[3]];
+        report.uploaded = uploaded;
+        report.device_copied = device_copied;
         Ok(result)
     }
 }
@@ -1264,6 +1410,14 @@ impl Compositor for GpuCompositor {
         self.errors > 0
     }
 
+    fn gpu_flows(&self) -> bool {
+        self.flows.is_some()
+    }
+
+    fn report(&self) -> Option<FlowReport> {
+        Some(self.report.clone())
+    }
+
     fn render(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Vec<OutputDrawn> {
         let started = Instant::now();
         let outputs: Vec<usize> = job
@@ -1300,6 +1454,13 @@ impl Compositor for GpuCompositor {
                                     Copies(vec![(f.as_ptr(), p.as_mut_ptr(), m)]).run(pool);
                                 })
                                 .is_ok()
+                            }
+                            Out::Skip => {
+                                let ok = sink.skip(o).is_ok();
+                                if ok {
+                                    self.report.outputs_skipped.push(o);
+                                }
+                                ok
                             }
                         };
                         OutputDrawn {
@@ -1348,6 +1509,10 @@ impl Compositor for GpuCompositor {
 
 impl Drop for GpuCompositor {
     fn drop(&mut self) {
+        let _ = self.vk.wait();
+        if let Some(mut f) = self.flows.take() {
+            f.close(&self.vk);
+        }
         let bufs: Vec<Buf> = self
             .targets
             .drain()

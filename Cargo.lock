@@ -1033,13 +1033,15 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lm-mxl-mixer"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "ash",
  "axum",
  "http-body-util",
  "libc",
+ "libloading",
  "mxl",
+ "mxl-gpu",
  "mxl-nmos",
  "mxl-sys",
  "naga",
@@ -1134,6 +1136,14 @@ dependencies = [
  "thiserror",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "mxl-gpu"
+version = "0.1.0"
+source = "git+https://github.com/livemotionch/mxl-gpu?tag=v0.1.0#a5336ed447e8ca6e642d6bdec747c7ccf2655b7d"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]

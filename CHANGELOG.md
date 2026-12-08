@@ -2,6 +2,38 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.6.0
+
+- **GPU copies of flows** ([mxl-gpu](https://github.com/livemotionch/mxl-gpu)
+  v0.1.0, `MIXER_GPU_FLOWS=auto|off`, default `auto`; with the GPU
+  compositor and libmxl-gpu, which the image now has). An input whose
+  flow has a GPU copy on the mixer's GPU (`mxl-gpu-agent` fills it while
+  the mixer holds its demand) is copied from there on the GPU instead of
+  uploaded over PCIe; no drawing starts before the copy is done and checked
+  (the slot still held that grain), and any failure (no copy, not there
+  within `MIXER_GPU_FLOWS_WAIT_US`, overwritten, filler gone or replaced)
+  takes that input from host memory for that frame as before. Every video
+  output is also published as a GPU copy (8 slots, allocated through CUDA
+  on the same GPU), committed when the GPU is done.
+  `MIXER_GPU_FLOWS_HOST=always|on-demand` (default `always`): `on-demand`
+  writes an output's host grain only while a core MXL reader reads it (or
+  the preview needs it), else commits it flagged invalid.
+- lm-ob1-io1, `bench_job` 1080p50, 7 outputs: 16 inputs 10.8 → 6.7 ms a
+  frame, 8 inputs 8.7 → 6.1 ms (inputs on the GPU in 1.75 ms instead of
+  8.45 ms over the x8 link). End to end against a mixer with `off`: the
+  same output grains bit for bit, also while the agent is killed and
+  started again; the outputs' GPU copies equal their host grains
+  (docs/gpu-backend.md §13).
+- Per input `counters.gpu_copy`, `counters.gpu_copy_fallback` and `from`;
+  per output `gpu_copy`, `host_skipped`; `engine.gpu_flows` and `engine.gpu`
+  (GPU stage times and bytes); metrics `lm_mixer_input_frames_gpu_copy_total`,
+  `lm_mixer_input_frames_gpu_copy_fallback_total`,
+  `lm_mixer_output_gpu_copy_frames_total`, `lm_mixer_output_host_skipped_total`,
+  `lm_mixer_gpu_flows`, `lm_mixer_gpu_frames_total`,
+  `lm_mixer_gpu_stage_seconds_total`, `lm_mixer_gpu_bytes_total`.
+- `mxl-grab --sums <s>`: a hash of every grain (compares runs);
+  `tests/gpu_flows_e2e.py`; `bench_job` with `BENCH_INPUTS` and `GPU_FLOWS=1`.
+
 ## 2.5.1
 
 - **The GPU uploads only what is read**: an input hidden under opaque
