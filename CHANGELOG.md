@@ -2,6 +2,46 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.7.0
+
+- **Late inputs: the newest complete grain, never a partial head** (CPU and
+  GPU, with or without GPU copies). MXL moves a flow's head when a grain is
+  begun, so with a writer committing slices (16 batches a frame, a capture
+  card committing lines) the head at read offset 1 was the wanted grain
+  itself, still partial, and 2.6 drew the last grain again instead: on
+  lm-ob1-io1 70–98 % of the frames held, the drawn grain 3–5 frames old.
+  Now the grain before a partial head is drawn (`late`): mean age 1.6–2.0,
+  repeats 1–20 %.
+- **GPU copies by who fills them** (mxl-gpu 0.3, `Reader::is_native`,
+  protocol §5.5): a native copy (the flow's writer uploads itself and
+  publishes the GPU grain no later than the host grain) is waited for as
+  long as the host grain (`MIXER_INPUT_WAIT_US` at read offset 0, else not
+  at all); an agent's copy is not waited for at read offset 0 or 1 (it is
+  always later than the grain just committed: taken when there, else the
+  host grain is uploaded at once), up to `MIXER_GPU_FLOWS_WAIT_US` at 2 and
+  more. libmxl-gpu before 0.3: every copy counts as an agent's.
+  `MIXER_READ_OFFSET_GRAINS` stays 1.
+- **Drawn straight from the copy's slot**: the imported ring is bound as the
+  drawings' source at the slot's offset, with no copy into a buffer of the
+  mixer's and no CPU wait before the drawings. Once the GPU is done (before
+  any commit) every slot is checked (`check_grain`); if one changed, the
+  frame is drawn again with those inputs from host memory
+  (`engine.gpu.redrawn`, `lm_mixer_gpu_redrawn_total`).
+  `MIXER_GPU_FLOWS_DIRECT=0` copies first, as 2.6 did (comparisons).
+- lm-ob1-io1, 1080p50, 7 outputs, PGM done after `t(N)` p50: 16 native
+  copies 10.2 → 5.8 ms at offset 1 (uploaded: 14.9), 7.4 → 5.6 at offset 2;
+  16 agent copies at offset 2 10.6 → 9.1 (whole grains), 9.4 → 7.6 (slices).
+  Agent copies of 8–16 whole-grain writers at offset 1 are still slower than
+  `off` (16.4 vs 11.7 ms): docs/gpu-backend.md §13.
+- Reported per input: `counters.gpu_copy_native`, `counters.gpu_copy_unwaited`,
+  `gpu_copy_kind` (`native` or `agent`); metrics
+  `lm_mixer_input_frames_gpu_copy_native_total`,
+  `lm_mixer_input_frames_gpu_copy_unwaited_total`, `lm_mixer_gpu_redrawn_total`;
+  `lm_mixer_gpu_bytes_total{dir="device"}` now counts the rows read from copies.
+- mxl-gpu 0.3 (crate and the image's libmxl-gpu: livemotionch/mxl-gpu main
+  ac24f3c until v0.3.0 is tagged); the Dockerfile's `MXL_GPU_REF` takes a tag
+  or a commit.
+
 ## 2.6.0
 
 - **GPU copies of flows** ([mxl-gpu](https://github.com/livemotionch/mxl-gpu)

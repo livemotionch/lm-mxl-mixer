@@ -700,3 +700,79 @@ with two boxes and the v210a input keyed, on PVW), read offset 3:
   copied on the GPU a frame; B 13.2 and 20.0 ms, 91 MB uploaded.
 
 Parity tests (`gpu::`) unchanged: on the RTX 4000 Ada and on lavapipe.
+
+### 2.7: who fills the copy, drawn from the slot, late inputs (lm-ob1-io1, 2026-12-09)
+
+**The held-frame bug (2.6 and before, CPU and GPU, with or without copies).**
+An input grain that wasn't complete at its time was replaced by the writer's
+*head*, but only if the head was older than the grain wanted. MXL moves the head
+when a grain *starts* being committed (`headIndex` is set on every commit,
+partial ones too). So with a writer that commits slices over its period
+(`mxl-gpu-test host-writer --commit-batches 16`, a capture card committing
+lines), the head at `t(N)` is grain `N−1` itself, still partial. At read
+offset 1 the mixer concluded "nothing newer" and drew the last grain again,
+frame after frame, until a read happened to land after the last slice.
+With 1 input at offset 1, 2.6 (with or without copies) held 70–98 % of the
+frames, and the drawn grain was 3.4–5 grains old on average. 2.7 takes the
+newest *complete* grain before the one wanted (the head, or the grain before
+it when the head is partial), if that grain is newer than the last one drawn
+(`late`).
+
+**Measured** (`analysis/mixer/bench.py` in mxl-gpu-spike, results
+`p1`/`p2-2026-12-09.jsonl`):
+
+- Inputs: N inputs from `mxl-gpu-test host-writer` (1080p50 v210, whole
+  grains or 16 slices, the last at the period's end).
+- Copies: filled by an agent (mxl-gpu-agent 0.3), or native (`--gpu-upload`:
+  the writer uploads each chunk and publishes the GPU grain before the host
+  grain).
+- Layout: PGM is input 1 unscaled, so its grains can be identified. "Age" is
+  the output index minus the drawn grain's index. PVW and scene 1 show a grid
+  of all inputs; 7 outputs.
+- Figures: when the PGM grain is complete after `t(N)`, in ms p50 / p99,
+  configurations interleaved per group. Each figure is the mean of 1–3 runs,
+  all on a quiet host unless noted.
+
+| inputs | writer | read offset | 2.6.0 auto | 2.7 auto | 2.7 auto, copied (`DIRECT=0`) | 2.7 off |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 | agent, whole | 1 | 16.2 / 18.6, 31 % copies | 16.4 / 18.4, 27 % copies | 16.6 / 18.8 | **11.7 / 14.2** |
+| 16 | agent, whole | 2 | 10.6 / 11.8 | **9.1 / 11.4** | 10.6 / 12.0 | 11.5 / 14.3 |
+| 16 | agent, slices | 1 | 9.6 / 13.2, age 2.66, 62 % repeats | **9.1 / 14.1**, age 1.65, 85 % copies | 10.5 / 14.4 (one run 43.7, see below) | 11.7 / 14.6 |
+| 16 | agent, slices | 2 | 9.4 / 12.7 | **7.6 / 11.3** | 9.9 / 14.4 | 11.5 / 15.0 |
+| 16 | native, slices | 1 | 10.2 / 14.2, 85 % held, age 4.6 | **5.8 / 8.6**, 100 % native, age 1.95 | 7.5 / 10.7 | 14.9 / 18.1 |
+| 16 | native, slices | 2 | 7.4 / 10.6 | **5.6 / 8.9** | 7.3 / 10.4 | 15.0 / 18.6 |
+| 16 | native, whole | 1 | 14.2 / 18.8 (busy host) | **6.3 / 9.2** | 9.8 / 13.3 | 15.2 / 18.8 |
+| 8 | agent, whole | 1 | 8.9 / 10.4 | 9.2 / 10.2 | | **7.1** / 28.7 |
+| 8 | agent, slices | 1 | 5.9 / 8.4, age 3.11 | **5.1 / 7.4**, age 1.74 | | 7.1 / 41.7 |
+| 8 | native, slices | 1 | 7.4 / 11.3, 91 % held | **4.9 / 7.1** | | 8.0 / 10.4 |
+| 1 | agent, slices | 1 | 3.2 / 5.7, 70 % held, age 3.35 | 2.9 / 5.3, age 1.71 | | 3.0 / 9.3 |
+| 1 | native, slices | 1 | 3.4 / 6.6, 98 % held, age 5.0 | 3.1 / 6.4, age 1.99 | | 2.9 / 5.7 |
+
+- **Held frames** are gone. With slices at offset 1, 2.7 draws the grain one
+  or two back (mean age 1.6–2.0). Repeats remain at 1–20 %: a frame whose
+  grain was complete just in time, followed by one whose next grain wasn't.
+  2.6 held 60–98 % of the frames and showed grains 2.5–5 frames old. `off`
+  at offset 1 improves the same way (1 input: 83 % held, age 4.0 → 10 %,
+  age 1.85).
+- **Native copies**: every frame comes from the copy (100 %, no fallbacks)
+  without waiting. With 16 inputs, PGM is done at 5.6–6.3 ms p50, against
+  15 ms when the same flows are uploaded (the writers' uploads and the
+  mixer's share the x8 link).
+- **Drawing from the slot** instead of copying it first saves 1.5–2 ms a
+  frame with 16 inputs. The GPU's uploads are done at ~0 ms instead of
+  1.8–2 ms after the frame's start, and the CPU no longer waits before it
+  submits the drawings. No frame was redrawn (a slot overwritten while it
+  was drawn from) in any run.
+- **Agent copies at offset 1 with whole-grain writers** are still worse than
+  `off` with 8–16 inputs (16 inputs: 16.4 vs 11.7 ms). With 16 inputs, an
+  agent's copy of a grain committed whole at `t(N)` arrives 5–10 ms late.
+  73 % of the copies aren't there, so the mixer uploads those inputs itself
+  while the agent uploads all 16 over the same link. Not waiting only removes
+  the 1 ms wait (2.6: 16.2 ms).
+- With 16 slice-committing writers, the agent's upload follows the last
+  slice within ~0.6 ms: 85 % of the copies are there, and auto beats off.
+  Both uploads still share the link, though. In 1 run of 3 (2.7 with
+  `DIRECT=0`) the frame collapsed: agent tail 49 / 161 ms, PGM 43.7 ms,
+  17 % copies, as 2.6 did in the analysis runs.
+- For agent-filled inputs at offset 1, use offset 2, native writers, or
+  `off`.
