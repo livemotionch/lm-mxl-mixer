@@ -371,6 +371,7 @@ fn main() {
             g.enable_flows(
                 lm_mxl_mixer::config::GpuFlowsHost::Always,
                 lm_mxl_mixer::gpu::Waits::all(5_000_000),
+                lm_mxl_mixer::config::AgentDrop::Never,
             )
             .expect("libmxl-gpu");
             let c = copies::Copies::new(g.device_uuid(), &f);
