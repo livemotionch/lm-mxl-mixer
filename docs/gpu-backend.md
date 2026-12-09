@@ -601,6 +601,25 @@ for each input that is read:
    uploaded from host memory for that frame exactly as before (its staging
    copy is made only then; imported host grains need none).
 
+**An agent's copy no longer asked for (2.7, `MIXER_GPU_FLOWS_AGENT_DROP`).**
+At a read offset of 0 or 1 an agent's copy is never waited for, and with
+many inputs committed whole at `t(N)` it is mostly not there yet: the agent
+uploads every input over the PCIe link while the mixer uploads most of them
+again (§ measurements below). So an input whose copy is an agent's judges it
+(`auto`: from its second second on, per 50 grains read; dropped below 50 %
+there in time; a percentage sets the threshold; `always` drops it at once;
+`never` keeps it). A dropped input's reader goes between frames (the GPU
+idle), and with it the demand: the agent stops filling the copy and frees it
+after its grace time (1 s). The input reads host grains
+(`gpu_copy_kind` `agent-dropped`, `counters.gpu_copy_dropped`; not
+fallbacks) and every 100 frames probes `D/.mxl-gpu/F/g-<uuid8>/native`
+(`flock(LOCK_EX|LOCK_NB)` on an `O_RDONLY` fd, dropped at once; no reader,
+no demand): once the flow's writer holds it, a reader is made again and the
+copy, now native, is used. An agent's copy is not tried again otherwise
+(until the input is not read for 250 frames). Native copies and read offsets
+of 2 and more are never dropped; libmxl-gpu before 0.3 counts every copy as
+an agent's, so all of them can be dropped there.
+
 An input not read for 250 frames drops its reader (its demand: the agent
 stops uploading it). Readers and writers are released on another thread
 (releasing joins the library's thread).
@@ -630,12 +649,14 @@ on the GPU), so only the preview needs them.
 `counters.gpu_copy_native` (of those, from a native copy),
 `counters.gpu_copy_fallback` (wanted but from host memory),
 `counters.gpu_copy_unwaited` (of those, an agent's copy not there and not
-waited for), `from` (`gpu-copy` or `host`, the last frame) and
-`gpu_copy_kind` (`native` or `agent`); per output `gpu_copy` and
+waited for), `counters.gpu_copy_dropped` (from host memory, the agent's copy
+dropped), `from` (`gpu-copy` or `host`, the last frame) and
+`gpu_copy_kind` (`native`, `agent` or `agent-dropped`); per output `gpu_copy` and
 `host_skipped`; metrics `lm_mixer_input_frames_gpu_copy_total`,
 `lm_mixer_input_frames_gpu_copy_native_total`,
 `lm_mixer_input_frames_gpu_copy_fallback_total`,
 `lm_mixer_input_frames_gpu_copy_unwaited_total`,
+`lm_mixer_input_frames_gpu_copy_dropped_total`,
 `lm_mixer_output_gpu_copy_frames_total`, `lm_mixer_output_host_skipped_total`,
 `lm_mixer_gpu_flows`, `lm_mixer_gpu_redrawn_total`. For every GPU frame (with
 or without copies): `lm_mixer_gpu_frames_total`,
@@ -774,5 +795,35 @@ it when the head is partial), if that grain is newer than the last one drawn
   Both uploads still share the link, though. In 1 run of 3 (2.7 with
   `DIRECT=0`) the frame collapsed: agent tail 49 / 161 ms, PGM 43.7 ms,
   17 % copies, as 2.6 did in the analysis runs.
-- For agent-filled inputs at offset 1, use offset 2, native writers, or
-  `off`.
+- Hence `MIXER_GPU_FLOWS_AGENT_DROP` (below).
+
+**Agents' copies dropped at offset 1** (results `p3`/`p4-2026-12-09.jsonl`,
+same setup, read offset 1, 2 interleaved runs each, quiet host; p3 with an
+80 % threshold, p4 with 50 %, the default). PGM p50 / p99 ms, frames from the
+copy / dropped:
+
+| inputs | writer | `auto` (50 %) | 80 % | `always` | `never` (2.7.0 before) | off |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 | agent, whole | 11.8 / 14.4, 0 / 100 % | 12.1 / 14.7, 0 / 100 % | 12.0 / 14.7 | 16.3–16.8 / 18.4–19.4, 20–28 % / 0 | **11.3–11.6** / 13.7–13.8 |
+| 8 | agent, whole | 7.6 / 9.1, 6 / 94 % | 7.7 / 9.5, 0 / 100 % | 7.6 / 26.3 | 9.1–9.3 / 10.4, 28–33 % / 0 | **7.3** / 33.5–41.5 |
+| 16 | agent, slices | 8.8 / 11.9, 70 / 22 % | 11.2 / 13.6, 19 / 81 % | 11.9 / 14.6 | **8.5–8.7** / 12.3–12.4, 81–82 % / 0 | 11.2–11.4 / 13.5–13.8 |
+| 16 | native, slices | **5.5–5.7** / 8.5–8.7, 100 % / 0 | | 5.5 / 8.4, 0 dropped | 5.5–5.8 / 8.5–8.9 | 15.0 / 18.4–18.5 |
+
+- Whole-frame writers: an agent's copy is there for 20–33 % of the grains;
+  every input drops it within ~2 s, the agent stops uploading (no tail
+  lines), and auto is within 0.3–0.5 ms of off (16: 11.8 vs 11.3; 8: 7.3–7.9
+  vs 7.3) instead of 3.7–5.5 ms behind. The rest is most likely the outputs'
+  own GPU copies, which auto publishes and off doesn't. auto's p99 (9.1) is
+  better than off's (41.5, 2–4 missed frames per run: seen with 8 inputs and
+  off in every series, not investigated).
+- Slice-committing writers: their copies are there for ~82 % of the grains,
+  close to 80 %: that threshold dropped most of them (81 %) and lost the
+  copies' gain (11.2 vs 8.5 ms). At 50 % about a fifth are still dropped (a
+  first window with many misses), at no measurable cost (8.8 vs 8.5–8.7).
+- Native copies are never dropped, `always` included.
+- A dropped input whose writer turns native (`reacquire.sh`: host-writer
+  replaced by one with `--gpu-upload` on the same flow, `always`): within the
+  next probe the copy is asked for again and every frame drawn from it
+  (`native`, 0 fallbacks afterwards).
+- An agent's copy, once dropped, is not tried again while the input is read,
+  even if the link gets quieter (fewer inputs). Read offset 2 keeps them.

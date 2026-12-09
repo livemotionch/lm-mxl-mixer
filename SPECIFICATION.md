@@ -551,7 +551,13 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   again with those inputs from host memory (`engine.gpu.redrawn`);
   otherwise (no copy yet, not there in time or not waited for, its filler
   gone, a new filler: imported again) that input is uploaded from host
-  memory for that frame, as without copies. An input not
+  memory for that frame, as without copies. At read offset 0 or 1 an input
+  whose copy is an agent's stops asking for it (`MIXER_GPU_FLOWS_AGENT_DROP`:
+  `auto`, below 50 % of its grains there in time over a second; a
+  percentage; `always`; `never`): its reader and demand go, it reads host
+  grains (`gpu_copy_kind` `agent-dropped`, `counters.gpu_copy_dropped`, not
+  counted as fallbacks) and probes every 2 s whether its flow's writer holds
+  `native` (protocol §1), asking for the copy again once it does. An input not
   read for 250 frames drops its demand. A held grain of a reader that went
   away (re-created or re-routed flow) is always uploaded. *Outputs*: each
   video output is also the native writer of its flow's GPU copy (8 slots,
@@ -565,13 +571,15 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   valid grains after one invalid one). Reported: `engine.gpu_flows` (`on`
   or why not) in `/state`, per input `counters.gpu_copy`,
   `counters.gpu_copy_native`, `counters.gpu_copy_fallback`,
-  `counters.gpu_copy_unwaited`, `from` (`gpu-copy` or `host`) and
-  `gpu_copy_kind` (`native` or `agent`), per
+  `counters.gpu_copy_unwaited`, `counters.gpu_copy_dropped`, `from`
+  (`gpu-copy` or `host`) and `gpu_copy_kind` (`native`, `agent` or
+  `agent-dropped`), per
   output `gpu_copy` and `host_skipped`; metrics
   `lm_mixer_input_frames_gpu_copy_total`,
   `lm_mixer_input_frames_gpu_copy_native_total`,
   `lm_mixer_input_frames_gpu_copy_fallback_total`,
   `lm_mixer_input_frames_gpu_copy_unwaited_total`,
+  `lm_mixer_input_frames_gpu_copy_dropped_total`,
   `lm_mixer_output_gpu_copy_frames_total`, `lm_mixer_gpu_redrawn_total`,
   `lm_mixer_output_host_skipped_total`, `lm_mixer_gpu_flows`, and for any
   GPU frame `lm_mixer_gpu_frames_total`,

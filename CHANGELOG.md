@@ -28,11 +28,27 @@ Earlier versions (up to 2.0.0) are described in their commit messages.
   frame is drawn again with those inputs from host memory
   (`engine.gpu.redrawn`, `lm_mixer_gpu_redrawn_total`).
   `MIXER_GPU_FLOWS_DIRECT=0` copies first, as 2.6 did (comparisons).
+- **Agents' copies dropped at read offset ≤ 1** (`MIXER_GPU_FLOWS_AGENT_DROP`,
+  default `auto`): an input whose copy is an agent's and was there for fewer
+  than 50 % of its grains over a second (after its first) stops asking for
+  it: its reader and demand go (the agent stops uploading it, which frees
+  the PCIe link for the mixer's own uploads), it reads host grains, and every
+  2 s it probes whether its flow's writer holds `native` (protocol §1), asking
+  for the copy again once it does. A percentage sets another threshold;
+  `always` drops an agent's copy at once, `never` keeps it. Native copies and
+  read offsets of 2 and more are never dropped. Reported: `gpu_copy_kind`
+  `agent-dropped`, `counters.gpu_copy_dropped` (not counted as fallbacks),
+  `lm_mixer_input_frames_gpu_copy_dropped_total`; `/config`
+  `gpu_flows_agent_drop`. lm-ob1-io1, read offset 1, PGM p50: 16 whole-frame
+  agent inputs 16.3–16.8 → 11.8 ms (off: 11.3), 8 inputs 9.1–9.3 → 7.6 (off
+  7.3); 16 slice-committing ones unchanged (8.8, off 11.2: their copies are
+  there for ~82 %, an 80 % threshold dropped most of them); 16 native
+  unchanged (5.7, off 15.0).
 - lm-ob1-io1, 1080p50, 7 outputs, PGM done after `t(N)` p50: 16 native
   copies 10.2 → 5.8 ms at offset 1 (uploaded: 14.9), 7.4 → 5.6 at offset 2;
   16 agent copies at offset 2 10.6 → 9.1 (whole grains), 9.4 → 7.6 (slices).
-  Agent copies of 8–16 whole-grain writers at offset 1 are still slower than
-  `off` (16.4 vs 11.7 ms): docs/gpu-backend.md §13.
+  Agent copies of 8–16 whole-grain writers at offset 1 were slower than
+  `off` (16.4 vs 11.7 ms) until they were dropped (above): docs/gpu-backend.md §13.
 - Reported per input: `counters.gpu_copy_native`, `counters.gpu_copy_unwaited`,
   `gpu_copy_kind` (`native` or `agent`); metrics
   `lm_mixer_input_frames_gpu_copy_native_total`,

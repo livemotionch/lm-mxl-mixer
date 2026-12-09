@@ -163,7 +163,7 @@ pub enum AgentDrop {
 impl AgentDrop {
     pub fn parse(v: Option<&str>) -> Result<AgentDrop, String> {
         match v {
-            None | Some("auto") => Ok(AgentDrop::Below(80)),
+            None | Some("auto") => Ok(AgentDrop::Below(50)),
             Some("never") => Ok(AgentDrop::Never),
             Some("always") => Ok(AgentDrop::Always),
             Some(v) => match v.trim_end_matches('%').parse::<u32>() {

@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn agents_copies_dropped_by_offset() {
-        assert_eq!(AgentDrop::parse(None), Ok(AgentDrop::Below(80)));
+        assert_eq!(AgentDrop::parse(None), Ok(AgentDrop::Below(50)));
         assert_eq!(AgentDrop::parse(Some("always")), Ok(AgentDrop::Always));
         assert_eq!(AgentDrop::parse(Some("never")), Ok(AgentDrop::Never));
         assert_eq!(AgentDrop::parse(Some("50%")), Ok(AgentDrop::Below(50)));
