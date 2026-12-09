@@ -17,7 +17,7 @@ RUN VCPKG_ROOT=/opt/vcpkg MXL_BUILD_DIR=/tmp/mxl /usr/local/bin/build-mxl.sh /op
 # libmxl-gpu: no link dependencies (libmxl and libcuda are loaded at run time).
 FROM mxl AS mxlgpu
 # A tag or a commit.
-ARG MXL_GPU_REF=ac24f3c2c8a053218651e4e6243c6d96b444b67e
+ARG MXL_GPU_REF=v0.3.0
 RUN git init -q /tmp/mxl-gpu && cd /tmp/mxl-gpu \
     && git fetch -q --depth 1 https://github.com/livemotionch/mxl-gpu "${MXL_GPU_REF}" && git checkout -q FETCH_HEAD \
     && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMXL_GPU_BUILD_AGENT=OFF -DMXL_GPU_BUILD_TESTS=OFF \

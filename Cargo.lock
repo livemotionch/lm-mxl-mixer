@@ -1141,7 +1141,7 @@ dependencies = [
 [[package]]
 name = "mxl-gpu"
 version = "0.3.0"
-source = "git+https://github.com/livemotionch/mxl-gpu?rev=ac24f3c2c8a053218651e4e6243c6d96b444b67e#ac24f3c2c8a053218651e4e6243c6d96b444b67e"
+source = "git+https://github.com/livemotionch/mxl-gpu?tag=v0.3.0#ac24f3c2c8a053218651e4e6243c6d96b444b67e"
 dependencies = [
  "libloading",
 ]
