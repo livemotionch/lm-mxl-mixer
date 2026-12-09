@@ -8,13 +8,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::engine::scenes::{LayerConfig, SceneConfig};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Query};
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::extract::{DefaultBodyLimit, Query};
 use axum::routing::{get, patch, post, put};
-use crate::engine::scenes::{LayerConfig, SceneConfig};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -51,7 +51,10 @@ impl IntoResponse for ApiError {
 
 impl From<CommandError> for ApiError {
     fn from(e: CommandError) -> Self {
-        ApiError(StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), e.message)
+        ApiError(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+            e.message,
+        )
     }
 }
 
@@ -163,7 +166,11 @@ fn command(app: &App, f: impl FnOnce(&mut Control) -> Result<(), CommandError>) 
 
 /// Keyer ids: `me-<n>-key-<k>`, `me-<n>-dsk-<k>`, `dsk-<k>` (ME 1).
 fn parse_keyer(id: &str) -> Result<(usize, usize, bool), ApiError> {
-    let fail = || bad(format!("keyer {id:?}: expected me-<n>-key-<k>, me-<n>-dsk-<k> or dsk-<k>"));
+    let fail = || {
+        bad(format!(
+            "keyer {id:?}: expected me-<n>-key-<k>, me-<n>-dsk-<k> or dsk-<k>"
+        ))
+    };
     let (me, rest) = match id.strip_prefix("me-") {
         Some(r) => {
             let (m, rest) = r.split_once('-').ok_or_else(fail)?;
@@ -224,29 +231,53 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/keyers/{id}/auto", post(keyer_auto))
         .route("/api/v1/keyers/{id}/cut", post(keyer_cut))
         .route("/api/v1/layouts", get(layouts).post(layout_create))
-        .route("/api/v1/layouts/{id}", get(layout_get).put(layout_put).patch(layout_patch).delete(layout_delete))
+        .route(
+            "/api/v1/layouts/{id}",
+            get(layout_get)
+                .put(layout_put)
+                .patch(layout_patch)
+                .delete(layout_delete),
+        )
         .route("/api/v1/scenes", get(scenes).post(scene_add))
-        .route("/api/v1/scenes/{id}", get(scene_get).patch(scene_patch).delete(scene_delete))
-        .route("/api/v1/scenes/{id}/layers", put(scene_layers).post(scene_layer_add))
-        .route("/api/v1/scenes/{id}/layers/{layer}", patch(scene_layer_patch).delete(scene_layer_delete))
+        .route(
+            "/api/v1/scenes/{id}",
+            get(scene_get).patch(scene_patch).delete(scene_delete),
+        )
+        .route(
+            "/api/v1/scenes/{id}/layers",
+            put(scene_layers).post(scene_layer_add),
+        )
+        .route(
+            "/api/v1/scenes/{id}/layers/{layer}",
+            patch(scene_layer_patch).delete(scene_layer_delete),
+        )
         .route("/api/v1/scenes/{id}/layout", post(scene_layout))
         .route("/api/v1/scenes/{id}/slots/{n}", put(scene_slot))
         .route("/api/v1/media", get(media))
         .route(
             "/api/v1/media/stills/{n}",
-            put(still_upload).patch(still_patch).delete(still_delete).layer(DefaultBodyLimit::max(crate::media::MAX_UPLOAD)),
+            put(still_upload)
+                .patch(still_patch)
+                .delete(still_delete)
+                .layer(DefaultBodyLimit::max(crate::media::MAX_UPLOAD)),
         )
         .route("/api/v1/media/stills/{n}/thumb", get(still_thumb))
         .route("/api/v1/media/players/{id}", patch(player_patch))
         .route(
             "/api/v1/media/clips/{n}",
-            put(clip_upload).patch(clip_patch).delete(clip_delete).layer(DefaultBodyLimit::max(crate::clips::MAX_UPLOAD)),
+            put(clip_upload)
+                .patch(clip_patch)
+                .delete(clip_delete)
+                .layer(DefaultBodyLimit::max(crate::clips::MAX_UPLOAD)),
         )
         .route("/api/v1/media/clips/{n}/thumb", get(clip_thumb))
         .route("/api/v1/media/clips/{n}/strip", get(clip_strip))
         .route("/api/v1/tally", get(tally))
         .route("/api/v1/tally/receivers", put(tally_receivers))
-        .route("/api/v1/topology", get(topology).put(topology_put).patch(topology_put))
+        .route(
+            "/api/v1/topology",
+            get(topology).put(topology_put).patch(topology_put),
+        )
         .route("/api/v1/config", get(config))
         .route("/api/v1/config/export", get(export))
         .route("/api/v1/config/import", post(import))
@@ -264,7 +295,12 @@ async fn readyz(State(app): State<App>) -> impl IntoResponse {
 }
 
 async fn health(State(app): State<App>) -> Json<Value> {
-    let st = app.shared.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let st = app
+        .shared
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     Json(json!({
         "status": if st.running { "ok" } else { "starting" },
         "version": VERSION,
@@ -287,7 +323,12 @@ async fn health(State(app): State<App>) -> Json<Value> {
 
 async fn state(State(app): State<App>) -> Json<Value> {
     let mut v = app.shared.control().snapshot();
-    let st = app.shared.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let st = app
+        .shared
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     v["engine"] = json!({
         "format": st.format, "frames": st.frames, "missed": st.missed, "late": st.late,
         "frame_ms_last": st.frame.last_ms,
@@ -308,15 +349,30 @@ async fn state(State(app): State<App>) -> Json<Value> {
 }
 
 async fn engine(State(app): State<App>) -> Json<Value> {
-    Json(serde_json::to_value(&*app.shared.stats.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or_default())
+    Json(
+        serde_json::to_value(&*app.shared.stats.lock().unwrap_or_else(|e| e.into_inner()))
+            .unwrap_or_default(),
+    )
 }
 
 async fn inputs(State(app): State<App>) -> Json<Value> {
-    Json(json!(app.shared.stats.lock().unwrap_or_else(|e| e.into_inner()).inputs))
+    Json(json!(
+        app.shared
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inputs
+    ))
 }
 
 async fn outputs(State(app): State<App>) -> Json<Value> {
-    Json(json!(app.shared.stats.lock().unwrap_or_else(|e| e.into_inner()).outputs))
+    Json(json!(
+        app.shared
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outputs
+    ))
 }
 
 fn preview_json(app: &App) -> Value {
@@ -364,13 +420,21 @@ async fn push(app: App, mut socket: WebSocket) {
         last = rev;
         sent = Instant::now();
         let Json(v) = state(State(app.clone())).await;
-        if socket.send(Message::Text(v.to_string().into())).await.is_err() {
+        if socket
+            .send(Message::Text(v.to_string().into()))
+            .await
+            .is_err()
+        {
             return;
         }
     }
 }
 
-async fn label(State(app): State<App>, Path(id): Path<String>, Json(b): Json<LabelBody>) -> ApiResult {
+async fn label(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(b): Json<LabelBody>,
+) -> ApiResult {
     command(&app, |c| {
         if b.label.is_none() && b.alpha.is_none() {
             return Err(CommandError::bad("nothing to change: label or alpha"));
@@ -404,9 +468,17 @@ async fn take(State(app): State<App>, Json(b): Json<TakeBody>) -> ApiResult {
     command(&app, |c| match b.transition.as_deref() {
         None | Some("cut") => c.program(me, b.source.as_deref()),
         Some(kind) => {
-            let kind: crate::vision::transition::TransitionKind = serde_json::from_value(json!(kind))
-                .map_err(|_| CommandError::bad(format!("transition {kind:?}: cut, mix, dip, wipe, push or slide")))?;
-            let mut t = c.settings.get(me.saturating_sub(1)).map(|s| s.transition.clone()).unwrap_or_default();
+            let kind: crate::vision::transition::TransitionKind =
+                serde_json::from_value(json!(kind)).map_err(|_| {
+                    CommandError::bad(format!(
+                        "transition {kind:?}: cut, mix, dip, wipe, push or slide"
+                    ))
+                })?;
+            let mut t = c
+                .settings
+                .get(me.saturating_sub(1))
+                .map(|s| s.transition.clone())
+                .unwrap_or_default();
             t.kind = kind;
             if let Some(d) = b.duration_ms {
                 t.duration_ms = d;
@@ -444,7 +516,10 @@ async fn ftb(State(app): State<App>, b: Option<Json<FtbBody>>) -> ApiResult {
 }
 
 /// Merge a partial JSON object into a serialisable value.
-fn merge<T: serde::Serialize + serde::de::DeserializeOwned>(current: &T, patch: Value) -> Result<T, ApiError> {
+fn merge<T: serde::Serialize + serde::de::DeserializeOwned>(
+    current: &T,
+    patch: Value,
+) -> Result<T, ApiError> {
     let mut v = serde_json::to_value(current).map_err(|e| bad(e.to_string()))?;
     merge_value(&mut v, patch);
     serde_json::from_value(v).map_err(|e| bad(e.to_string()))
@@ -461,7 +536,11 @@ fn merge_value(base: &mut Value, patch: Value) {
     }
 }
 
-async fn transition(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+async fn transition(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(patch): Json<Value>,
+) -> ApiResult {
     let me = parse_me(&id)?;
     let current: TransitionSettings = app
         .shared
@@ -474,7 +553,11 @@ async fn transition(State(app): State<App>, Path(id): Path<String>, Json(patch):
     command(&app, |c| c.set_transition(me, t))
 }
 
-async fn next(State(app): State<App>, Path(id): Path<String>, Json(b): Json<NextBody>) -> ApiResult {
+async fn next(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(b): Json<NextBody>,
+) -> ApiResult {
     let me = parse_me(&id)?;
     command(&app, |c| c.set_ties(me, b.background, b.ties))
 }
@@ -484,7 +567,11 @@ struct RateBody {
     rate_ms: u32,
 }
 
-async fn ftb_rate(State(app): State<App>, Path(id): Path<String>, Json(b): Json<RateBody>) -> ApiResult {
+async fn ftb_rate(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(b): Json<RateBody>,
+) -> ApiResult {
     let me = parse_me(&id)?;
     command(&app, |c| c.set_ftb_rate(me, b.rate_ms))
 }
@@ -493,20 +580,34 @@ async fn keyers(State(app): State<App>) -> Json<Value> {
     let v = app.shared.control().snapshot();
     let mut list = Vec::new();
     for me in v["mes"].as_array().into_iter().flatten() {
-        for k in me["keyers"].as_array().into_iter().flatten().chain(me["dsks"].as_array().into_iter().flatten()) {
+        for k in me["keyers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(me["dsks"].as_array().into_iter().flatten())
+        {
             list.push(k.clone());
         }
     }
     Json(json!(list))
 }
 
-async fn keyer_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+async fn keyer_patch(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(patch): Json<Value>,
+) -> ApiResult {
     let (me, k, dsk) = keyer_at(&app, &id)?;
     let current = {
         let c = app.shared.control();
-        let s = c.settings.get(me.saturating_sub(1)).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no ME {me}")))?;
+        let s = c
+            .settings
+            .get(me.saturating_sub(1))
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no ME {me}")))?;
         let list = if dsk { &s.dsks } else { &s.keyers };
-        list.get(k).cloned().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no keyer {id}")))?
+        list.get(k)
+            .cloned()
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no keyer {id}")))?
     };
     // `enabled` (FlowXer) puts the keyer on air or off.
     let onair = patch.get("enabled").and_then(|v| v.as_bool());
@@ -524,13 +625,21 @@ async fn keyer_patch(State(app): State<App>, Path(id): Path<String>, Json(patch)
     })
 }
 
-async fn keyer_auto(State(app): State<App>, Path(id): Path<String>, b: Option<Json<OnAir>>) -> ApiResult {
+async fn keyer_auto(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    b: Option<Json<OnAir>>,
+) -> ApiResult {
     let (me, k, dsk) = keyer_at(&app, &id)?;
     let on = b.and_then(|b| b.0.on);
     command(&app, |c| c.key_onair(me, k, dsk, on, false))
 }
 
-async fn keyer_cut(State(app): State<App>, Path(id): Path<String>, b: Option<Json<OnAir>>) -> ApiResult {
+async fn keyer_cut(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    b: Option<Json<OnAir>>,
+) -> ApiResult {
     let (me, k, dsk) = keyer_at(&app, &id)?;
     let on = b.and_then(|b| b.0.on);
     command(&app, |c| c.key_onair(me, k, dsk, on, true))
@@ -538,7 +647,11 @@ async fn keyer_cut(State(app): State<App>, Path(id): Path<String>, b: Option<Jso
 
 /// `jump: true` in a patch: no fades or moves (a drag), not over the rate.
 fn take_jump(patch: &mut Value) -> bool {
-    patch.as_object_mut().and_then(|o| o.remove("jump")).and_then(|v| v.as_bool()).unwrap_or(false)
+    patch
+        .as_object_mut()
+        .and_then(|o| o.remove("jump"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 #[derive(Deserialize)]
@@ -551,7 +664,11 @@ struct Load {
 
 /// Load a layout onto a scene: the layers of the same slot (or fixed
 /// source) move there, the others fade in or out; the slots stay.
-async fn scene_layout(State(app): State<App>, Path(id): Path<String>, Json(r): Json<Load>) -> ApiResult {
+async fn scene_layout(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(r): Json<Load>,
+) -> ApiResult {
     let mut c = app.shared.control();
     let j = c.scene_index(&id)?;
     c.load_layout(j, &r.layout, !r.jump)?;
@@ -564,7 +681,11 @@ struct Slot {
 }
 
 /// What slot `n` (1-based) of a scene shows; a cut.
-async fn scene_slot(State(app): State<App>, Path((id, n)): Path<(String, usize)>, Json(b): Json<Slot>) -> ApiResult {
+async fn scene_slot(
+    State(app): State<App>,
+    Path((id, n)): Path<(String, usize)>,
+    Json(b): Json<Slot>,
+) -> ApiResult {
     let mut c = app.shared.control();
     let j = c.scene_index(&id)?;
     c.set_slot(j, n, b.source)?;
@@ -604,7 +725,10 @@ async fn layout_create(State(app): State<App>, Json(b): Json<LayoutBody>) -> Api
     let mut c = app.shared.control();
     let id = b.id.clone().unwrap_or_else(|| c.new_layout_id());
     if c.layout(&id).is_ok() {
-        return Err(ApiError(StatusCode::CONFLICT, format!("layout {id:?} exists")));
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("layout {id:?} exists"),
+        ));
     }
     match &b.from {
         Some(from) => {
@@ -629,7 +753,11 @@ async fn layout_create(State(app): State<App>, Json(b): Json<LayoutBody>) -> Api
 /// Change a layout: `name`, `background`, `layers` (the whole list), or
 /// `from` a scene (its layers now; it is in the layout then). The scenes
 /// in it do not change.
-async fn layout_patch(State(app): State<App>, Path(id): Path<String>, Json(b): Json<LayoutBody>) -> ApiResult {
+async fn layout_patch(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(b): Json<LayoutBody>,
+) -> ApiResult {
     command(&app, |c| {
         let mut l = c.layout(&id)?.clone();
         if let Some(from) = &b.from {
@@ -650,7 +778,11 @@ async fn layout_patch(State(app): State<App>, Path(id): Path<String>, Json(b): J
 }
 
 /// Replace a layout (or add it with this id).
-async fn layout_put(State(app): State<App>, Path(id): Path<String>, Json(mut l): Json<Layout>) -> ApiResult {
+async fn layout_put(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(mut l): Json<Layout>,
+) -> ApiResult {
     l.id = id;
     command(&app, |c| c.set_layout(l))
 }
@@ -695,13 +827,19 @@ async fn still_upload(
     let _one = UPLOADS.lock().await;
     let still = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&store.dir).map_err(|e| format!("{}: {e}", store.dir.display()))?;
-        std::fs::write(store.upload_path(slot), &body).map_err(|e| format!("{}: {e}", store.upload_path(slot).display()))?;
+        std::fs::write(store.upload_path(slot), &body)
+            .map_err(|e| format!("{}: {e}", store.upload_path(slot).display()))?;
         store.import(slot, &name)
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    tracing::info!("media: still {n} {:?} ({}×{})", still.info.name, still.info.width, still.info.height);
+    tracing::info!(
+        "media: still {n} {:?} ({}×{})",
+        still.info.name,
+        still.info.width,
+        still.info.height
+    );
     command(&app, |c| {
         c.set_still(slot, Some(Arc::new(still)));
         Ok(())
@@ -714,13 +852,19 @@ struct StillPatch {
 }
 
 /// Rename a still.
-async fn still_patch(State(app): State<App>, Path(n): Path<usize>, Json(b): Json<StillPatch>) -> ApiResult {
+async fn still_patch(
+    State(app): State<App>,
+    Path(n): Path<usize>,
+    Json(b): Json<StillPatch>,
+) -> ApiResult {
     let (slot, info) = {
         let mut c = app.shared.control();
         let slot = c.still_index(n)?;
         (slot, c.rename_still(slot, &b.name)?)
     };
-    media_store(&app).save_info(slot, &info).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    media_store(&app)
+        .save_info(slot, &info)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(me_json(&app))
 }
 
@@ -740,10 +884,15 @@ async fn still_delete(State(app): State<App>, Path(n): Path<usize>) -> ApiResult
 async fn still_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Response, ApiError> {
     let c = app.shared.control();
     let slot = c.still_index(n)?;
-    let still = c.stills[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("still {n} is empty")))?;
+    let still = c.stills[slot]
+        .clone()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("still {n} is empty")))?;
     drop(c);
     Ok((
-        [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")],
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
         still.thumb.to_vec(),
     )
         .into_response())
@@ -752,21 +901,33 @@ async fn still_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Res
 /// Upload a clip into slot `n` (1-based): the request body is the video
 /// (streamed to disk), `?name=` its name. Decoding takes a while (a few
 /// seconds per second of 1080p); a stinger on that slot takes the new clip.
-async fn clip_upload(State(app): State<App>, Path(n): Path<usize>, Query(q): Query<UploadQuery>, body: axum::body::Body) -> ApiResult {
+async fn clip_upload(
+    State(app): State<App>,
+    Path(n): Path<usize>,
+    Query(q): Query<UploadQuery>,
+    body: axum::body::Body,
+) -> ApiResult {
     use http_body_util::BodyExt;
     use tokio::io::AsyncWriteExt;
     let slot = app.shared.control().clip_index(n)?;
     let fps = match q.fps.as_deref().filter(|s| !s.trim().is_empty()) {
         None => None,
-        Some(s) => Some(crate::sequence::parse_fps(s).ok_or_else(|| bad(format!("fps {s:?}: expected 25, 29.97 or 30000/1001")))?),
+        Some(s) => Some(
+            crate::sequence::parse_fps(s)
+                .ok_or_else(|| bad(format!("fps {s:?}: expected 25, 29.97 or 30000/1001")))?,
+        ),
     };
     let store = media_store(&app);
     let name = q.name.unwrap_or_else(|| format!("Clip {n}"));
     let _one = UPLOADS.lock().await;
     let path = store.clip_upload_path(slot);
     let internal = |e: String| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e);
-    tokio::fs::create_dir_all(&store.dir).await.map_err(|e| internal(e.to_string()))?;
-    let mut file = tokio::fs::File::create(&path).await.map_err(|e| internal(format!("{}: {e}", path.display())))?;
+    tokio::fs::create_dir_all(&store.dir)
+        .await
+        .map_err(|e| internal(e.to_string()))?;
+    let mut file = tokio::fs::File::create(&path)
+        .await
+        .map_err(|e| internal(format!("{}: {e}", path.display())))?;
     let mut body = body;
     let mut size = 0usize;
     while let Some(frame) = body.frame().await {
@@ -776,7 +937,9 @@ async fn clip_upload(State(app): State<App>, Path(n): Path<usize>, Query(q): Que
         })?;
         if let Ok(data) = frame.into_data() {
             size += data.len();
-            file.write_all(&data).await.map_err(|e| internal(e.to_string()))?;
+            file.write_all(&data)
+                .await
+                .map_err(|e| internal(e.to_string()))?;
         }
     }
     file.flush().await.map_err(|e| internal(e.to_string()))?;
@@ -789,7 +952,12 @@ async fn clip_upload(State(app): State<App>, Path(n): Path<usize>, Query(q): Que
         .await
         .map_err(|e| internal(e.to_string()))?
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    tracing::info!("media: clip {n} {:?} ({} frames, cut at {})", clip.info.name, clip.info.frames, clip.info.cut_frame);
+    tracing::info!(
+        "media: clip {n} {:?} ({} frames, cut at {})",
+        clip.info.name,
+        clip.info.frames,
+        clip.info.cut_frame
+    );
     command(&app, |c| {
         c.set_clip(slot, Some(Arc::new(clip)));
         Ok(())
@@ -804,13 +972,22 @@ struct ClipPatch {
 }
 
 /// Rename a clip, set its cut frame or mix.
-async fn clip_patch(State(app): State<App>, Path(n): Path<usize>, Json(b): Json<ClipPatch>) -> ApiResult {
+async fn clip_patch(
+    State(app): State<App>,
+    Path(n): Path<usize>,
+    Json(b): Json<ClipPatch>,
+) -> ApiResult {
     let (slot, info) = {
         let mut c = app.shared.control();
         let slot = c.clip_index(n)?;
-        (slot, c.edit_clip(slot, b.name.as_deref(), b.cut_frame, b.mix_frames)?)
+        (
+            slot,
+            c.edit_clip(slot, b.name.as_deref(), b.cut_frame, b.mix_frames)?,
+        )
     };
-    media_store(&app).save_clip_info(slot, &info).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    media_store(&app)
+        .save_clip_info(slot, &info)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(me_json(&app))
 }
 
@@ -830,26 +1007,51 @@ async fn clip_delete(State(app): State<App>, Path(n): Path<usize>) -> ApiResult 
 async fn clip_thumb(State(app): State<App>, Path(n): Path<usize>) -> Result<Response, ApiError> {
     let c = app.shared.control();
     let slot = c.clip_index(n)?;
-    let clip = c.clips[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
+    let clip = c.clips[slot]
+        .clone()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
     drop(c);
-    Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")], clip.thumb.to_vec()).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        clip.thumb.to_vec(),
+    )
+        .into_response())
 }
 
 /// A clip's filmstrip: 10 frames side by side, evenly through it (PNG, alpha).
 async fn clip_strip(State(app): State<App>, Path(n): Path<usize>) -> Result<Response, ApiError> {
     let c = app.shared.control();
     let slot = c.clip_index(n)?;
-    let clip = c.clips[slot].clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
+    let clip = c.clips[slot]
+        .clone()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("clip {n} is empty")))?;
     drop(c);
     if clip.strip.is_empty() {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("clip {n} has no filmstrip")));
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("clip {n} has no filmstrip"),
+        ));
     }
-    Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=3600")], clip.strip.to_vec()).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        clip.strip.to_vec(),
+    )
+        .into_response())
 }
 
 /// Set what a media player (`mp-<n>`) shows: `{"still": n}` (1-based) or
 /// `{"still": null}`.
-async fn player_patch(State(app): State<App>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+async fn player_patch(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(patch): Json<Value>,
+) -> ApiResult {
     let (j, current) = {
         let c = app.shared.control();
         let j = c.player_index(&id)?;
@@ -866,7 +1068,8 @@ async fn tally(State(app): State<App>) -> Json<Value> {
         .iter()
         .zip(&c.tally)
         .map(|(s, t)| {
-            let mut v = json!({"id": s.id, "label": s.label, "program": t.program, "preview": t.preview});
+            let mut v =
+                json!({"id": s.id, "label": s.label, "program": t.program, "preview": t.preview});
             // The NMOS resource it is the tally of (as the IS-07 senders' tag).
             if let Some((typ, key)) = crate::tally::resource_of(&s.id) {
                 v["tally_of"] = json!(app.node.resource_id(typ, &key));
@@ -881,7 +1084,10 @@ async fn tally_receivers(State(app): State<App>, Json(b): Json<TallyTargets>) ->
     for t in b.targets {
         let s = match &t {
             Value::String(s) => s.clone(),
-            Value::Object(o) => match (o.get("host").and_then(|v| v.as_str()), o.get("port").and_then(|v| v.as_u64())) {
+            Value::Object(o) => match (
+                o.get("host").and_then(|v| v.as_str()),
+                o.get("port").and_then(|v| v.as_u64()),
+            ) {
                 (Some(h), Some(p)) => format!("{h}:{p}"),
                 _ => return Err(bad("receiver: expected \"host:port\" or {host, port}")),
             },
@@ -911,7 +1117,11 @@ struct ForceQuery {
 
 /// Change the topology: the whole of it (PUT) or some fields (PATCH; `mes`
 /// is a whole list). Receivers, senders and media slots follow at once.
-async fn topology_put(State(app): State<App>, Query(q): Query<ForceQuery>, Json(patch): Json<Value>) -> ApiResult {
+async fn topology_put(
+    State(app): State<App>,
+    Query(q): Query<ForceQuery>,
+    Json(patch): Json<Value>,
+) -> ApiResult {
     let (old, new, warnings) = {
         let mut c = app.shared.control();
         let old = c.topology().clone();
@@ -946,8 +1156,14 @@ async fn scene_get(State(app): State<App>, Path(id): Path<String>) -> ApiResult 
 async fn scene_add(State(app): State<App>, body: Option<Json<Value>>) -> ApiResult {
     let (old, new, j) = {
         let mut c = app.shared.control();
-        let mut v = body.map(|b| b.0).filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
-        let layout = v.as_object_mut().and_then(|o| o.remove("layout")).and_then(|l| l.as_str().map(str::to_string));
+        let mut v = body
+            .map(|b| b.0)
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!({}));
+        let layout = v
+            .as_object_mut()
+            .and_then(|o| o.remove("layout"))
+            .and_then(|l| l.as_str().map(str::to_string));
         if let Some(l) = &layout {
             c.layout(l)?;
         }
@@ -958,7 +1174,10 @@ async fn scene_add(State(app): State<App>, body: Option<Json<Value>>) -> ApiResu
         t.scenes.0.push(n);
         c.set_topology(t, false)?;
         let j = c.topology().scenes.position(n).unwrap_or(0);
-        if let Err(e) = c.set_scene(j, cfg, false).and_then(|_| layout.map_or(Ok(()), |l| c.load_layout(j, &l, false))) {
+        if let Err(e) = c
+            .set_scene(j, cfg, false)
+            .and_then(|_| layout.map_or(Ok(()), |l| c.load_layout(j, &l, false)))
+        {
             // Not made: the topology as it was.
             let _ = c.set_topology(old.clone(), true);
             return Err(e.into());
@@ -971,7 +1190,11 @@ async fn scene_add(State(app): State<App>, body: Option<Json<Value>>) -> ApiResu
 }
 
 /// Take a scene away (409 when it is on air; `?force=true`).
-async fn scene_delete(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ForceQuery>) -> ApiResult {
+async fn scene_delete(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<ForceQuery>,
+) -> ApiResult {
     let (old, new, warnings) = {
         let mut c = app.shared.control();
         let j = c.scene_index(&id)?;
@@ -988,7 +1211,11 @@ async fn scene_delete(State(app): State<App>, Path(id): Path<String>, Query(q): 
 /// Patch a scene: the fields given are merged in; `layers`, when given, is
 /// the whole list (patch one layer with `/layers/{id}`). `jump: true`: no
 /// fades or moves.
-async fn scene_patch(State(app): State<App>, Path(id): Path<String>, Json(mut patch): Json<Value>) -> ApiResult {
+async fn scene_patch(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(mut patch): Json<Value>,
+) -> ApiResult {
     let jump = take_jump(&mut patch);
     let mut c = app.shared.control();
     let j = c.scene_index(&id)?;
@@ -999,7 +1226,11 @@ async fn scene_patch(State(app): State<App>, Path(id): Path<String>, Json(mut pa
 
 /// The whole list of layers, bottom first (a layer keeps its state by its
 /// `id`; one without gets a new one).
-async fn scene_layers(State(app): State<App>, Path(id): Path<String>, Json(layers): Json<Vec<Value>>) -> ApiResult {
+async fn scene_layers(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(layers): Json<Vec<Value>>,
+) -> ApiResult {
     let mut c = app.shared.control();
     let j = c.scene_index(&id)?;
     let mut cfg = c.scenes[j].clone();
@@ -1008,7 +1239,12 @@ async fn scene_layers(State(app): State<App>, Path(id): Path<String>, Json(layer
         .map(|v| {
             // A layer given by id keeps what isn't given.
             let id = v.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let base = c.scenes[j].layers.iter().find(|l| id != 0 && l.id == id).cloned().unwrap_or_default();
+            let base = c.scenes[j]
+                .layers
+                .iter()
+                .find(|l| id != 0 && l.id == id)
+                .cloned()
+                .unwrap_or_default();
             merge(&base, v)
         })
         .collect::<Result<_, _>>()?;
@@ -1017,11 +1253,21 @@ async fn scene_layers(State(app): State<App>, Path(id): Path<String>, Json(layer
 }
 
 /// A new layer on top (or at `index`, 0-based from the bottom, in the body).
-async fn scene_layer_add(State(app): State<App>, Path(id): Path<String>, body: Option<Json<Value>>) -> ApiResult {
+async fn scene_layer_add(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> ApiResult {
     let mut c = app.shared.control();
     let j = c.scene_index(&id)?;
-    let mut v = body.map(|b| b.0).filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
-    let at = v.as_object_mut().and_then(|o| o.remove("index")).and_then(|i| i.as_u64());
+    let mut v = body
+        .map(|b| b.0)
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| json!({}));
+    let at = v
+        .as_object_mut()
+        .and_then(|o| o.remove("index"))
+        .and_then(|i| i.as_u64());
     if let Some(o) = v.as_object_mut() {
         o.remove("id");
     }
@@ -1042,7 +1288,11 @@ fn layer_at(c: &Control, j: usize, layer: u32) -> Result<usize, ApiError> {
 }
 
 /// Patch one layer (by its `id`): `{"on": true}` fades it in over its rate.
-async fn scene_layer_patch(State(app): State<App>, Path((id, layer)): Path<(String, u32)>, Json(mut patch): Json<Value>) -> ApiResult {
+async fn scene_layer_patch(
+    State(app): State<App>,
+    Path((id, layer)): Path<(String, u32)>,
+    Json(mut patch): Json<Value>,
+) -> ApiResult {
     let jump = take_jump(&mut patch);
     if let Some(o) = patch.as_object_mut() {
         o.remove("id");
@@ -1056,7 +1306,10 @@ async fn scene_layer_patch(State(app): State<App>, Path((id, layer)): Path<(Stri
     Ok(Json(scene_json(&c, j)))
 }
 
-async fn scene_layer_delete(State(app): State<App>, Path((id, layer)): Path<(String, u32)>) -> ApiResult {
+async fn scene_layer_delete(
+    State(app): State<App>,
+    Path((id, layer)): Path<(String, u32)>,
+) -> ApiResult {
     let mut c = app.shared.control();
     let j = c.scene_index(&id)?;
     let k = layer_at(&c, j, layer)?;
@@ -1076,6 +1329,7 @@ async fn config(State(app): State<App>) -> Json<Value> {
         "audio": c.audio, "threads": c.threads,
         "backend": c.backend, "gpu": c.gpu,
         "gpu_flows": c.gpu_flows, "gpu_flows_host": c.gpu_flows_host, "gpu_flows_wait_us": c.gpu_flows_wait_ns / 1000,
+        "gpu_flows_agent_drop": c.gpu_flows_agent_drop,
         "read_offset_grains": c.read_offset, "hold_max_s": c.hold_max.as_secs_f64(),
         "web_port": c.web_port, "nmos_port": c.nmos_port,
         "output_domain": {"dir": c.output_domain_dir, "id": c.output_domain_id},
@@ -1087,7 +1341,10 @@ async fn export(State(app): State<App>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "application/json"),
-            (header::CONTENT_DISPOSITION, "attachment; filename=\"lm-mxl-mixer-config.json\""),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"lm-mxl-mixer-config.json\"",
+            ),
         ],
         serde_json::to_string_pretty(&saved).unwrap_or_default(),
     )
@@ -1107,7 +1364,11 @@ async fn import(State(app): State<App>, Json(mut v): Json<Value>) -> ApiResult {
     if old != new {
         crate::nmos::sync(&app.node, &app.config, &app.shared, &old, &new);
     }
-    warnings.extend(moved.iter().map(|(o, n)| format!("{o} is input {n} now (every input takes video with a key)")));
+    warnings.extend(
+        moved
+            .iter()
+            .map(|(o, n)| format!("{o} is input {n} now (every input takes video with a key)")),
+    );
     let mut v = me_json(&app).0;
     v["warnings"] = json!(warnings);
     Ok(Json(v))
@@ -1115,22 +1376,44 @@ async fn import(State(app): State<App>, Json(mut v): Json<Value>) -> ApiResult {
 
 async fn metrics(State(app): State<App>) -> Response {
     use std::fmt::Write;
-    let st = app.shared.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let st = app
+        .shared
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut m = String::new();
     let mut counter = |name: &str, help: &str, v: u64| {
         let _ = writeln!(m, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}");
     };
     counter("lm_mixer_frames_total", "Output frames drawn", st.frames);
-    counter("lm_mixer_frames_missed_total", "Output grains not written (the engine was more than a frame late)", st.missed);
-    counter("lm_mixer_frames_late_total", "Frames finished after the next frame's time", st.late);
+    counter(
+        "lm_mixer_frames_missed_total",
+        "Output grains not written (the engine was more than a frame late)",
+        st.missed,
+    );
+    counter(
+        "lm_mixer_frames_late_total",
+        "Frames finished after the next frame's time",
+        st.late,
+    );
     let hist = |m: &mut String, name: &str, labels: &str, h: &crate::engine::Histogram| {
         for (i, b) in BUCKETS_MS.iter().enumerate() {
             let sep = if labels.is_empty() { "" } else { "," };
-            let _ = writeln!(m, "{name}_bucket{{{labels}{sep}le=\"{}\"}} {}", b / 1e3, h.counts[i]);
+            let _ = writeln!(
+                m,
+                "{name}_bucket{{{labels}{sep}le=\"{}\"}} {}",
+                b / 1e3,
+                h.counts[i]
+            );
         }
         let sep = if labels.is_empty() { "" } else { "," };
         let _ = writeln!(m, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {}", h.count);
-        let l = if labels.is_empty() { String::new() } else { format!("{{{labels}}}") };
+        let l = if labels.is_empty() {
+            String::new()
+        } else {
+            format!("{{{labels}}}")
+        };
         let _ = writeln!(m, "{name}_sum{l} {}", h.sum_ms / 1e3);
         let _ = writeln!(m, "{name}_count{l} {}", h.count);
     };
@@ -1138,19 +1421,36 @@ async fn metrics(State(app): State<App>) -> Response {
     hist(&mut m, "lm_mixer_frame_seconds", "", &st.frame);
     let _ = writeln!(m, "# HELP lm_mixer_mix_seconds Time to draw one output frame (mix time per frame)\n# TYPE lm_mixer_mix_seconds histogram");
     for o in &st.outputs {
-        hist(&mut m, "lm_mixer_mix_seconds", &format!("output=\"{}\"", o.key), &o.render);
+        hist(
+            &mut m,
+            "lm_mixer_mix_seconds",
+            &format!("output=\"{}\"", o.key),
+            &o.render,
+        );
     }
     let _ = writeln!(m, "# HELP lm_mixer_output_errors_total Output grains that could not be written\n# TYPE lm_mixer_output_errors_total counter");
     for o in &st.outputs {
-        let _ = writeln!(m, "lm_mixer_output_errors_total{{output=\"{}\"}} {}", o.key, o.errors);
+        let _ = writeln!(
+            m,
+            "lm_mixer_output_errors_total{{output=\"{}\"}} {}",
+            o.key, o.errors
+        );
     }
     let _ = writeln!(m, "# HELP lm_mixer_output_gpu_copy_frames_total Output frames published as the flow's GPU copy (mxl-gpu)\n# TYPE lm_mixer_output_gpu_copy_frames_total counter");
     for o in &st.outputs {
-        let _ = writeln!(m, "lm_mixer_output_gpu_copy_frames_total{{output=\"{}\"}} {}", o.key, o.gpu_copy);
+        let _ = writeln!(
+            m,
+            "lm_mixer_output_gpu_copy_frames_total{{output=\"{}\"}} {}",
+            o.key, o.gpu_copy
+        );
     }
     let _ = writeln!(m, "# HELP lm_mixer_output_host_skipped_total Output host grains committed without payload (flagged invalid; no core reader)\n# TYPE lm_mixer_output_host_skipped_total counter");
     for o in &st.outputs {
-        let _ = writeln!(m, "lm_mixer_output_host_skipped_total{{output=\"{}\"}} {}", o.key, o.host_skipped);
+        let _ = writeln!(
+            m,
+            "lm_mixer_output_host_skipped_total{{output=\"{}\"}} {}",
+            o.key, o.host_skipped
+        );
     }
     let g = &st.gpu;
     let _ = writeln!(
@@ -1165,14 +1465,30 @@ async fn metrics(State(app): State<App>) -> Response {
         g.redrawn
     );
     let _ = writeln!(m, "# HELP lm_mixer_gpu_stage_seconds_total Per GPU frame, the time after its start when a stage was done (uploads, drawing, downloads), summed\n# TYPE lm_mixer_gpu_stage_seconds_total counter");
-    for (stage, ms) in [("upload", g.upload_ms), ("draw", g.draw_ms), ("download", g.download_ms)] {
-        let _ = writeln!(m, "lm_mixer_gpu_stage_seconds_total{{stage=\"{stage}\"}} {}", ms / 1e3);
+    for (stage, ms) in [
+        ("upload", g.upload_ms),
+        ("draw", g.draw_ms),
+        ("download", g.download_ms),
+    ] {
+        let _ = writeln!(
+            m,
+            "lm_mixer_gpu_stage_seconds_total{{stage=\"{stage}\"}} {}",
+            ms / 1e3
+        );
     }
     let _ = writeln!(m, "# HELP lm_mixer_gpu_bytes_total Bytes of inputs uploaded from host memory (up) and read on the GPU from GPU copies (device)\n# TYPE lm_mixer_gpu_bytes_total counter");
-    let _ = writeln!(m, "lm_mixer_gpu_bytes_total{{dir=\"up\"}} {}\nlm_mixer_gpu_bytes_total{{dir=\"device\"}} {}", g.uploaded_bytes, g.device_copied_bytes);
+    let _ = writeln!(
+        m,
+        "lm_mixer_gpu_bytes_total{{dir=\"up\"}} {}\nlm_mixer_gpu_bytes_total{{dir=\"device\"}} {}",
+        g.uploaded_bytes, g.device_copied_bytes
+    );
     let _ = writeln!(m, "# HELP lm_mixer_parallel Whether an output is drawn in parallel strips\n# TYPE lm_mixer_parallel gauge");
     for o in &st.outputs {
-        let _ = writeln!(m, "lm_mixer_parallel{{output=\"{}\"}} {}", o.key, o.parallel as u8);
+        let _ = writeln!(
+            m,
+            "lm_mixer_parallel{{output=\"{}\"}} {}",
+            o.key, o.parallel as u8
+        );
     }
     let _ = writeln!(m, "# HELP lm_mixer_threads Drawing threads (strip pool)\n# TYPE lm_mixer_threads gauge\nlm_mixer_threads {}", st.threads);
     let _ = writeln!(
@@ -1205,15 +1521,23 @@ async fn metrics(State(app): State<App>) -> Response {
             "Frames whose agent-filled GPU copy was not there and not waited for (read offset <= 1): from host memory",
             6,
         ),
+        (
+            "lm_mixer_input_frames_gpu_copy_dropped_total",
+            "Frames from host memory because the input stopped asking for its agent-filled GPU copy (read offset <= 1, too few grains in time)",
+            7,
+        ),
     ] {
         let _ = writeln!(m, "# HELP {name} {help}\n# TYPE {name} counter");
         for i in &st.inputs {
             let c = &i.counters;
-            let v = [c.late, c.held, c.missed, c.gpu_copy, c.gpu_copy_fallback, c.gpu_copy_native, c.gpu_copy_unwaited][f];
+            let v = [c.late, c.held, c.missed, c.gpu_copy, c.gpu_copy_fallback, c.gpu_copy_native, c.gpu_copy_unwaited, c.gpu_copy_dropped][f];
             let _ = writeln!(m, "{name}{{input=\"{}\"}} {v}", i.id);
         }
     }
-    let _ = writeln!(m, "# HELP lm_mixer_input_ok Whether an input delivers grains\n# TYPE lm_mixer_input_ok gauge");
+    let _ = writeln!(
+        m,
+        "# HELP lm_mixer_input_ok Whether an input delivers grains\n# TYPE lm_mixer_input_ok gauge"
+    );
     for i in &st.inputs {
         let ok = matches!(i.state, crate::engine::inputs::InputState::Ok) as u8;
         let _ = writeln!(m, "lm_mixer_input_ok{{input=\"{}\"}} {ok}", i.id);
@@ -1222,10 +1546,21 @@ async fn metrics(State(app): State<App>) -> Response {
         let c = app.shared.control();
         let _ = writeln!(m, "# HELP lm_mixer_tally Tally of a source (1 program, 2 preview, 3 both)\n# TYPE lm_mixer_tally gauge");
         for (s, t) in c.sources.iter().zip(&c.tally) {
-            let _ = writeln!(m, "lm_mixer_tally{{source=\"{}\"}} {}", s.id, t.program as u8 + 2 * t.preview as u8);
+            let _ = writeln!(
+                m,
+                "lm_mixer_tally{{source=\"{}\"}} {}",
+                s.id,
+                t.program as u8 + 2 * t.preview as u8
+            );
         }
     }
-    if let Some(tap) = app.shared.preview.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(tap) = app
+        .shared
+        .preview
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         let _ = writeln!(
             m,
             "# HELP lm_mixer_preview_frames_total Preview mosaic frames sent to the encoder\n# TYPE lm_mixer_preview_frames_total counter\nlm_mixer_preview_frames_total {}\n# HELP lm_mixer_preview_dropped_total Preview frames dropped (encoder busy)\n# TYPE lm_mixer_preview_dropped_total counter\nlm_mixer_preview_dropped_total {}\n# HELP lm_mixer_preview_draw_seconds_total Time spent drawing the preview mosaic\n# TYPE lm_mixer_preview_draw_seconds_total counter\nlm_mixer_preview_draw_seconds_total {}",
@@ -1233,7 +1568,12 @@ async fn metrics(State(app): State<App>) -> Response {
         );
     }
     {
-        let a = app.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let a = app
+            .shared
+            .audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if a.mode.is_some() {
             let _ = writeln!(
                 m,
@@ -1246,7 +1586,10 @@ async fn metrics(State(app): State<App>) -> Response {
             );
             for ((name, _, _), gaps) in a.inputs.iter().zip(&a.input_gaps_by_input) {
                 let input = name.trim_end_matches("-audio");
-                let _ = writeln!(m, "lm_mixer_audio_input_gaps_by_input_total{{input=\"{input}\"}} {gaps}");
+                let _ = writeln!(
+                    m,
+                    "lm_mixer_audio_input_gaps_by_input_total{{input=\"{input}\"}} {gaps}"
+                );
             }
         }
     }
@@ -1290,7 +1633,8 @@ mod tests {
     #[test]
     fn merging_keeps_what_is_not_patched() {
         let t = TransitionSettings::default();
-        let m: TransitionSettings = merge(&t, json!({"wipe": {"soft": 0.2}, "type": "wipe"})).unwrap();
+        let m: TransitionSettings =
+            merge(&t, json!({"wipe": {"soft": 0.2}, "type": "wipe"})).unwrap();
         assert_eq!(m.wipe.soft, 0.2);
         assert_eq!(m.duration_ms, t.duration_ms);
         assert!(merge::<TransitionSettings>(&t, json!({"type": "nope"})).is_err());

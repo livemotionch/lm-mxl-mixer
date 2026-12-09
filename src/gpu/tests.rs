@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use super::GpuCompositor;
 use crate::compositor::config::{CompositionLayer, LayerFit};
 use crate::compositor::cpu::CpuCompositor;
-use crate::compositor::job::{Compositor, Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target};
+use crate::compositor::job::{
+    Compositor, Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target,
+};
 use crate::compositor::kernels10::{KeyShape, BLACK10};
 use crate::compositor::mixer10::{Layer, Layer10};
 use crate::compositor::render10::{Keying, Source10, WipeMask, WipePattern};
@@ -24,7 +26,9 @@ fn gpu() -> Option<GpuCompositor> {
             eprintln!("GPU: {}", g.adapter());
             Some(g)
         }
-        Err(e) if std::env::var("MIXER_GPU_TEST").as_deref() == Ok("require") => panic!("no GPU: {e}"),
+        Err(e) if std::env::var("MIXER_GPU_TEST").as_deref() == Ok("require") => {
+            panic!("no GPU: {e}")
+        }
         Err(e) => {
             eprintln!("no GPU, test skipped: {e}");
             None
@@ -41,7 +45,12 @@ struct TestSources<'a> {
 impl Sources for TestSources<'_> {
     fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
         match at {
-            SrcRef::Input(i) => Some(self.frames.get(i)?.source().with_premultiplied(self.premultiplied[i])),
+            SrcRef::Input(i) => Some(
+                self.frames
+                    .get(i)?
+                    .source()
+                    .with_premultiplied(self.premultiplied[i]),
+            ),
             _ => None,
         }
     }
@@ -70,7 +79,10 @@ fn job_layers(layers: &[Layer10], sources: &TestSources) -> Vec<Layer<JobSrc>> {
         .iter()
         .map(|l| {
             l.map_source(|s| {
-                let i = sources.frames.iter().position(|f| std::ptr::eq(f.bytes_ptr(), s.data.as_ptr()))?;
+                let i = sources
+                    .frames
+                    .iter()
+                    .position(|f| std::ptr::eq(f.bytes_ptr(), s.data.as_ptr()))?;
                 let at = SrcRef::Input(i);
                 Some(JobSrc::of(at, &sources.source(at)?))
             })
@@ -108,19 +120,43 @@ fn one(layers: Vec<Layer<JobSrc>>, width: usize, height: usize) -> FrameJob {
 
 /// Every output of `job`, CPU against GPU, within `tolerance`; the number
 /// of samples that differ at all.
-fn same(gpu: &mut GpuCompositor, job: &FrameJob, sources: &TestSources, tolerance: i32, what: &str) -> usize {
+fn same(
+    gpu: &mut GpuCompositor,
+    job: &FrameJob,
+    sources: &TestSources,
+    tolerance: i32,
+    what: &str,
+) -> usize {
     let want = run(&mut CpuCompositor::new(1), job, sources);
     let got = run(gpu, job, sources);
     assert_eq!(want.len(), got.len(), "{what}: outputs");
     let mut differ = 0;
     for (o, w) in &want {
-        let (gw, gg) = (read_canvas(w, job.width, job.height), read_canvas(&got[o], job.width, job.height));
-        differ += gw.iter().flatten().zip(gg.iter().flatten()).filter(|(a, b)| a != b).count();
+        let (gw, gg) = (
+            read_canvas(w, job.width, job.height),
+            read_canvas(&got[o], job.width, job.height),
+        );
+        differ += gw
+            .iter()
+            .flatten()
+            .zip(gg.iter().flatten())
+            .filter(|(a, b)| a != b)
+            .count();
         if std::env::var("DEBUG_DIFF").is_ok() {
             for (y, (a, b)) in gw.iter().zip(&gg).enumerate() {
-                let bad: Vec<(usize, u16, u16)> = a.iter().zip(b).enumerate().filter(|(_, (x, z))| (**x as i32 - **z as i32).abs() > tolerance).map(|(i, (x, z))| (i, *z, *x)).collect();
+                let bad: Vec<(usize, u16, u16)> = a
+                    .iter()
+                    .zip(b)
+                    .enumerate()
+                    .filter(|(_, (x, z))| (**x as i32 - **z as i32).abs() > tolerance)
+                    .map(|(i, (x, z))| (i, *z, *x))
+                    .collect();
                 if !bad.is_empty() {
-                    eprintln!("{what} output {o} row {y}: {} off, first (sample, got, want) {:?}", bad.len(), &bad[..bad.len().min(12)]);
+                    eprintln!(
+                        "{what} output {o} row {y}: {} off, first (sample, got, want) {:?}",
+                        bad.len(),
+                        &bad[..bad.len().min(12)]
+                    );
                 }
             }
         }
@@ -137,9 +173,14 @@ fn random_layouts_match_the_cpu() {
     for round in 0..400 {
         let (w, h) = [(100, 6), (96, 8), (52, 5), (148, 7)][round % 4];
         let (sw, sh) = [(w, h), (w, h), (64, 9), (200, 12)][(round / 4) % 4];
-        let frames = vec![Frame::random(sw, sh, false, &mut rng), Frame::random(sw, sh, true, &mut rng)];
+        let frames = vec![
+            Frame::random(sw, sh, false, &mut rng),
+            Frame::random(sw, sh, true, &mut rng),
+        ];
         let n = 1 + rng.next_u32() as usize % 4;
-        let layers: Vec<Layer10> = (0..n).map(|_| random_layer(&mut rng, &frames, round, (sw, sh) == (w, h)).0).collect();
+        let layers: Vec<Layer10> = (0..n)
+            .map(|_| random_layer(&mut rng, &frames, round, (sw, sh) == (w, h)).0)
+            .collect();
         let refs: Vec<&Frame> = frames.iter().collect();
         let sources = TestSources {
             frames: refs.clone(),
@@ -148,9 +189,20 @@ fn random_layouts_match_the_cpu() {
         let job = one(job_layers(&layers, &sources), w, h);
         if std::env::var("DEBUG_ROUND").ok() == Some(round.to_string()) {
             for l in &job.drawings[0].layers {
-                eprintln!("layer {:?} fill {:?} clip {:?} mask {:?} keyed {} src {:?}", l.layer, l.fill, l.clip, l.mask, !matches!(l.keying, Keying::None), l.source);
+                eprintln!(
+                    "layer {:?} fill {:?} clip {:?} mask {:?} keyed {} src {:?}",
+                    l.layer,
+                    l.fill,
+                    l.clip,
+                    l.mask,
+                    !matches!(l.keying, Keying::None),
+                    l.source
+                );
             }
-            eprintln!("{:#?}", crate::compositor::mixer10::Mixer10::plan(&job.drawings[0].layers, w, h));
+            eprintln!(
+                "{:#?}",
+                crate::compositor::mixer10::Mixer10::plan(&job.drawings[0].layers, w, h)
+            );
         }
         // Masks compute their levels in f32 (an ulp apart: one code).
         differ += same(&mut g, &job, &sources, 1, &format!("round {round}"));
@@ -209,7 +261,13 @@ fn premultiplied_and_scaled_keys_match_the_cpu() {
                     premultiplied: vec![false, premultiplied],
                 };
                 let job = one(job_layers(&[base, l], &sources), w, h);
-                same(&mut g, &job, &sources, 1, &format!("box {i}, premultiplied {premultiplied}, wipe {wipe}"));
+                same(
+                    &mut g,
+                    &job,
+                    &sources,
+                    1,
+                    &format!("box {i}, premultiplied {premultiplied}, wipe {wipe}"),
+                );
             }
         }
     }
@@ -223,7 +281,9 @@ fn a_whole_frame_matches_the_cpu() {
     let Some(mut g) = gpu() else { return };
     let mut rng = Lcg(5);
     let (w, h) = (192, 108);
-    let frames: Vec<Frame> = (0..6).map(|i| Frame::random(w, h, i >= 4, &mut rng)).collect();
+    let frames: Vec<Frame> = (0..6)
+        .map(|i| Frame::random(w, h, i >= 4, &mut rng))
+        .collect();
     let refs: Vec<&Frame> = frames.iter().collect();
     let src = |i: usize| JobSrc::of(SrcRef::Input(i), &frames[i].source());
     let drawn = |at: SrcRef| JobSrc::drawn(at, w, h);
@@ -244,15 +304,36 @@ fn a_whole_frame_matches_the_cpu() {
         l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
         l
     };
-    let scene0 = vec![Layer::color(0xFF20_4060, 1.0), boxed(src(0), 0.0, 0.0, 0.5), boxed(src(1), 0.5, 0.0, 0.5), boxed(src(2), 0.0, 0.5, 0.5), linear(src(4))];
-    let scene1 = vec![Layer::full(src(3)), boxed(drawn(SrcRef::Scene(0)), 0.31, 0.27, 0.37)];
-    let me2 = vec![Layer::full(src(2)), boxed(src(3), 0.6, 0.05, 0.3), linear(src(5))];
+    let scene0 = vec![
+        Layer::color(0xFF20_4060, 1.0),
+        boxed(src(0), 0.0, 0.0, 0.5),
+        boxed(src(1), 0.5, 0.0, 0.5),
+        boxed(src(2), 0.0, 0.5, 0.5),
+        linear(src(4)),
+    ];
+    let scene1 = vec![
+        Layer::full(src(3)),
+        boxed(drawn(SrcRef::Scene(0)), 0.31, 0.27, 0.37),
+    ];
+    let me2 = vec![
+        Layer::full(src(2)),
+        boxed(src(3), 0.6, 0.05, 0.3),
+        linear(src(5)),
+    ];
     let mut luma = Layer::full(src(1));
     luma.keying = Keying::Luma(KeyShape::luma(0.5, 0.1, false));
-    let clean = vec![Layer::full(drawn(SrcRef::Scene(1))), Layer::full(src(0)).opacity(0.5), boxed(drawn(SrcRef::Me(1)), 0.65, 0.05, 0.3), luma];
+    let clean = vec![
+        Layer::full(drawn(SrcRef::Scene(1))),
+        Layer::full(src(0)).opacity(0.5),
+        boxed(drawn(SrcRef::Me(1)), 0.65, 0.05, 0.3),
+        luma,
+    ];
     let mut pgm = clean.clone();
     pgm.push(linear(src(5)));
-    let draw = |target, output, layers: Vec<Layer<JobSrc>>, over: Option<(Target, Vec<Layer<JobSrc>>)>| Drawing {
+    let draw = |target,
+                output,
+                layers: Vec<Layer<JobSrc>>,
+                over: Option<(Target, Vec<Layer<JobSrc>>)>| Drawing {
         target,
         output,
         background: Some(BLACK10),
@@ -271,8 +352,21 @@ fn a_whole_frame_matches_the_cpu() {
             draw(Target::Me(1), Some(3), me2, None),
             draw(Target::Output(4), None, vec![Layer::full(src(0))], None),
             draw(Target::Output(2), None, clean.clone(), None),
-            draw(Target::Output(0), None, pgm, Some((Target::Output(2), vec![linear(src(5))]))),
-            draw(Target::Output(1), None, vec![Layer::full(src(1)), boxed(drawn(SrcRef::Me(1)), 0.65, 0.05, 0.3)], None),
+            draw(
+                Target::Output(0),
+                None,
+                pgm,
+                Some((Target::Output(2), vec![linear(src(5))])),
+            ),
+            draw(
+                Target::Output(1),
+                None,
+                vec![
+                    Layer::full(src(1)),
+                    boxed(drawn(SrcRef::Me(1)), 0.65, 0.05, 0.3),
+                ],
+                None,
+            ),
         ],
     };
     let sources = TestSources {
@@ -329,13 +423,25 @@ fn resident_stills_follow_their_owner() {
         l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
         l.layer.x = 0.25;
         l.layer.w = 0.5;
-        one(vec![Layer::full(JobSrc::of(SrcRef::Input(0), &s.input.source())), l], w, h)
+        one(
+            vec![
+                Layer::full(JobSrc::of(SrcRef::Input(0), &s.input.source())),
+                l,
+            ],
+            w,
+            h,
+        )
     };
     let cmp = |g: &mut GpuCompositor, s: &Stills, what: &str| {
         let j = job(s);
         let want = run(&mut CpuCompositor::new(1), &j, s);
         let got = run(g, &j, s);
-        compare(&read_canvas(&got[&0], w, h), &read_canvas(&want[&0], w, h), 1, what);
+        compare(
+            &read_canvas(&got[&0], w, h),
+            &read_canvas(&want[&0], w, h),
+            1,
+            what,
+        );
     };
     for k in 0..3 {
         cmp(&mut g, &s, &format!("frame {k}"));
@@ -372,11 +478,18 @@ fn uploads_only_what_is_read() {
     cropped.layer.crop.bottom = 0.75;
     let job = one(vec![cropped], w, h);
     same(&mut g, &job, &sources, 1, "cropped");
-    assert!(g.times.uploaded <= fill / 4 + 2 * v210::line_bytes(w) as u64, "{} of {fill}", g.times.uploaded);
+    assert!(
+        g.times.uploaded <= fill / 4 + 2 * v210::line_bytes(w) as u64,
+        "{} of {fill}",
+        g.times.uploaded
+    );
     // Input 1 keyed with its key: the key plane goes up too.
     let mut keyed = Layer::full(src(1));
     keyed.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
     let job = one(vec![Layer::full(src(0)), keyed], w, h);
     same(&mut g, &job, &sources, 0, "keyed");
-    assert_eq!(g.times.uploaded, 2 * fill + v210::key_line_bytes(w) as u64 * h as u64);
+    assert_eq!(
+        g.times.uploaded,
+        2 * fill + v210::key_line_bytes(w) as u64 * h as u64
+    );
 }

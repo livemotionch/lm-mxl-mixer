@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mxl_nmos::{
-    media_types, ActiveConnection, Component, Device, Flow, Format, MxlDomain, Node, NodeImplementation, Rational,
-    Receiver, ReceiverCaps, ResourceType, Role, Sender, Source, StagedConnection,
+    media_types, ActiveConnection, Component, Device, Flow, Format, MxlDomain, Node,
+    NodeImplementation, Rational, Receiver, ReceiverCaps, ResourceType, Role, Sender, Source,
+    StagedConnection,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -17,8 +18,8 @@ use crate::config::Config;
 use crate::engine::inputs::Route;
 use crate::engine::outputs;
 use crate::engine::Shared;
-use crate::topology::Topology;
 use crate::mxlio::domain;
+use crate::topology::Topology;
 
 pub const DEVICE: &str = "mixer";
 
@@ -27,7 +28,6 @@ fn video_key(key: &str) -> bool {
     let n = key.strip_prefix("in-");
     n.is_some_and(|n| n.parse::<usize>().is_ok())
 }
-
 
 /// BCP-002-01 group hint `<group>:<role>` from a label: "VM PGM Video" is
 /// role Video of group "VM PGM", so a video and its audio ("VM In 1 Video",
@@ -39,9 +39,14 @@ fn hint(tags: &mut mxl_nmos::Tags, label: &str) {
 }
 
 fn receiver(key: &str, label: String) -> Receiver {
-    let types = vec![media_types::VIDEO_V210.to_string(), media_types::VIDEO_V210A.to_string()];
+    let types = vec![
+        media_types::VIDEO_V210.to_string(),
+        media_types::VIDEO_V210A.to_string(),
+    ];
     let mut r = Receiver::mxl(key, DEVICE, Format::Video, types.clone());
-    r.description = format!("{label}: video (video/v210), or video with a key (v210a: a browser graphic, …) for keys");
+    r.description = format!(
+        "{label}: video (video/v210), or video with a key (v210a: a browser graphic, …) for keys"
+    );
     r.label = label.clone();
     r.caps = ReceiverCaps {
         media_types: types,
@@ -58,13 +63,19 @@ fn receiver(key: &str, label: String) -> Receiver {
 
 /// Build the node. Activations of receivers set the engine's routes; they
 /// are accepted at once and never wait for media.
-pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connections: PathBuf) -> Result<Node, String> {
+pub fn build(
+    config: &Config,
+    topology: &Topology,
+    shared: Arc<Shared>,
+    connections: PathBuf,
+) -> Result<Node, String> {
     let scan = config.scan_path.clone();
     let own = config.output_domain_dir.clone();
-    let audio_keys: Vec<String> = crate::engine::audio::receivers(config.audio, config.inputs, &config.label)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
+    let audio_keys: Vec<String> =
+        crate::engine::audio::receivers(config.audio, config.inputs, &config.label)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
     let audio_cb = audio_keys.clone();
     let implementation = NodeImplementation::new(move |activation| {
         let shared = shared.clone();
@@ -72,18 +83,31 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
         Box::pin(async move {
             if activation.role == Role::Receiver {
                 if let Some(i) = audio_keys.iter().position(|k| *k == activation.key) {
-                    let route = match (activation.master_enable, activation.domain_path, activation.mxl_flow_id) {
+                    let route = match (
+                        activation.master_enable,
+                        activation.domain_path,
+                        activation.mxl_flow_id,
+                    ) {
                         (true, Some(domain), Some(flow)) => Some(Route { domain, flow }),
                         _ => None,
                     };
                     tracing::info!("IS-05: {} → {:?}", activation.key, route);
-                    if let Some(r) = shared.audio_routes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i) {
+                    if let Some(r) = shared
+                        .audio_routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(i)
+                    {
                         *r = route;
                     }
                     return Ok(());
                 }
                 if video_key(&activation.key) {
-                    let route = match (activation.master_enable, activation.domain_path, activation.mxl_flow_id) {
+                    let route = match (
+                        activation.master_enable,
+                        activation.domain_path,
+                        activation.mxl_flow_id,
+                    ) {
                         (true, Some(domain), Some(flow)) => Some(Route { domain, flow }),
                         _ => None,
                     };
@@ -111,18 +135,24 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
             .collect()
     })
     .on_connections_changed(move |all| {
-        if let Err(e) = std::fs::write(&connections, serde_json::to_vec_pretty(&all).unwrap_or_default()) {
+        if let Err(e) = std::fs::write(
+            &connections,
+            serde_json::to_vec_pretty(&all).unwrap_or_default(),
+        ) {
             tracing::error!("saving the IS-05 connections failed: {e}");
         }
     });
     let node = Node::new(config.nmos_settings()?, implementation).map_err(|e| e.to_string())?;
     let err = |e: mxl_nmos::Error| e.to_string();
-    node.insert_device(Device::new(DEVICE, "Vision Mixer").description("CPU vision mixer (lm-mxl-mixer)"))
-        .map_err(err)?;
+    node.insert_device(
+        Device::new(DEVICE, "Vision Mixer").description("CPU vision mixer (lm-mxl-mixer)"),
+    )
+    .map_err(err)?;
     for key in topology.receiver_keys() {
         insert_input(&node, config, &key)?;
     }
-    for (key, label) in crate::engine::audio::receivers(config.audio, config.inputs, &config.label) {
+    for (key, label) in crate::engine::audio::receivers(config.audio, config.inputs, &config.label)
+    {
         let types = vec![media_types::AUDIO_FLOAT32.to_string()];
         let mut r = Receiver::mxl(&key, DEVICE, Format::Audio, types.clone());
         r.description = format!("{label}: audio (float32, 48 kHz)");
@@ -150,13 +180,21 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
         source.label = label.clone();
         hint(&mut source.tags, &label);
         node.insert_source(source).map_err(err)?;
-        let mut flow = Flow::audio(key, key, DEVICE, media_types::AUDIO_FLOAT32, Rational::new(48_000, 1), Some(32));
+        let mut flow = Flow::audio(
+            key,
+            key,
+            DEVICE,
+            media_types::AUDIO_FLOAT32,
+            Rational::new(48_000, 1),
+            Some(32),
+        );
         flow.label = label.clone();
         hint(&mut flow.tags, &label);
         node.insert_flow(flow).map_err(err)?;
         let mut sender = Sender::mxl(key, key, DEVICE);
         sender.label = label.clone();
-        sender.description = "Programme audio of ME 1 (audio follows video, or passed through)".into();
+        sender.description =
+            "Programme audio of ME 1 (audio follows video, or passed through)".into();
         sender.mxl_domain_id = Some(config.output_domain_id);
         sender.mxl_flow_id = Some(flow_id);
         hint(&mut sender.tags, &label);
@@ -185,7 +223,8 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
         .map_err(err)?;
     }
     for (key, _me, _kind, label, description) in outputs::plan(config, topology) {
-        crate::tally::insert_output_sources(&node, DEVICE, &key, &label).map_err(|e| e.to_string())?;
+        crate::tally::insert_output_sources(&node, DEVICE, &key, &label)
+            .map_err(|e| e.to_string())?;
         insert_output(&node, config, &key, label, description)?;
     }
     Ok(node)
@@ -195,7 +234,8 @@ pub fn build(config: &Config, topology: &Topology, shared: Arc<Shared>, connecti
 /// key (v210a).
 fn insert_input(node: &Node, config: &Config, key: &str) -> Result<(), String> {
     let n = key.rsplit('-').next().unwrap_or("");
-    node.insert_receiver(receiver(key, format!("{} In {n} Video", config.label))).map_err(|e| e.to_string())?;
+    node.insert_receiver(receiver(key, format!("{} In {n} Video", config.label)))
+        .map_err(|e| e.to_string())?;
     if let Some(n) = crate::tally::input_number(key) {
         crate::tally::insert_sources(node, DEVICE, n).map_err(|e| e.to_string())?;
     }
@@ -204,7 +244,13 @@ fn insert_input(node: &Node, config: &Config, key: &str) -> Result<(), String> {
 
 /// An output's source, flow and sender (always active: the flow is
 /// written all the time).
-fn insert_output(node: &Node, config: &Config, key: &str, label: String, description: String) -> Result<(), String> {
+fn insert_output(
+    node: &Node,
+    config: &Config,
+    key: &str,
+    label: String,
+    description: String,
+) -> Result<(), String> {
     let err = |e: mxl_nmos::Error| e.to_string();
     let f = &config.format;
     let flow_id: Uuid = outputs::flow_id(&config.seed, key);
@@ -270,7 +316,11 @@ pub fn sync(node: &Node, config: &Config, shared: &Shared, old: &Topology, new: 
         if let Err(e) = node.erase(ResourceType::Receiver, key) {
             tracing::warn!("NMOS: removing receiver {key}: {e}");
         }
-        shared.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        shared
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         if let Some(n) = crate::tally::input_number(key) {
             crate::tally::erase_sources(node, n);
         }
@@ -284,15 +334,22 @@ pub fn sync(node: &Node, config: &Config, shared: &Shared, old: &Topology, new: 
     shared.control().tally_changed.notify_one();
     let (was, now) = (outputs::plan(config, old), outputs::plan(config, new));
     for (key, ..) in was.iter().filter(|w| !now.iter().any(|n| n.0 == w.0)) {
-        for typ in [ResourceType::Sender, ResourceType::Flow, ResourceType::Source] {
+        for typ in [
+            ResourceType::Sender,
+            ResourceType::Flow,
+            ResourceType::Source,
+        ] {
             if let Err(e) = node.erase(typ, key) {
                 tracing::warn!("NMOS: removing {typ:?} {key}: {e}");
             }
         }
         crate::tally::erase_output_sources(node, key);
     }
-    for (key, _, _, label, description) in now.into_iter().filter(|n| !was.iter().any(|w| w.0 == n.0)) {
-        let tally = crate::tally::insert_output_sources(node, DEVICE, &key, &label).map_err(|e| e.to_string());
+    for (key, _, _, label, description) in
+        now.into_iter().filter(|n| !was.iter().any(|w| w.0 == n.0))
+    {
+        let tally = crate::tally::insert_output_sources(node, DEVICE, &key, &label)
+            .map_err(|e| e.to_string());
         if let Err(e) = tally.and_then(|()| insert_output(node, config, &key, label, description)) {
             tracing::error!("NMOS: output {key}: {e}");
         }

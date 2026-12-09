@@ -7,10 +7,8 @@
 //! background rectangles, and per layer (bottom-up) the parts of its
 //! picture not covered by opaque layers above, followed by its border.
 
-use super::config::{
-    CompositionBackground, CompositionLayer, LayerCrop, PixelRect,
-};
 use super::config::picture_box;
+use super::config::{CompositionBackground, CompositionLayer, LayerCrop, PixelRect};
 
 /// One layer of a [`MixerLayout`].
 #[derive(Debug, Clone, PartialEq, Default)]

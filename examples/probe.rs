@@ -15,7 +15,13 @@ fn main() {
     let rate = r.grain_rate().unwrap();
     let clock = Clock::new(api.clone());
     let now = clock.index_now(&rate);
-    println!("rate {}/{} head {} now {}", rate.numerator, rate.denominator, r.head().unwrap(), now);
+    println!(
+        "rate {}/{} head {} now {}",
+        rate.numerator,
+        rate.denominator,
+        r.head().unwrap(),
+        now
+    );
     // For each of the next grains: wait until it is complete, note the delay.
     let mut delays = Vec::new();
     let start = clock.index_now(&rate) + 1;
@@ -34,5 +40,11 @@ fn main() {
     }
     delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = delays.len();
-    println!("complete after its TAI time (ms): min {:.2} median {:.2} p99 {:.2} max {:.2}", delays[0], delays[n / 2], delays[n * 99 / 100], delays[n - 1]);
+    println!(
+        "complete after its TAI time (ms): min {:.2} median {:.2} p99 {:.2} max {:.2}",
+        delays[0],
+        delays[n / 2],
+        delays[n * 99 / 100],
+        delays[n - 1]
+    );
 }

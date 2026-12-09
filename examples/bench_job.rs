@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use lm_mxl_mixer::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerFit};
 use lm_mxl_mixer::compositor::cpu::CpuCompositor;
-use lm_mxl_mixer::compositor::job::{Compositor, Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target};
+use lm_mxl_mixer::compositor::job::{
+    Compositor, Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target,
+};
 use lm_mxl_mixer::compositor::kernels10::{KeyShape, BLACK10};
 use lm_mxl_mixer::compositor::mixer10::Layer;
 use lm_mxl_mixer::compositor::render10::{Keying, Source10, WipeMask, WipePattern};
@@ -68,7 +70,14 @@ fn grain(bytes: &[u8]) -> &'static mut [u8] {
     let n = bytes.len().div_ceil(4096) * 4096;
     // SAFETY: a fresh anonymous mapping, filled; never unmapped.
     unsafe {
-        let p = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0);
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            n,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
         assert!(p != libc::MAP_FAILED, "mmap");
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
         std::slice::from_raw_parts_mut(p as *mut u8, bytes.len())
@@ -98,15 +107,26 @@ struct Frames {
 impl Sources for Frames {
     fn source(&self, at: SrcRef) -> Option<Source10<'_>> {
         match at {
-            SrcRef::Input(i) => Source10::new(&*self.inputs.get(i)?[self.grain], self.w, self.h, i + 2 >= self.n),
+            SrcRef::Input(i) => Source10::new(
+                &*self.inputs.get(i)?[self.grain],
+                self.w,
+                self.h,
+                i + 2 >= self.n,
+            ),
             SrcRef::Still(j) => Source10::new(self.stills.get(j)?, self.w, self.h, true),
             _ => None,
         }
     }
 
-    fn importable(&self, at: SrcRef) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
+    fn importable(
+        &self,
+        at: SrcRef,
+    ) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
         match at {
-            SrcRef::Input(i) if import() => Some((self.inputs.get(i)?[self.grain].as_ptr(), self.mapped.clone())),
+            SrcRef::Input(i) if import() => Some((
+                self.inputs.get(i)?[self.grain].as_ptr(),
+                self.mapped.clone(),
+            )),
             _ => None,
         }
     }
@@ -192,7 +212,18 @@ fn job(f: &Frames, wipe: bool, standby: bool) -> FrameJob {
         l.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
         l
     };
-    let mut scene1: Vec<_> = (0..4).map(|i| boxed(inp(5 + i), (i % 2) as f64 * 0.5, (i / 2) as f64 * 0.5, 0.5, 0.5, 0)).collect();
+    let mut scene1: Vec<_> = (0..4)
+        .map(|i| {
+            boxed(
+                inp(5 + i),
+                (i % 2) as f64 * 0.5,
+                (i / 2) as f64 * 0.5,
+                0.5,
+                0.5,
+                0,
+            )
+        })
+        .collect();
     if standby {
         scene1.push(Layer::full(inp(4)));
     }
@@ -210,7 +241,11 @@ fn job(f: &Frames, wipe: bool, standby: bool) -> FrameJob {
         crop(boxed(inp(12), 0.05, 0.05, 0.3, 0.3, 4)),
         linear(src(SrcRef::Still(0))),
     ];
-    let me2 = vec![Layer::full(inp(13)), boxed(inp(14), 0.65, 0.05, 0.3, 0.3, 4), linear(inp(15))];
+    let me2 = vec![
+        Layer::full(inp(13)),
+        boxed(inp(14), 0.65, 0.05, 0.3, 0.3, 4),
+        linear(inp(15)),
+    ];
     let pip = boxed(drawn(SrcRef::Me(1)), 0.65, 0.05, 0.3, 0.3, 4);
     let mut clean = vec![Layer::full(drawn(SrcRef::Scene(0)))];
     if wipe {
@@ -250,10 +285,25 @@ fn job(f: &Frames, wipe: bool, standby: bool) -> FrameJob {
             d(Target::Scene(0), Some(5), scene1, None),
             d(Target::Scene(1), Some(6), scene2, None),
             d(Target::Me(1), Some(3), me2, None),
-            d(Target::Output(4), None, vec![Layer::full(if standby { inp(15) } else { inp(1) })], None),
+            d(
+                Target::Output(4),
+                None,
+                vec![Layer::full(if standby { inp(15) } else { inp(1) })],
+                None,
+            ),
             d(Target::Output(2), None, clean, None),
-            d(Target::Output(0), None, pgm, Some((Target::Output(2), dsks))),
-            d(Target::Output(1), None, vec![Layer::full(inp(2)), pip], None),
+            d(
+                Target::Output(0),
+                None,
+                pgm,
+                Some((Target::Output(2), dsks)),
+            ),
+            d(
+                Target::Output(1),
+                None,
+                vec![Layer::full(inp(2)), pip],
+                None,
+            ),
         ],
     }
 }
@@ -266,7 +316,11 @@ fn main() {
     let backend = args.get(3).cloned().unwrap_or_else(|| "cpu".into());
     let threads: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(4);
     let w = h * 16 / 9;
-    let n: usize = std::env::var("BENCH_INPUTS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(3, 16);
+    let n: usize = std::env::var("BENCH_INPUTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16)
+        .clamp(3, 16);
     let mut f = Frames {
         w,
         h,
@@ -276,29 +330,49 @@ fn main() {
         inputs: (1..=n as u32)
             .map(|i| {
                 let key = (i as usize + 1 >= n).then_some(false);
-                [grain(&frame(w, h, i, key)), grain(&frame(w, h, 100 + i, key))]
+                [
+                    grain(&frame(w, h, i, key)),
+                    grain(&frame(w, h, 100 + i, key)),
+                ]
             })
             .collect(),
         mapped: std::sync::Arc::new(()),
-        stills: vec![std::sync::Arc::new(frame(w, h, 200, Some(false))), std::sync::Arc::new(frame(w, h, 201, Some(true)))],
+        stills: vec![
+            std::sync::Arc::new(frame(w, h, 200, Some(false))),
+            std::sync::Arc::new(frame(w, h, 201, Some(true))),
+        ],
         grain: 0,
     };
     let fb = v210::frame_bytes(w, h, false);
     let mut sink = Grains {
-        out: (0..7).map(|_| [grain(&vec![0u8; fb]), grain(&vec![0u8; fb])]).collect(),
+        out: (0..7)
+            .map(|_| [grain(&vec![0u8; fb]), grain(&vec![0u8; fb])])
+            .collect(),
         grain: 0,
         mapped: std::sync::Arc::new(()),
     };
     #[cfg(feature = "gpu")]
     let mut gpu = (backend == "gpu").then(|| {
-        let g = lm_mxl_mixer::gpu::GpuCompositor::new(std::env::var("MIXER_GPU").ok().as_deref(), true, threads).expect("GPU");
+        let g = lm_mxl_mixer::gpu::GpuCompositor::new(
+            std::env::var("MIXER_GPU").ok().as_deref(),
+            true,
+            threads,
+        )
+        .expect("GPU");
         println!("GPU: {}", g.adapter());
         g
     });
     #[cfg(feature = "gpu")]
-    let copies = match gpu.as_mut().filter(|_| std::env::var("GPU_FLOWS").as_deref() == Ok("1")) {
+    let copies = match gpu
+        .as_mut()
+        .filter(|_| std::env::var("GPU_FLOWS").as_deref() == Ok("1"))
+    {
         Some(g) => {
-            g.enable_flows(lm_mxl_mixer::config::GpuFlowsHost::Always, lm_mxl_mixer::gpu::Waits::all(5_000_000)).expect("libmxl-gpu");
+            g.enable_flows(
+                lm_mxl_mixer::config::GpuFlowsHost::Always,
+                lm_mxl_mixer::gpu::Waits::all(5_000_000),
+            )
+            .expect("libmxl-gpu");
             let c = copies::Copies::new(g.device_uuid(), &f);
             f.flows = Some((c.domain.clone(), c.flows.clone()));
             Some(c)
@@ -306,7 +380,11 @@ fn main() {
         None => None,
     };
     let mut cpu = CpuCompositor::new(threads);
-    let mut what = if backend == "cpu" { format!("cpu, {threads} threads") } else { backend.clone() };
+    let mut what = if backend == "cpu" {
+        format!("cpu, {threads} threads")
+    } else {
+        backend.clone()
+    };
     what += &format!(", {n} inputs");
     #[cfg(feature = "gpu")]
     if copies.is_some() {
@@ -356,7 +434,15 @@ fn main() {
                 #[cfg(feature = "gpu")]
                 if let Some(g) = gpu.as_ref() {
                     let t = g.times;
-                    for (a, b) in times.iter_mut().zip([t.stage_in, t.record, t.upload, t.draw, t.download, t.wait, t.stage_out]) {
+                    for (a, b) in times.iter_mut().zip([
+                        t.stage_in,
+                        t.record,
+                        t.upload,
+                        t.draw,
+                        t.download,
+                        t.wait,
+                        t.stage_out,
+                    ]) {
                         *a += b / frames as f64;
                     }
                     mb += t.uploaded as f64 / 1e6 / frames as f64;
@@ -412,18 +498,24 @@ mod copies {
             // SAFETY: libcuda's driver API with its documented signatures.
             let lib = unsafe { libloading::Library::new("libcuda.so.1") }.expect("libcuda");
             unsafe {
-                let init: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> = lib.get(b"cuInit\0").unwrap();
-                let get: libloading::Symbol<unsafe extern "C" fn(*mut i32, i32) -> i32> = lib.get(b"cuDeviceGet\0").unwrap();
+                let init: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> =
+                    lib.get(b"cuInit\0").unwrap();
+                let get: libloading::Symbol<unsafe extern "C" fn(*mut i32, i32) -> i32> =
+                    lib.get(b"cuDeviceGet\0").unwrap();
                 let retain: libloading::Symbol<unsafe extern "C" fn(*mut *mut c_void, i32) -> i32> =
                     lib.get(b"cuDevicePrimaryCtxRetain\0").unwrap();
-                let set: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> i32> = lib.get(b"cuCtxSetCurrent\0").unwrap();
+                let set: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> i32> =
+                    lib.get(b"cuCtxSetCurrent\0").unwrap();
                 let (mut dev, mut ctx) = (0i32, std::ptr::null_mut());
                 assert_eq!(init(0), 0);
                 assert_eq!(get(&mut dev, ordinal), 0);
                 assert_eq!(retain(&mut ctx, dev), 0);
                 assert_eq!(set(ctx), 0);
             }
-            let domain = std::path::PathBuf::from(format!("/dev/shm/bench-job-gpu-flows-{}", std::process::id()));
+            let domain = std::path::PathBuf::from(format!(
+                "/dev/shm/bench-job-gpu-flows-{}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&domain).unwrap();
             let (mut writers, mut mem, mut flows) = (Vec::new(), Vec::new(), Vec::new());
             for (i, grains) in f.inputs.iter().enumerate() {
@@ -432,14 +524,30 @@ mod copies {
                 for s in 0..8u64 {
                     // SAFETY: inside the ring (slot s of 8); the source is a grain.
                     let r = unsafe {
-                        let copy: libloading::Symbol<unsafe extern "C" fn(u64, *const c_void, usize) -> i32> =
-                            lib.get(b"cuMemcpyHtoD_v2\0").unwrap();
-                        copy(m.device_ptr + s * cfg.raw.slot_stride, grains[(s % 2) as usize].as_ptr() as *const c_void, len as usize)
+                        let copy: libloading::Symbol<
+                            unsafe extern "C" fn(u64, *const c_void, usize) -> i32,
+                        > = lib.get(b"cuMemcpyHtoD_v2\0").unwrap();
+                        copy(
+                            m.device_ptr + s * cfg.raw.slot_stride,
+                            grains[(s % 2) as usize].as_ptr() as *const c_void,
+                            len as usize,
+                        )
                     };
                     assert_eq!(r, 0, "cuMemcpyHtoD");
                 }
-                let flow = uuid::Uuid::from_u128(0x6a5e_0000_0000_4000_8000_0000_0000_0000 + i as u128);
-                writers.push(Writer::new(&api, &domain.to_string_lossy(), &flow.to_string(), &cfg, false, 0).expect("a writer"));
+                let flow =
+                    uuid::Uuid::from_u128(0x6a5e_0000_0000_4000_8000_0000_0000_0000 + i as u128);
+                writers.push(
+                    Writer::new(
+                        &api,
+                        &domain.to_string_lossy(),
+                        &flow.to_string(),
+                        &cfg,
+                        false,
+                        0,
+                    )
+                    .expect("a writer"),
+                );
                 mem.push(m);
                 flows.push(flow);
             }

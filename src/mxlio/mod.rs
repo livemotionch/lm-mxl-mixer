@@ -13,7 +13,10 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mxl_sys::{FlowConfigInfo, FlowReader, FlowRuntimeInfo, FlowWriter, GrainInfo, Instance as RawInstance, Rational};
+use mxl_sys::{
+    FlowConfigInfo, FlowReader, FlowRuntimeInfo, FlowWriter, GrainInfo, Instance as RawInstance,
+    Rational,
+};
 use uuid::Uuid;
 
 /// libmxl, found through the dynamic linker (the image installs it in the
@@ -185,7 +188,10 @@ impl Instance {
         let id = CString::new(flow.to_string()).unwrap();
         let o = CString::new("").unwrap();
         let mut raw: FlowReader = std::ptr::null_mut();
-        check(unsafe { self.api.create_flow_reader(self.raw, id.as_ptr(), o.as_ptr(), &mut raw) })?;
+        check(unsafe {
+            self.api
+                .create_flow_reader(self.raw, id.as_ptr(), o.as_ptr(), &mut raw)
+        })?;
         if raw.is_null() {
             return Err(MxlError::FlowNotFound);
         }
@@ -276,20 +282,32 @@ impl VideoReader {
     /// The head index (the newest grain written).
     pub fn head(&self) -> Result<u64, MxlError> {
         let mut info: FlowRuntimeInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_runtime_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_runtime_info(self.raw, &mut info)
+        })?;
         Ok(info.headIndex)
     }
 
     pub fn grain_rate(&self) -> Result<Rational, MxlError> {
         let mut info: FlowConfigInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_config_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_config_info(self.raw, &mut info)
+        })?;
         Ok(info.common.grainRate)
     }
 
     /// Grains in the flow's ring.
     pub fn grain_count(&self) -> Result<u32, MxlError> {
         let mut info: FlowConfigInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_config_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_config_info(self.raw, &mut info)
+        })?;
         Ok(unsafe { info.__bindgen_anon_1.discrete.grainCount })
     }
 
@@ -357,7 +375,9 @@ impl VideoReader {
 impl Drop for VideoReader {
     fn drop(&mut self) {
         unsafe {
-            self.instance.api.release_flow_reader(self.instance.raw, self.raw);
+            self.instance
+                .api
+                .release_flow_reader(self.instance.raw, self.raw);
         }
     }
 }
@@ -409,17 +429,29 @@ impl RawWriter {
     pub fn write_invalid(&mut self, index: u64) -> Result<(), MxlError> {
         let mut info: GrainInfo = unsafe { std::mem::zeroed() };
         let mut ptr: *mut u8 = std::ptr::null_mut();
-        check(unsafe { self.instance.api.flow_writer_open_grain(self.raw, index, &mut info, &mut ptr) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_open_grain(self.raw, index, &mut info, &mut ptr)
+        })?;
         info.validSlices = info.totalSlices;
         info.flags = mxl_sys::MXL_GRAIN_FLAG_INVALID;
         check(unsafe { self.instance.api.flow_writer_commit_grain(self.raw, &info) })
     }
 
     /// Open grain `index`, let `f` fill its payload, commit it whole.
-    pub fn write_grain<R>(&mut self, index: u64, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, MxlError> {
+    pub fn write_grain<R>(
+        &mut self,
+        index: u64,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, MxlError> {
         let mut info: GrainInfo = unsafe { std::mem::zeroed() };
         let mut ptr: *mut u8 = std::ptr::null_mut();
-        check(unsafe { self.instance.api.flow_writer_open_grain(self.raw, index, &mut info, &mut ptr) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_open_grain(self.raw, index, &mut info, &mut ptr)
+        })?;
         if ptr.is_null() {
             unsafe { self.instance.api.flow_writer_cancel_grain(self.raw) };
             return Err(MxlError::InvalidArg);
@@ -437,7 +469,11 @@ impl RawWriter {
     pub fn open_grain(&mut self, index: u64) -> Result<OpenGrain, MxlError> {
         let mut info: GrainInfo = unsafe { std::mem::zeroed() };
         let mut ptr: *mut u8 = std::ptr::null_mut();
-        check(unsafe { self.instance.api.flow_writer_open_grain(self.raw, index, &mut info, &mut ptr) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_open_grain(self.raw, index, &mut info, &mut ptr)
+        })?;
         if ptr.is_null() {
             unsafe { self.instance.api.flow_writer_cancel_grain(self.raw) };
             return Err(MxlError::InvalidArg);
@@ -450,7 +486,11 @@ impl RawWriter {
     pub fn commit_grain(&mut self, mut g: OpenGrain) -> Result<(), MxlError> {
         g.info.validSlices = g.info.totalSlices;
         g.info.flags = 0;
-        check(unsafe { self.instance.api.flow_writer_commit_grain(self.raw, &g.info) })
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_commit_grain(self.raw, &g.info)
+        })
     }
 
     /// Give an open grain up.
@@ -467,7 +507,11 @@ impl RawWriter {
         f: impl FnOnce(&mut [(&mut [f32], &mut [f32])]),
     ) -> Result<(), MxlError> {
         let mut buf: mxl_sys::MutableWrappedMultiBufferSlice = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_writer_open_samples(self.raw, index, count, &mut buf) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_open_samples(self.raw, index, count, &mut buf)
+        })?;
         let channels = buf.count;
         let mut slices: Vec<(&mut [f32], &mut [f32])> = (0..channels)
             .map(|c| unsafe {
@@ -487,7 +531,9 @@ impl RawWriter {
 impl Drop for RawWriter {
     fn drop(&mut self) {
         unsafe {
-            self.instance.api.release_flow_writer(self.instance.raw, self.raw);
+            self.instance
+                .api
+                .release_flow_writer(self.instance.raw, self.raw);
         }
     }
 }
@@ -510,14 +556,24 @@ impl AudioReader {
 
     pub fn head(&self) -> Result<u64, MxlError> {
         let mut info: FlowRuntimeInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_runtime_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_runtime_info(self.raw, &mut info)
+        })?;
         Ok(info.headIndex)
     }
 
     /// Copy `count` samples ending at `index` of each channel into `out`
     /// (`out[c]` gets `count` samples). Waits up to `timeout_ns` for samples
     /// the writer hasn't committed yet (0: don't wait). `false`: not available.
-    pub fn read(&self, index: u64, count: usize, out: &mut [Vec<f32>], timeout_ns: u64) -> Result<bool, MxlError> {
+    pub fn read(
+        &self,
+        index: u64,
+        count: usize,
+        out: &mut [Vec<f32>],
+        timeout_ns: u64,
+    ) -> Result<bool, MxlError> {
         let mut buf: mxl_sys::WrappedMultiBufferSlice = unsafe { std::mem::zeroed() };
         let status = unsafe {
             if timeout_ns > 0 {
@@ -532,7 +588,9 @@ impl AudioReader {
         };
         match check(status) {
             Ok(()) => {}
-            Err(MxlError::TooEarly) | Err(MxlError::TooLate) | Err(MxlError::Timeout) => return Ok(false),
+            Err(MxlError::TooEarly) | Err(MxlError::TooLate) | Err(MxlError::Timeout) => {
+                return Ok(false)
+            }
             Err(e) => return Err(e),
         }
         for (c, o) in out.iter_mut().enumerate().take(buf.count) {
@@ -553,7 +611,9 @@ impl AudioReader {
 impl Drop for AudioReader {
     fn drop(&mut self) {
         unsafe {
-            self.instance.api.release_flow_reader(self.instance.raw, self.raw);
+            self.instance
+                .api
+                .release_flow_reader(self.instance.raw, self.raw);
         }
     }
 }
@@ -578,13 +638,25 @@ impl GrainFiles {
     pub fn open(domain: &Path, flow: Uuid, count: u32) -> std::io::Result<GrainFiles> {
         use std::os::unix::io::AsRawFd;
         let dir = flow_dir(domain, flow).join("grains");
-        let mut out = GrainFiles { maps: Vec::with_capacity(count as usize) };
+        let mut out = GrainFiles {
+            maps: Vec::with_capacity(count as usize),
+        };
         for k in 0..count {
-            let f = std::fs::OpenOptions::new().read(true).write(true).open(dir.join(format!("data.{k}")))?;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(format!("data.{k}")))?;
             let len = f.metadata()?.len() as usize;
             // SAFETY: a shared mapping of the whole file, unmapped on drop.
             let p = unsafe {
-                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0)
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
             };
             if p == libc::MAP_FAILED {
                 return Err(std::io::Error::last_os_error());
@@ -596,9 +668,12 @@ impl GrainFiles {
 
     /// The payload of grain `index` (`len` bytes) in this view.
     pub fn payload(&self, index: u64, len: usize) -> Option<*const u8> {
-        let (p, n) = *self.maps.get((index % self.maps.len().max(1) as u64) as usize)?;
+        let (p, n) = *self
+            .maps
+            .get((index % self.maps.len().max(1) as u64) as usize)?;
         // SAFETY: inside the mapping.
-        (GRAIN_PAYLOAD_OFFSET + len <= n).then(|| unsafe { p.add(GRAIN_PAYLOAD_OFFSET) } as *const u8)
+        (GRAIN_PAYLOAD_OFFSET + len <= n)
+            .then(|| unsafe { p.add(GRAIN_PAYLOAD_OFFSET) } as *const u8)
     }
 }
 
@@ -620,5 +695,7 @@ pub fn flow_dir(domain: &Path, flow: Uuid) -> PathBuf {
 /// re-created by a restarted writer.
 pub fn flow_inode(domain: &Path, flow: Uuid) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(flow_dir(domain, flow).join("data")).ok().map(|m| m.ino())
+    std::fs::metadata(flow_dir(domain, flow).join("data"))
+        .ok()
+        .map(|m| m.ino())
 }

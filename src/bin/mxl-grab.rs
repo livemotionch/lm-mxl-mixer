@@ -35,16 +35,27 @@ fn main() {
         if r.read(head, count, &mut buf, 0).expect("read") {
             let means: Vec<String> = buf
                 .iter()
-                .map(|c| format!("{:.4}", c.iter().map(|v| *v as f64).sum::<f64>() / c.len().max(1) as f64))
+                .map(|c| {
+                    format!(
+                        "{:.4}",
+                        c.iter().map(|v| *v as f64).sum::<f64>() / c.len().max(1) as f64
+                    )
+                })
                 .collect();
             let rms: Vec<String> = buf
                 .iter()
                 .map(|c| {
-                    let p = c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / c.len().max(1) as f64;
+                    let p = c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+                        / c.len().max(1) as f64;
                     format!("{:.1}", 10.0 * p.max(1e-12).log10())
                 })
                 .collect();
-            println!("head {head} channels {} mean {} rms_dbfs {}", r.channels, means.join(" "), rms.join(" "));
+            println!(
+                "head {head} channels {} mean {} rms_dbfs {}",
+                r.channels,
+                means.join(" "),
+                rms.join(" ")
+            );
         } else {
             println!("head {head}: no samples");
         }
@@ -96,7 +107,11 @@ fn main() {
             }
         }
         lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let p = |q: f64| lat.get(((lat.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(f64::NAN);
+        let p = |q: f64| {
+            lat.get(((lat.len() as f64 - 1.0) * q) as usize)
+                .copied()
+                .unwrap_or(f64::NAN)
+        };
         println!(
             "grains {got}/{} missing {} (first {:?}); complete after TAI time ms: median {:.2} p99 {:.2} max {:.2}",
             end - start,
@@ -109,13 +124,22 @@ fn main() {
         return;
     }
     let head = reader.head().expect("head");
-    let g = reader.grain(head).ok().flatten().or_else(|| reader.grain(head - 1).ok().flatten()).expect("grain");
+    let g = reader
+        .grain(head)
+        .ok()
+        .flatten()
+        .or_else(|| reader.grain(head - 1).ok().flatten())
+        .expect("grain");
     let data = unsafe { g.data() };
     let (w, h) = (def.width, def.height);
     let stride = v210::line_bytes(w);
     let mut row = vec![0u16; 2 * w];
     if args[3] == "--ppm" {
-        let scale: usize = args.iter().position(|a| a == "--scale").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(1);
+        let scale: usize = args
+            .iter()
+            .position(|a| a == "--scale")
+            .and_then(|i| args.get(i + 1)?.parse().ok())
+            .unwrap_or(1);
         let (ow, oh) = (w / scale, h / scale);
         let mut out = std::fs::File::create(&args[4]).expect("file");
         write!(out, "P6\n{ow} {oh}\n255\n").unwrap();
@@ -124,8 +148,16 @@ fn main() {
             v210::unpack(&data[oy * scale * stride..], 0, &mut row);
             for ox in 0..ow {
                 let x = ox * scale;
-                let (y, cb, cr) = (row[2 * x + 1] as f64, row[4 * (x / 2)] as f64, row[4 * (x / 2) + 2] as f64);
-                let (y, cb, cr) = ((y - 64.0) / 876.0, (cb - 512.0) / 896.0, (cr - 512.0) / 896.0);
+                let (y, cb, cr) = (
+                    row[2 * x + 1] as f64,
+                    row[4 * (x / 2)] as f64,
+                    row[4 * (x / 2) + 2] as f64,
+                );
+                let (y, cb, cr) = (
+                    (y - 64.0) / 876.0,
+                    (cb - 512.0) / 896.0,
+                    (cr - 512.0) / 896.0,
+                );
                 let r = y + 1.5748 * cr;
                 let g = y - 0.1873 * cb - 0.4681 * cr;
                 let b = y + 1.8556 * cb;
@@ -143,7 +175,12 @@ fn main() {
         let (x, y) = a.split_once(',').expect("x,y");
         let (x, y): (usize, usize) = (x.parse().unwrap(), y.parse().unwrap());
         v210::unpack(&data[y * stride..], 0, &mut row);
-        println!("{x},{y} {} {} {}", row[2 * x + 1], row[4 * (x / 2)], row[4 * (x / 2) + 2]);
+        println!(
+            "{x},{y} {} {} {}",
+            row[2 * x + 1],
+            row[4 * (x / 2)],
+            row[4 * (x / 2) + 2]
+        );
     }
 }
 

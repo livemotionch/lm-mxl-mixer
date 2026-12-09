@@ -106,7 +106,15 @@ const STAGES: [&str; 10] = [
     "frame total",
 ];
 
-fn run(w: usize, h: usize, threads: usize, frames: usize, wipe: bool, inputs: &[[Vec<u8>; 2]], stills: &[Vec<u8>]) {
+fn run(
+    w: usize,
+    h: usize,
+    threads: usize,
+    frames: usize,
+    wipe: bool,
+    inputs: &[[Vec<u8>; 2]],
+    stills: &[Vec<u8>],
+) {
     let fb = v210::frame_bytes(w, h, false);
     let pool = StripPool::new(threads);
     let parallel = threads > 1;
@@ -136,9 +144,26 @@ fn run(w: usize, h: usize, threads: usize, frames: usize, wipe: bool, inputs: &[
         // Scene 1: quad split.
         {
             let layers: Vec<Layer10> = (0..4)
-                .map(|i| boxed(inp(5 + i, false), (i % 2) as f64 * 0.5, (i / 2) as f64 * 0.5, 0.5, 0.5, 0))
+                .map(|i| {
+                    boxed(
+                        inp(5 + i, false),
+                        (i % 2) as f64 * 0.5,
+                        (i / 2) as f64 * 0.5,
+                        0.5,
+                        0.5,
+                        0,
+                    )
+                })
                 .collect();
-            mixers[0].draw(&mut scene_buf[0], w, h, &layers, Some(BLACK10), Some(&pool), interval);
+            mixers[0].draw(
+                &mut scene_buf[0],
+                w,
+                h,
+                &layers,
+                Some(BLACK10),
+                Some(&pool),
+                interval,
+            );
         }
         stage(&mut t, 0);
         // Scene 2: 1 + 2 + PiP with a graphic over it.
@@ -150,7 +175,15 @@ fn run(w: usize, h: usize, threads: usize, frames: usize, wipe: bool, inputs: &[
                 boxed(inp(12, false), 0.05, 0.05, 0.3, 0.3, 4),
             ];
             layers.push(linear(Source10::new(&stills[0], w, h, true).unwrap()));
-            mixers[1].draw(&mut scene_buf[1], w, h, &layers, Some(BLACK10), Some(&pool), interval);
+            mixers[1].draw(
+                &mut scene_buf[1],
+                w,
+                h,
+                &layers,
+                Some(BLACK10),
+                Some(&pool),
+                interval,
+            );
         }
         stage(&mut t, 1);
         grains[5][g].copy_from_slice(&scene_buf[0]);
@@ -163,14 +196,30 @@ fn run(w: usize, h: usize, threads: usize, frames: usize, wipe: bool, inputs: &[
                 boxed(inp(14, false), 0.65, 0.05, 0.3, 0.3, 4),
                 linear(inp(15, true)),
             ];
-            mixers[2].draw(&mut me2_buf, w, h, &layers, Some(BLACK10), Some(&pool), interval);
+            mixers[2].draw(
+                &mut me2_buf,
+                w,
+                h,
+                &layers,
+                Some(BLACK10),
+                Some(&pool),
+                interval,
+            );
         }
         stage(&mut t, 3);
         grains[3][g].copy_from_slice(&me2_buf);
         stage(&mut t, 4);
         {
             let layers = vec![Layer10::full(inp(1, false))];
-            mixers[3].draw(&mut grains[4][g], w, h, &layers, Some(BLACK10), Some(&pool), interval);
+            mixers[3].draw(
+                &mut grains[4][g],
+                w,
+                h,
+                &layers,
+                Some(BLACK10),
+                Some(&pool),
+                interval,
+            );
         }
         stage(&mut t, 5);
         // ME 1 clean: background transition, keyers.
@@ -196,20 +245,39 @@ fn run(w: usize, h: usize, threads: usize, frames: usize, wipe: bool, inputs: &[
             luma.keying = Keying::Luma(KeyShape::luma(0.5, 0.1, false));
             layers.push(luma);
             let (clean, _) = grains.split_at_mut(3);
-            mixers[4].draw(&mut clean[2][g], w, h, &layers, Some(BLACK10), Some(&pool), interval);
+            mixers[4].draw(
+                &mut clean[2][g],
+                w,
+                h,
+                &layers,
+                Some(BLACK10),
+                Some(&pool),
+                interval,
+            );
         }
         stage(&mut t, 6);
         // PGM: the clean feed with the DSKs over it.
         {
             let (a, b) = grains.split_at_mut(2);
             a[0][g].copy_from_slice(&b[0][g]);
-            let layers = vec![linear(inp(16, true)), linear(Source10::new(&stills[1], w, h, true).unwrap())];
+            let layers = vec![
+                linear(inp(16, true)),
+                linear(Source10::new(&stills[1], w, h, true).unwrap()),
+            ];
             mixers[5].draw(&mut a[0][g], w, h, &layers, None, Some(&pool), interval);
         }
         stage(&mut t, 7);
         {
             let layers = vec![Layer10::full(inp(2, false)), pip.clone()];
-            mixers[6].draw(&mut grains[1][g], w, h, &layers, Some(BLACK10), Some(&pool), interval);
+            mixers[6].draw(
+                &mut grains[1][g],
+                w,
+                h,
+                &layers,
+                Some(BLACK10),
+                Some(&pool),
+                interval,
+            );
         }
         stage(&mut t, 8);
         let total = start.elapsed().as_secs_f64();
@@ -231,7 +299,10 @@ fn run(w: usize, h: usize, threads: usize, frames: usize, wipe: bool, inputs: &[
     );
     for (name, s) in STAGES.iter().zip(sums) {
         let ms = s / frames as f64 * 1e3;
-        println!("  {name:<40} {ms:>7.2} ms  {:>5.1}% of 20 ms", ms / budget * 100.0);
+        println!(
+            "  {name:<40} {ms:>7.2} ms  {:>5.1}% of 20 ms",
+            ms / budget * 100.0
+        );
     }
     println!("  {:<40} {:>7.2} ms", "worst frame", worst * 1e3);
 }

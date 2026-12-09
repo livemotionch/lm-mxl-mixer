@@ -15,7 +15,7 @@
 //! - [`layout`]: the layout value and what to draw in a frame (visibility)
 //! - [`render`]: drawing an 8-bit frame
 //! - [`formats`], [`scale`], [`color`], [`kernels`]: the pieces
-//! - [`config`]: rectangles, layers, crop, borders 
+//! - [`config`]: rectangles, layers, crop, borders
 
 pub mod color;
 pub mod config;

@@ -979,7 +979,7 @@ pub fn hbox_pairs(u: &mut [u8], v: &mut [u8], acc: &[u16], k: usize, hb: HBox) {
 pub fn prefetch(bytes: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
         let p = bytes.as_ptr();
         let mut i = 0;
         while i < bytes.len() {

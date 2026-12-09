@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 /// in place; returns each `(key-<n>, in-<m>)`. A state without key inputs
 /// is left as it is.
 pub fn key_inputs(state: &mut Value) -> Vec<(String, String)> {
-    let Some(t) = state.get_mut("topology").and_then(Value::as_object_mut) else { return Vec::new() };
+    let Some(t) = state.get_mut("topology").and_then(Value::as_object_mut) else {
+        return Vec::new();
+    };
     let keys = numbers(t.get("key_inputs"));
     t.remove("key_inputs");
     if keys.is_empty() {
@@ -62,7 +64,9 @@ fn numbers(v: Option<&Value>) -> Vec<u64> {
 /// scene-<m>)`. A state without SuperSources is left as it is (but for an
 /// empty `super_sources`, which goes).
 pub fn super_sources(state: &mut Value) -> Vec<(String, String)> {
-    let Some(obj) = state.as_object_mut() else { return Vec::new() };
+    let Some(obj) = state.as_object_mut() else {
+        return Vec::new();
+    };
     let configs = match obj.remove("super_sources") {
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
@@ -70,7 +74,10 @@ pub fn super_sources(state: &mut Value) -> Vec<(String, String)> {
     if let Some(Value::Array(layouts)) = obj.remove("ss_layouts") {
         let mut out: Vec<Value> = layouts.iter().map(layout).collect();
         if !out.iter().any(|l| l["id"] == "full") {
-            out.insert(0, json!({"id": "full", "name": "Full", "layers": [{"slot": 1, "key": "none"}]}));
+            out.insert(
+                0,
+                json!({"id": "full", "name": "Full", "layers": [{"slot": 1, "key": "none"}]}),
+            );
         }
         obj.insert("layouts".into(), Value::Array(out));
     }
@@ -80,7 +87,10 @@ pub fn super_sources(state: &mut Value) -> Vec<(String, String)> {
         Some(t) => numbers(t.get("super_sources")),
         None => (1..=configs.len() as u64).collect(),
     };
-    let had_list = obj.get("scenes").and_then(Value::as_array).map_or(0, Vec::len);
+    let had_list = obj
+        .get("scenes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     let t = obj.get_mut("topology").and_then(Value::as_object_mut);
     let mut scenes = match &t {
         Some(t) => numbers(t.get("scenes")),
@@ -142,9 +152,15 @@ fn box_layer(b: &Value, n: usize, rate: &Value) -> Value {
 /// small box on top), else box 1 on top.
 fn box_layers(boxes: &[Value], keep: impl Fn(&Value) -> bool, rate: &Value) -> Vec<Value> {
     let area = |b: &Value| b["w"].as_f64().unwrap_or(0.5) * b["h"].as_f64().unwrap_or(0.5);
-    let mut order: Vec<usize> = (0..boxes.len()).filter(|&i| keep(&boxes[i])).rev().collect();
+    let mut order: Vec<usize> = (0..boxes.len())
+        .filter(|&i| keep(&boxes[i]))
+        .rev()
+        .collect();
     order.sort_by(|&a, &b| area(&boxes[b]).total_cmp(&area(&boxes[a])));
-    order.into_iter().map(|i| box_layer(&boxes[i], i + 1, rate)).collect()
+    order
+        .into_iter()
+        .map(|i| box_layer(&boxes[i], i + 1, rate))
+        .collect()
 }
 
 /// A SuperSource's settings as a scene's.
@@ -156,7 +172,9 @@ fn scene(ss: &Value) -> Value {
     let foreground = art["place"] == "foreground";
     let mut layers = Vec::new();
     if let (Some(src), false) = (art_source, foreground) {
-        layers.push(json!({"source": src, "key": "none", "fit": "stretch", "name": "Art", "rate_ms": rate}));
+        layers.push(
+            json!({"source": src, "key": "none", "fit": "stretch", "name": "Art", "rate_ms": rate}),
+        );
     }
     layers.extend(box_layers(&boxes, |_| true, &rate));
     if let (Some(src), true) = (art_source, foreground) {
@@ -215,7 +233,10 @@ fn rename(v: &mut Value, map: &[(String, String)]) {
             let entries: Vec<(String, Value)> = std::mem::take(o).into_iter().collect();
             for (k, mut x) in entries {
                 rename(&mut x, map);
-                let k = map.iter().find(|(old, _)| *old == k).map_or(k, |(_, new)| new.clone());
+                let k = map
+                    .iter()
+                    .find(|(old, _)| *old == k)
+                    .map_or(k, |(_, new)| new.clone());
                 o.insert(k, x);
             }
         }
@@ -237,12 +258,22 @@ mod tests {
             "scenes": [{"layers": [{"source": "key-1"}]}],
         });
         let map = key_inputs(&mut s);
-        assert_eq!(map, vec![("key-1".into(), "in-6".into()), ("key-2".into(), "in-7".into())]);
+        assert_eq!(
+            map,
+            vec![
+                ("key-1".into(), "in-6".into()),
+                ("key-2".into(), "in-7".into())
+            ]
+        );
         assert_eq!(s["topology"]["inputs"], json!([1, 2, 5, 6, 7]));
         assert!(s["topology"].get("key_inputs").is_none());
         assert_eq!(s["order"], json!(["in-1", "in-7", "in-2", "in-5", "in-6"]));
         assert_eq!(s["mes"][0]["program"], "in-7");
-        assert_eq!(s["mes"][0]["keyers"][0], json!({"label": "Key 1", "source": "in-6"}), "a keyer's label is not an id");
+        assert_eq!(
+            s["mes"][0]["keyers"][0],
+            json!({"label": "Key 1", "source": "in-6"}),
+            "a keyer's label is not an id"
+        );
         assert_eq!(s["mes"][0]["dsks"][0]["source"], "in-7");
         assert_eq!(s["scenes"][0]["layers"][0]["source"], "in-6");
         // Its own name goes (the input's is "In 6"); a name it was given stays.
@@ -287,13 +318,26 @@ mod tests {
             "ss_layouts": [{"id": "pip", "name": "PiP", "boxes": [bx(true, "", 0.0, 1.0), bx(true, "", 0.6, 0.3), bx(false, "", 0.0, 0.5)]}],
         });
         let map = super_sources(&mut s);
-        assert_eq!(map, vec![("ssrc-1".into(), "scene-4".into()), ("ssrc-2".into(), "scene-5".into())]);
+        assert_eq!(
+            map,
+            vec![
+                ("ssrc-1".into(), "scene-4".into()),
+                ("ssrc-2".into(), "scene-5".into())
+            ]
+        );
         assert_eq!(s["topology"]["scenes"], json!([3, 4, 5]));
-        assert!(s["topology"].get("super_sources").is_none() && s.get("super_sources").is_none() && s.get("ss_layouts").is_none());
+        assert!(
+            s["topology"].get("super_sources").is_none()
+                && s.get("super_sources").is_none()
+                && s.get("ss_layouts").is_none()
+        );
         assert_eq!(s["order"], json!(["in-1", "scene-5", "scene-4"]));
         assert_eq!(s["mes"][0]["program"], "scene-4");
         assert_eq!(s["mes"][0]["keyers"][0]["source"], "scene-5");
-        assert_eq!(s["scenes"][0]["layers"][0]["source"], "scene-4", "a scene that showed it shows the scene");
+        assert_eq!(
+            s["scenes"][0]["layers"][0]["source"], "scene-4",
+            "a scene that showed it shows the scene"
+        );
         assert_eq!(s["labels"], json!({"scene-5": "Split"}));
         let sc = &s["scenes"][1];
         assert_eq!(sc["background"], "#102030");
@@ -301,17 +345,32 @@ mod tests {
         assert_eq!(sc["slots"], json!(["in-1", "in-2", "in-1"]));
         let layers = sc["layers"].as_array().unwrap();
         let slots: Vec<Value> = layers.iter().map(|l| l["slot"].clone()).collect();
-        assert_eq!(slots, vec![json!(1), json!(3), json!(2), Value::Null], "big under small, the art on top");
+        assert_eq!(
+            slots,
+            vec![json!(1), json!(3), json!(2), Value::Null],
+            "big under small, the art on top"
+        );
         assert_eq!(layers[1]["on"], false, "an off box: a layer that is off");
         assert_eq!(layers[0]["rate_ms"], 300);
         assert_eq!(layers[3]["key"], "luma");
         assert_eq!(layers[3]["clip"], 0.4);
         let sc2 = &s["scenes"][2];
-        assert_eq!(sc2["layers"][0], json!({"source": "still-2", "key": "none", "fit": "stretch", "name": "Art", "rate_ms": 500}));
+        assert_eq!(
+            sc2["layers"][0],
+            json!({"source": "still-2", "key": "none", "fit": "stretch", "name": "Art", "rate_ms": 500})
+        );
         let l = &s["layouts"];
         assert_eq!(l[0]["id"], "full");
         assert_eq!(l[1]["id"], "pip");
-        assert_eq!(l[1]["layers"].as_array().unwrap().iter().map(|x| x["slot"].clone()).collect::<Vec<_>>(), vec![json!(1), json!(2)]);
+        assert_eq!(
+            l[1]["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["slot"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!(1), json!(2)]
+        );
         // It parses as a state.
         let saved: crate::control::Saved = serde_json::from_value(s).unwrap();
         assert_eq!(saved.scenes.len(), 3);

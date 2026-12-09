@@ -335,20 +335,46 @@ impl Me {
     /// (off) where `None`. A running transition keeps the keys it takes
     /// along that stay.
     pub fn remap_keyers(&mut self, from: &[Option<usize>], rate_ms: u32) {
-        let (keyers, ms, ties) = (std::mem::take(&mut self.keyers), std::mem::take(&mut self.keyer_ms), std::mem::take(&mut self.ties));
-        self.keyers = from.iter().map(|o| o.and_then(|i| keyers.get(i).cloned()).unwrap_or_default()).collect();
-        self.keyer_ms = from.iter().map(|o| o.and_then(|i| ms.get(i).copied()).unwrap_or(rate_ms)).collect();
-        self.ties = from.iter().map(|o| o.and_then(|i| ties.get(i).copied()).unwrap_or(false)).collect();
+        let (keyers, ms, ties) = (
+            std::mem::take(&mut self.keyers),
+            std::mem::take(&mut self.keyer_ms),
+            std::mem::take(&mut self.ties),
+        );
+        self.keyers = from
+            .iter()
+            .map(|o| o.and_then(|i| keyers.get(i).cloned()).unwrap_or_default())
+            .collect();
+        self.keyer_ms = from
+            .iter()
+            .map(|o| o.and_then(|i| ms.get(i).copied()).unwrap_or(rate_ms))
+            .collect();
+        self.ties = from
+            .iter()
+            .map(|o| o.and_then(|i| ties.get(i).copied()).unwrap_or(false))
+            .collect();
         if let Some(a) = &mut self.active {
-            a.keys = a.keys.iter().filter_map(|&(k, on)| from.iter().position(|o| *o == Some(k)).map(|j| (j, on))).collect();
+            a.keys = a
+                .keys
+                .iter()
+                .filter_map(|&(k, on)| from.iter().position(|o| *o == Some(k)).map(|j| (j, on)))
+                .collect();
         }
     }
 
     /// Downstream keyers by where each comes from (as [`Me::remap_keyers`]).
     pub fn remap_dsks(&mut self, from: &[Option<usize>], rate_ms: u32) {
-        let (dsks, ms) = (std::mem::take(&mut self.dsks), std::mem::take(&mut self.dsk_ms));
-        self.dsks = from.iter().map(|o| o.and_then(|i| dsks.get(i).cloned()).unwrap_or_default()).collect();
-        self.dsk_ms = from.iter().map(|o| o.and_then(|i| ms.get(i).copied()).unwrap_or(rate_ms)).collect();
+        let (dsks, ms) = (
+            std::mem::take(&mut self.dsks),
+            std::mem::take(&mut self.dsk_ms),
+        );
+        self.dsks = from
+            .iter()
+            .map(|o| o.and_then(|i| dsks.get(i).cloned()).unwrap_or_default())
+            .collect();
+        self.dsk_ms = from
+            .iter()
+            .map(|o| o.and_then(|i| ms.get(i).copied()).unwrap_or(rate_ms))
+            .collect();
     }
 
     /// Whether a transition runs (auto or T-bar away from rest).
@@ -608,8 +634,16 @@ impl Me {
 
     /// Put an upstream keyer on air or take it off (`on`: `None` toggles),
     /// fading over its rate unless `cut`.
-    pub fn set_keyer(&mut self, keyer: usize, on: Option<bool>, cut: bool) -> Result<(), VisionError> {
-        let ms = *self.keyer_ms.get(keyer).ok_or(VisionError::NoKeyer(keyer))?;
+    pub fn set_keyer(
+        &mut self,
+        keyer: usize,
+        on: Option<bool>,
+        cut: bool,
+    ) -> Result<(), VisionError> {
+        let ms = *self
+            .keyer_ms
+            .get(keyer)
+            .ok_or(VisionError::NoKeyer(keyer))?;
         let frame_ns = self.frame_ns;
         let k = &mut self.keyers[keyer];
         let on = on.unwrap_or(!k.on);
@@ -630,7 +664,9 @@ impl Me {
     /// The ME's outputs at `time`: advances transitions and fades, finishes
     /// them on their last frame.
     pub fn frame(&mut self, time: Option<u64>) -> MeFrame {
-        let time = time.or(self.last_time.map(|t| t + self.frame_ns)).unwrap_or(0);
+        let time = time
+            .or(self.last_time.map(|t| t + self.frame_ns))
+            .unwrap_or(0);
         self.last_time = Some(time);
         let mut events = FrameEvents::default();
         let frame_ns = self.frame_ns;
@@ -718,7 +754,10 @@ impl Me {
                 }
             }
             if level > 0.0 {
-                layers.push(SceneLayer::Keyer { keyer: i, alpha: level });
+                layers.push(SceneLayer::Keyer {
+                    keyer: i,
+                    alpha: level,
+                });
             }
         }
         layers.extend(clip_layer);
@@ -728,7 +767,10 @@ impl Me {
             let level = k.frame(time, frame_ns);
             events.changed |= moving && !k.moving();
             if level > 0.0 {
-                layers.push(SceneLayer::Dsk { dsk: i, alpha: level });
+                layers.push(SceneLayer::Dsk {
+                    dsk: i,
+                    alpha: level,
+                });
             }
         }
         let moving = self.ftb.moving();
@@ -870,7 +912,12 @@ mod tests {
         let mut m = me();
         m.auto().unwrap();
         let start = 77 * FRAME + 3;
-        let times = [start, start + FRAME - 40, start + 2 * FRAME + 90, start + 3 * FRAME];
+        let times = [
+            start,
+            start + FRAME - 40,
+            start + 2 * FRAME + 90,
+            start + 3 * FRAME,
+        ];
         let p: Vec<f64> = times
             .iter()
             .map(|t| {
@@ -984,7 +1031,22 @@ mod tests {
         }
         // Every clip frame, one per output frame, then the end.
         let clip: Vec<_> = seen.iter().map(|s| s.1.map(|c| c.1)).collect();
-        assert_eq!(clip, vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), None]);
+        assert_eq!(
+            clip,
+            vec![
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+                None
+            ]
+        );
         // The background and the tied keyer change with clip frame 4.
         assert_eq!(seen[3].0, Some(0));
         assert_eq!(seen[3].2, vec![]);
@@ -1029,10 +1091,16 @@ mod tests {
         m.set_dsk(0, Some(true), true).unwrap();
         m.set_ftb(Some(true), true);
         let f = m.frame(Some(0));
-        assert!(f.program.iter().any(|l| matches!(l, SceneLayer::Dsk { .. })));
+        assert!(f
+            .program
+            .iter()
+            .any(|l| matches!(l, SceneLayer::Dsk { .. })));
         assert!(matches!(f.program.last(), Some(SceneLayer::Fill { .. })));
         assert_eq!(keyers(&f.clean), vec![(0, 1.0)]);
-        assert!(!f.clean.iter().any(|l| matches!(l, SceneLayer::Dsk { .. } | SceneLayer::Fill { .. })));
+        assert!(!f
+            .clean
+            .iter()
+            .any(|l| matches!(l, SceneLayer::Dsk { .. } | SceneLayer::Fill { .. })));
     }
 
     #[test]

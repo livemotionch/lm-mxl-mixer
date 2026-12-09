@@ -100,7 +100,10 @@ impl Frames {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
         if len == 0 || frame_bytes == 0 || len % frame_bytes != 0 {
-            return Err(format!("{}: not whole frames of this format", path.display()));
+            return Err(format!(
+                "{}: not whole frames of this format",
+                path.display()
+            ));
         }
         // SAFETY: a fresh read-only shared mapping of a file we opened; the
         // file is replaced by rename only, never written in place.
@@ -115,9 +118,17 @@ impl Frames {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()));
+            return Err(format!(
+                "{}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
         }
-        Ok(Frames { ptr, len, frame_bytes })
+        Ok(Frames {
+            ptr,
+            len,
+            frame_bytes,
+        })
     }
 
     pub fn count(&self) -> usize {
@@ -132,7 +143,12 @@ impl Frames {
         }
         let i = i.min(n - 1);
         // SAFETY: inside the mapping, which lives as long as `self`.
-        Some(unsafe { std::slice::from_raw_parts((self.ptr as *const u8).add(i * self.frame_bytes), self.frame_bytes) })
+        Some(unsafe {
+            std::slice::from_raw_parts(
+                (self.ptr as *const u8).add(i * self.frame_bytes),
+                self.frame_bytes,
+            )
+        })
     }
 }
 
@@ -183,7 +199,11 @@ pub fn strip_rgba(frames: &Frames, w: usize, h: usize) -> Vec<u8> {
     let stride = v210::line_bytes(w);
     let kstride = v210::key_line_bytes(w);
     for t in 0..STRIP_TILES {
-        let i = if STRIP_TILES > 1 { t * (n - 1) / (STRIP_TILES - 1) } else { 0 };
+        let i = if STRIP_TILES > 1 {
+            t * (n - 1) / (STRIP_TILES - 1)
+        } else {
+            0
+        };
         let Some(f) = frames.frame(i) else { continue };
         let (fill, key) = f.split_at(stride * h);
         for y in 0..STRIP_H {
@@ -197,7 +217,11 @@ pub fn strip_rgba(frames: &Frames, w: usize, h: usize) -> Vec<u8> {
                 let cb = (v210::sample(row, 2 * pair) as f32 - 512.0) / 896.0;
                 let cr = (v210::sample(row, 2 * pair + 2) as f32 - 512.0) / 896.0;
                 let k = (v210::sample(krow, sx) as f32 - 64.0) / 876.0;
-                let rgb = [yy + 1.5748 * cr, yy - 0.1873 * cb - 0.4681 * cr, yy + 1.8556 * cb];
+                let rgb = [
+                    yy + 1.5748 * cr,
+                    yy - 0.1873 * cb - 0.4681 * cr,
+                    yy + 1.8556 * cb,
+                ];
                 let o = (y * sw + t * STRIP_W + x) * 4;
                 for c in 0..3 {
                     out[o + c] = (rgb[c].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -231,7 +255,12 @@ impl Store {
     /// (its mapping stays valid while the engine still holds it).
     /// `fps`: the rate of an image sequence (default the mixer's); a video
     /// has its own.
-    pub fn import_clip(&self, slot: usize, name: &str, fps: Option<(u32, u32)>) -> Result<Clip, String> {
+    pub fn import_clip(
+        &self,
+        slot: usize,
+        name: &str,
+        fps: Option<(u32, u32)>,
+    ) -> Result<Clip, String> {
         let upload = self.clip_upload_path(slot);
         let tmp = self.clip_path(slot, "v210a.tmp");
         let source = match self.source(slot, &upload, fps) {
@@ -251,7 +280,9 @@ impl Store {
             }
         };
         let cut_frame = frames / 2;
-        let thumb = self.clip_thumb(&source, &upload, cut_frame).unwrap_or_default();
+        let thumb = self
+            .clip_thumb(&source, &upload, cut_frame)
+            .unwrap_or_default();
         let info = ClipInfo {
             name: clean_name(name),
             frames,
@@ -289,7 +320,20 @@ impl Store {
         let size = format!("{}x{}", STRIP_TILES * STRIP_W, STRIP_H);
         let png = (|| -> Result<Vec<u8>, String> {
             let mut child = Command::new(&self.ffmpeg)
-                .args(["-hide_banner", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-i", "pipe:0"])
+                .args([
+                    "-hide_banner",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-s",
+                    &size,
+                    "-i",
+                    "pipe:0",
+                ])
                 .args(["-frames:v", "1", "-f", "image2", "-c:v", "png", "pipe:1"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -342,7 +386,14 @@ impl Store {
                 e
             }
         })?;
-        source.args = vec!["-framerate".into(), format!("{n}/{d}").into(), "-start_number".into(), "0".into(), "-i".into(), u.pattern.clone().into()];
+        source.args = vec![
+            "-framerate".into(),
+            format!("{n}/{d}").into(),
+            "-start_number".into(),
+            "0".into(),
+            "-i".into(),
+            u.pattern.clone().into(),
+        ];
         source.sequence = Some((
             SequenceInfo {
                 files: u.files,
@@ -366,7 +417,9 @@ impl Store {
         let mut child = Command::new(&self.ffmpeg)
             .args(["-hide_banner", "-nostdin", "-v", "info"])
             .args(&src.args)
-            .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .args([
+                "-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -412,8 +465,16 @@ impl Store {
             return Err(format!("longer than {MAX_SECONDS} s ({max} frames)"));
         }
         if frames == 0 || !status.success() {
-            let last = log.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no frames");
-            let what = if src.sequence.is_some() { "frames ffmpeg reads" } else { "a video ffmpeg reads" };
+            let last = log
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no frames");
+            let what = if src.sequence.is_some() {
+                "frames ffmpeg reads"
+            } else {
+                "a video ffmpeg reads"
+            };
             return Err(format!("not {what} ({})", last.trim()));
         }
         let (sw, sh) = crate::media::source_size(&log).unwrap_or((w as u32, h as u32));
@@ -424,18 +485,35 @@ impl Store {
     /// `file`, or the sequence's picture shown then.
     fn clip_thumb(&self, src: &Source, file: &Path, frame: u32) -> Result<Vec<u8>, String> {
         let t = frame as f64 * self.rate_d as f64 / self.rate_n.max(1) as f64;
-        let vf = format!("scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease,format=rgba");
+        let vf =
+            format!("scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease,format=rgba");
         let input: Vec<std::ffi::OsString> = match &src.sequence {
             Some((_, paths, (n, d))) => {
-                let i = ((t * *n as f64 / *d as f64).floor() as usize).min(paths.len().saturating_sub(1));
+                let i = ((t * *n as f64 / *d as f64).floor() as usize)
+                    .min(paths.len().saturating_sub(1));
                 vec!["-i".into(), paths[i].clone().into()]
             }
-            None => vec!["-ss".into(), format!("{t:.3}").into(), "-i".into(), file.into()],
+            None => vec![
+                "-ss".into(),
+                format!("{t:.3}").into(),
+                "-i".into(),
+                file.into(),
+            ],
         };
         let out = Command::new(&self.ffmpeg)
             .args(["-hide_banner", "-nostdin", "-v", "error"])
             .args(&input)
-            .args(["-frames:v", "1", "-vf", &vf, "-f", "image2", "-c:v", "png", "pipe:1"])
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &vf,
+                "-f",
+                "image2",
+                "-c:v",
+                "png",
+                "pipe:1",
+            ])
             .stdin(Stdio::null())
             .output()
             .map_err(|e| e.to_string())?;
@@ -451,14 +529,24 @@ impl Store {
     pub fn load_clips(&self, slots: std::ops::Range<usize>) -> Vec<Option<Clip>> {
         slots
             .map(|slot| {
-                let info: ClipInfo = serde_json::from_slice(&std::fs::read(self.clip_path(slot, "json")).ok()?).ok()?;
-                let thumb: Arc<[u8]> = std::fs::read(self.clip_path(slot, "png")).unwrap_or_default().into();
+                let info: ClipInfo =
+                    serde_json::from_slice(&std::fs::read(self.clip_path(slot, "json")).ok()?)
+                        .ok()?;
+                let thumb: Arc<[u8]> = std::fs::read(self.clip_path(slot, "png"))
+                    .unwrap_or_default()
+                    .into();
                 let path = self.clip_path(slot, "v210a");
-                let ok = std::fs::metadata(&path).is_ok_and(|m| m.len() as usize == info.frames as usize * self.frame_bytes());
+                let ok = std::fs::metadata(&path)
+                    .is_ok_and(|m| m.len() as usize == info.frames as usize * self.frame_bytes());
                 if !ok {
                     let tmp = self.clip_path(slot, "v210a.tmp");
-                    let fps = info.sequence.as_ref().and_then(|s| crate::sequence::parse_fps(&s.fps));
-                    let r = self.source(slot, &self.clip_path(slot, "src"), fps).and_then(|s| self.decode_clip(&s, &tmp));
+                    let fps = info
+                        .sequence
+                        .as_ref()
+                        .and_then(|s| crate::sequence::parse_fps(&s.fps));
+                    let r = self
+                        .source(slot, &self.clip_path(slot, "src"), fps)
+                        .and_then(|s| self.decode_clip(&s, &tmp));
                     match r {
                         Ok(_) => {
                             let _ = std::fs::rename(&tmp, &path);
@@ -476,10 +564,11 @@ impl Store {
                         info.frames = frames.count() as u32;
                         info.cut_frame = info.cut_frame.min(info.frames.saturating_sub(1));
                         info.mix_frames = info.mix_frames.min(info.frames - info.cut_frame);
-                        let strip: Arc<[u8]> = match std::fs::read(self.clip_path(slot, "strip.png")) {
-                            Ok(p) if ok => p.into(),
-                            _ => self.make_strip(slot, &frames),
-                        };
+                        let strip: Arc<[u8]> =
+                            match std::fs::read(self.clip_path(slot, "strip.png")) {
+                                Ok(p) if ok => p.into(),
+                                _ => self.make_strip(slot, &frames),
+                            };
                         Some(Clip {
                             info,
                             frames: Arc::new(frames),
@@ -498,7 +587,15 @@ impl Store {
 
     /// Remove a clip's files (a mapping the engine still holds stays valid).
     pub fn remove_clip(&self, slot: usize) {
-        for ext in ["json", "v210a", "png", "strip.png", "src", "upload", "v210a.tmp"] {
+        for ext in [
+            "json",
+            "v210a",
+            "png",
+            "strip.png",
+            "src",
+            "upload",
+            "v210a.tmp",
+        ] {
             let _ = std::fs::remove_file(self.clip_path(slot, ext));
         }
         let _ = std::fs::remove_dir_all(self.clip_path(slot, "frames"));
@@ -536,7 +633,17 @@ mod tests {
         // 2 s at 10 fps with alpha (QuickTime Animation): 50 frames at 25.
         let src = store.dir.join("in.mov");
         let st = Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "lavfi", "-i", "color=red@0.5:s=64x36:r=10:d=2,format=rgba", "-c:v", "qtrle", "-y"])
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red@0.5:s=64x36:r=10:d=2,format=rgba",
+                "-c:v",
+                "qtrle",
+                "-y",
+            ])
             .arg(&src)
             .status()
             .unwrap();
@@ -547,19 +654,36 @@ mod tests {
         assert_eq!(clip.info.cut_frame, 25);
         assert!(clip.info.alpha);
         assert_eq!(clip.frames.count(), 50);
-        assert_eq!(clip.frames.frame(99).unwrap().len(), v210::frame_bytes(96, 54, true));
+        assert_eq!(
+            clip.frames.frame(99).unwrap().len(),
+            v210::frame_bytes(96, 54, true)
+        );
         // The filmstrip: a PNG; half-transparent red (the source is red at 50 %).
         assert!(clip.strip.starts_with(b"\x89PNG"));
         let rgba = strip_rgba(&clip.frames, 96, 54);
         let mid = (45 * STRIP_TILES * STRIP_W + 80) * 4;
-        assert!(rgba[mid] > 200 && rgba[mid + 1] < 40 && (100..160).contains(&rgba[mid + 3]), "{:?}", &rgba[mid..mid + 4]);
+        assert!(
+            rgba[mid] > 200 && rgba[mid + 1] < 40 && (100..160).contains(&rgba[mid + 3]),
+            "{:?}",
+            &rgba[mid..mid + 4]
+        );
         // Kept: loaded again.
         let loaded = store.load_clips(0..2);
         assert!(loaded[1].is_none());
         assert_eq!(loaded[0].as_ref().unwrap().info, clip.info);
         // Too long.
         let st = Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "lavfi", "-i", "color=blue:s=32x18:r=5:d=11", "-c:v", "qtrle", "-y"])
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=32x18:r=5:d=11",
+                "-c:v",
+                "qtrle",
+                "-y",
+            ])
             .arg(store.dir.join("long.mov"))
             .status()
             .unwrap();
@@ -590,7 +714,18 @@ mod tests {
         let frames = dir.path().join("tga");
         std::fs::create_dir_all(&frames).unwrap();
         let st = Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "lavfi", "-i", "color=red@0.5:s=64x36:r=25:d=0.4,format=rgba", "-c:v", "targa", "-start_number", "1"])
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red@0.5:s=64x36:r=25:d=0.4,format=rgba",
+                "-c:v",
+                "targa",
+                "-start_number",
+                "1",
+            ])
             .arg(frames.join("f_%d.tga"))
             .status()
             .unwrap();
@@ -605,9 +740,15 @@ mod tests {
         assert!(clip.info.alpha);
         assert_eq!((clip.info.width, clip.info.height), (64, 36));
         let seq = clip.info.sequence.clone().unwrap();
-        assert_eq!((seq.files, seq.format.as_str(), seq.fps.as_str()), (10, "tga", "25/1"));
+        assert_eq!(
+            (seq.files, seq.format.as_str(), seq.fps.as_str()),
+            (10, "tga", "25/1")
+        );
         assert!(clip.thumb.starts_with(b"\x89PNG"));
-        assert!(!store.dir.join("clip-1.frames").exists(), "unpacked frames removed");
+        assert!(
+            !store.dir.join("clip-1.frames").exists(),
+            "unpacked frames removed"
+        );
         // Made again from the archive (another format): same length.
         std::fs::remove_file(store.dir.join("clip-1.v210a")).unwrap();
         assert_eq!(store.load_clips(0..1)[0].as_ref().unwrap().info.frames, 20);
@@ -616,7 +757,10 @@ mod tests {
         b.append_dir_all("sting", &frames).unwrap();
         b.finish().unwrap();
         drop(b);
-        let err = store.import_clip(1, "slow.tar", Some((1, 2))).err().unwrap();
+        let err = store
+            .import_clip(1, "slow.tar", Some((1, 2)))
+            .err()
+            .unwrap();
         assert!(err.contains("longer than"), "{err}");
     }
 }

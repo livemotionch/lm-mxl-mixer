@@ -74,6 +74,10 @@ pub struct InputCounters {
     /// Of `gpu_copy_fallback`: an agent's copy not there yet and not waited
     /// for (read offset ≤ 1, docs/gpu-backend.md §13)
     pub gpu_copy_unwaited: u64,
+    /// From host memory because the input stopped asking for its agent's
+    /// copy (`MIXER_GPU_FLOWS_AGENT_DROP`, read offset ≤ 1; not counted in
+    /// `gpu_copy_fallback`)
+    pub gpu_copy_dropped: u64,
 }
 
 struct Open {
@@ -162,8 +166,15 @@ impl Instances {
     /// otherwise be opened again as the same invalid reader. Readers of the
     /// old instance keep it alive until they are dropped.
     pub fn evict(&mut self, instance: &Arc<Instance>) {
-        if self.map.get(&instance.domain).is_some_and(|i| Arc::ptr_eq(i, instance)) {
-            tracing::info!("MXL domain {}: a new instance for re-created flows", instance.domain.display());
+        if self
+            .map
+            .get(&instance.domain)
+            .is_some_and(|i| Arc::ptr_eq(i, instance))
+        {
+            tracing::info!(
+                "MXL domain {}: a new instance for re-created flows",
+                instance.domain.display()
+            );
             self.map.remove(&instance.domain);
         }
     }
@@ -183,7 +194,12 @@ const CHECK_NS: u64 = 1_000_000_000;
 /// (2.6 took only the head, and only when it was older than `wanted`: with
 /// such a writer at a read offset of 1 the grain wanted is the head itself,
 /// still partial, and the last grain was drawn again and again.)
-fn newest_complete(head: u64, wanted: Option<u64>, last: Option<u64>, grain: impl Fn(u64) -> Option<Grain>) -> Option<Grain> {
+fn newest_complete(
+    head: u64,
+    wanted: Option<u64>,
+    last: Option<u64>,
+    grain: impl Fn(u64) -> Option<Grain>,
+) -> Option<Grain> {
     let top = match wanted {
         Some(w) => head.min(w.checked_sub(1)?),
         None => head,
@@ -385,16 +401,23 @@ impl VideoInput {
                     // Not there (not yet, or partial): the newest complete
                     // grain before it, if newer than the last one drawn.
                     if let Ok(head) = o.reader.head() {
-                        let last = self.last.as_ref().and_then(|(l, st)| (!*st).then_some(l.index));
-                        new_grain = newest_complete(head, Some(index), last, |i| o.reader.grain(i).ok().flatten())
-                            .map(|g| (g, true));
+                        let last = self
+                            .last
+                            .as_ref()
+                            .and_then(|(l, st)| (!*st).then_some(l.index));
+                        new_grain = newest_complete(head, Some(index), last, |i| {
+                            o.reader.grain(i).ok().flatten()
+                        })
+                        .map(|g| (g, true));
                     }
                 }
                 Err(MxlError::TooLate) => {
                     // Far behind the writer (a clock offset): its newest
                     // complete grain.
                     if let Ok(head) = o.reader.head() {
-                        new_grain = newest_complete(head, None, None, |i| o.reader.grain(i).ok().flatten()).map(|g| (g, true));
+                        new_grain =
+                            newest_complete(head, None, None, |i| o.reader.grain(i).ok().flatten())
+                                .map(|g| (g, true));
                     }
                 }
                 Err(e) => {
@@ -422,7 +445,11 @@ impl VideoInput {
             self.stale = None;
             self.last = Some((g, false));
             self.last_new = now;
-            self.state = if late { InputState::Holding } else { InputState::Ok };
+            self.state = if late {
+                InputState::Holding
+            } else {
+                InputState::Ok
+            };
         } else if let Some(_) = &self.last {
             if now.saturating_sub(self.last_new) > hold_max_ns {
                 self.counters.missed += 1;
@@ -442,19 +469,33 @@ impl VideoInput {
         let writable = self.writable;
         let gpu_flows = self.gpu_flows;
         let name = &self.name;
-        let o = if in_stale { self.stale.as_mut() } else { self.open.as_mut() }?;
+        let o = if in_stale {
+            self.stale.as_mut()
+        } else {
+            self.open.as_mut()
+        }?;
         if writable && o.files.is_none() {
-            o.files = Some(match o.reader.grain_count().map_err(|e| e.to_string()).and_then(|c| {
-                mxlio::GrainFiles::open(&o.domain, o.flow_id, c).map_err(|e| e.to_string())
-            }) {
-                Ok(f) => Some(f),
-                Err(e) => {
-                    tracing::warn!("{name}: grains not mapped for the GPU ({e}): copied");
-                    None
-                }
-            });
+            o.files = Some(
+                match o
+                    .reader
+                    .grain_count()
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| {
+                        mxlio::GrainFiles::open(&o.domain, o.flow_id, c).map_err(|e| e.to_string())
+                    }) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        tracing::warn!("{name}: grains not mapped for the GPU ({e}): copied");
+                        None
+                    }
+                },
+            );
         }
-        let writable = o.files.as_ref().and_then(|f| f.as_ref()).and_then(|f| f.payload(grain.index, grain.len));
+        let writable = o
+            .files
+            .as_ref()
+            .and_then(|f| f.as_ref())
+            .and_then(|f| f.payload(grain.index, grain.len));
         Some(InputFrame {
             grain,
             mapped: o.mapped.clone(),
@@ -465,7 +506,8 @@ impl VideoInput {
             width: o.flow.width,
             height: o.flow.height,
             has_key: o.flow.has_key(),
-            premultiplied: o.flow.has_key() && self.alpha_setting.resolve(Some(o.flow.alpha)) == Alpha::Premultiplied,
+            premultiplied: o.flow.has_key()
+                && self.alpha_setting.resolve(Some(o.flow.alpha)) == Alpha::Premultiplied,
         })
     }
 
@@ -515,7 +557,10 @@ mod tests {
         let g = newest_complete(99, Some(99), Some(97), ring(98)).unwrap();
         assert_eq!(g.index, 98);
         // Never seen before.
-        assert_eq!(newest_complete(99, Some(99), None, ring(98)).unwrap().index, 98);
+        assert_eq!(
+            newest_complete(99, Some(99), None, ring(98)).unwrap().index,
+            98
+        );
         // 98 already drawn: nothing newer, held.
         assert!(newest_complete(99, Some(99), Some(98), ring(98)).is_none());
     }
@@ -523,17 +568,35 @@ mod tests {
     #[test]
     fn a_writer_behind() {
         // Whole grains: 100 wanted, head 98 complete.
-        assert_eq!(newest_complete(98, Some(100), Some(97), ring(98)).unwrap().index, 98);
+        assert_eq!(
+            newest_complete(98, Some(100), Some(97), ring(98))
+                .unwrap()
+                .index,
+            98
+        );
         // Head 98 partial (slices), 97 complete and newer than 96.
-        assert_eq!(newest_complete(98, Some(100), Some(96), ring(97)).unwrap().index, 97);
+        assert_eq!(
+            newest_complete(98, Some(100), Some(96), ring(97))
+                .unwrap()
+                .index,
+            97
+        );
         // ... but not newer than 97.
         assert!(newest_complete(98, Some(100), Some(97), ring(97)).is_none());
     }
 
     #[test]
     fn far_behind_takes_the_newest_complete() {
-        assert_eq!(newest_complete(500, None, Some(10), ring(500)).unwrap().index, 500);
-        assert_eq!(newest_complete(500, None, None, ring(499)).unwrap().index, 499);
+        assert_eq!(
+            newest_complete(500, None, Some(10), ring(500))
+                .unwrap()
+                .index,
+            500
+        );
+        assert_eq!(
+            newest_complete(500, None, None, ring(499)).unwrap().index,
+            499
+        );
     }
 
     #[test]
@@ -543,7 +606,11 @@ mod tests {
                 index: i,
                 ptr: std::ptr::null(),
                 len: 0,
-                flags: if i == 98 { mxl_sys::MXL_GRAIN_FLAG_INVALID } else { 0 },
+                flags: if i == 98 {
+                    mxl_sys::MXL_GRAIN_FLAG_INVALID
+                } else {
+                    0
+                },
             })
         };
         assert_eq!(newest_complete(99, Some(99), None, g).unwrap().index, 97);

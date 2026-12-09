@@ -13,7 +13,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Picture types a sequence may be made of.
-pub const IMAGE_EXTS: [&str; 11] = ["tga", "png", "tif", "tiff", "dpx", "exr", "jpg", "jpeg", "bmp", "webp", "sgi"];
+pub const IMAGE_EXTS: [&str; 11] = [
+    "tga", "png", "tif", "tiff", "dpx", "exr", "jpg", "jpeg", "bmp", "webp", "sgi",
+];
 /// The largest picture in an archive, bytes.
 const MAX_ENTRY: u64 = 256 << 20;
 /// The most an archive may unpack to, bytes.
@@ -29,7 +31,9 @@ pub enum Archive {
 /// Whether `path` is a ZIP or TAR archive.
 pub fn archive_kind(path: &Path) -> Option<Archive> {
     let mut head = [0u8; 512];
-    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).ok()?;
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .ok()?;
     if n >= 4 && head[..4] == *b"PK\x03\x04" {
         return Some(Archive::Zip);
     }
@@ -71,7 +75,11 @@ pub fn natural(a: &str, b: &str) -> Ordering {
                 let i = x.iter().take_while(|c| c.is_ascii_digit()).count();
                 let j = y.iter().take_while(|c| c.is_ascii_digit()).count();
                 let (p, q) = (trim_zeros(&x[..i]), trim_zeros(&y[..j]));
-                let o = p.len().cmp(&q.len()).then_with(|| p.cmp(q)).then_with(|| i.cmp(&j));
+                let o = p
+                    .len()
+                    .cmp(&q.len())
+                    .then_with(|| p.cmp(q))
+                    .then_with(|| i.cmp(&j));
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -97,7 +105,12 @@ fn trim_zeros(d: &[u8]) -> &[u8] {
 
 /// Unpack the frames of `archive` into `dir` (emptied first), at most
 /// `max_files` of them.
-pub fn unpack(archive: &Path, kind: Archive, dir: &Path, max_files: u32) -> Result<Unpacked, String> {
+pub fn unpack(
+    archive: &Path,
+    kind: Archive,
+    dir: &Path,
+    max_files: u32,
+) -> Result<Unpacked, String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // Each frame is written as it comes (an index), then renamed in order.
@@ -105,11 +118,19 @@ pub fn unpack(archive: &Path, kind: Archive, dir: &Path, max_files: u32) -> Resu
     let mut total = 0u64;
     let mut ext: Option<String> = None;
     let mut take = |name: &str, size: u64, r: &mut dyn Read| -> Result<(), String> {
-        let Some(e) = frame_ext(name) else { return Ok(()) };
+        let Some(e) = frame_ext(name) else {
+            return Ok(());
+        };
         match &ext {
             None => ext = Some(e.clone()),
-            Some(x) if *x != e && !(matches!(x.as_str(), "tif" | "tiff") && matches!(e.as_str(), "tif" | "tiff")) => {
-                return Err(format!("the frames must all be one type (found .{x} and .{e})"));
+            Some(x)
+                if *x != e
+                    && !(matches!(x.as_str(), "tif" | "tiff")
+                        && matches!(e.as_str(), "tif" | "tiff")) =>
+            {
+                return Err(format!(
+                    "the frames must all be one type (found .{x} and .{e})"
+                ));
             }
             _ => {}
         }
@@ -121,7 +142,10 @@ pub fn unpack(archive: &Path, kind: Archive, dir: &Path, max_files: u32) -> Resu
         }
         total += size;
         if total > MAX_TOTAL {
-            return Err(format!("the frames are larger than {} GB together", MAX_TOTAL >> 30));
+            return Err(format!(
+                "the frames are larger than {} GB together",
+                MAX_TOTAL >> 30
+            ));
         }
         let p = dir.join(format!("in-{}", names.len()));
         let mut f = std::fs::File::create(&p).map_err(|e| e.to_string())?;
@@ -133,12 +157,19 @@ pub fn unpack(archive: &Path, kind: Archive, dir: &Path, max_files: u32) -> Resu
         Archive::Tar => {
             let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
             let mut a = tar::Archive::new(f);
-            for entry in a.entries().map_err(|e| format!("not a TAR archive ({e})"))? {
+            for entry in a
+                .entries()
+                .map_err(|e| format!("not a TAR archive ({e})"))?
+            {
                 let mut entry = entry.map_err(|e| format!("TAR: {e}"))?;
                 if !entry.header().entry_type().is_file() {
                     continue;
                 }
-                let name = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+                let name = entry
+                    .path()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .to_string();
                 let size = entry.size();
                 take(&name, size, &mut entry)?;
             }
@@ -157,7 +188,12 @@ pub fn unpack(archive: &Path, kind: Archive, dir: &Path, max_files: u32) -> Resu
             }
         }
     }
-    let ext = ext.ok_or_else(|| format!("no pictures in the archive ({})", IMAGE_EXTS.map(|e| format!(".{e}")).join(", ")))?;
+    let ext = ext.ok_or_else(|| {
+        format!(
+            "no pictures in the archive ({})",
+            IMAGE_EXTS.map(|e| format!(".{e}")).join(", ")
+        )
+    })?;
     names.sort_by(|a, b| natural(&a.0, &b.0));
     let mut paths = Vec::with_capacity(names.len());
     for (i, (_, p)) in names.iter().enumerate() {
@@ -184,7 +220,13 @@ pub fn parse_fps(s: &str) -> Option<(u32, u32)> {
     if !(1.0..=240.0).contains(&v) {
         return None;
     }
-    for (x, n, d) in [(23.976, 24000, 1001), (23.98, 24000, 1001), (29.97, 30000, 1001), (59.94, 60000, 1001), (119.88, 120000, 1001)] {
+    for (x, n, d) in [
+        (23.976, 24000, 1001),
+        (23.98, 24000, 1001),
+        (29.97, 30000, 1001),
+        (59.94, 60000, 1001),
+        (119.88, 120000, 1001),
+    ] {
         if (v - x).abs() < 0.006 {
             return Some((n, d));
         }
@@ -203,7 +245,10 @@ mod tests {
     fn natural_order() {
         let mut v = vec!["s_10.tga", "s_2.tga", "s_1.tga", "S_3.tga", "s_002.tga"];
         v.sort_by(|a, b| natural(a, b));
-        assert_eq!(v, vec!["s_1.tga", "s_2.tga", "s_002.tga", "S_3.tga", "s_10.tga"]);
+        assert_eq!(
+            v,
+            vec!["s_1.tga", "s_2.tga", "s_002.tga", "S_3.tga", "s_10.tga"]
+        );
     }
 
     #[test]
@@ -222,7 +267,13 @@ mod tests {
         let tar_path = dir.path().join("seq.tar");
         {
             let mut b = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
-            for (name, data) in [("seq/f_10.tga", b"ten".as_slice()), ("seq/f_2.tga", b"two"), ("seq/.DS_Store", b"x"), ("seq/readme.txt", b"r"), ("seq/f_1.tga", b"one")] {
+            for (name, data) in [
+                ("seq/f_10.tga", b"ten".as_slice()),
+                ("seq/f_2.tga", b"two"),
+                ("seq/.DS_Store", b"x"),
+                ("seq/readme.txt", b"r"),
+                ("seq/f_1.tga", b"one"),
+            ] {
                 let mut h = tar::Header::new_gnu();
                 h.set_size(data.len() as u64);
                 h.set_mode(0o644);
@@ -236,8 +287,13 @@ mod tests {
         let u = unpack(&tar_path, Archive::Tar, &out, 100).unwrap();
         assert_eq!((u.files, u.ext.as_str()), (3, "tga"));
         let read = |i: usize| std::fs::read_to_string(&u.paths[i]).unwrap();
-        assert_eq!((read(0), read(1), read(2)), ("one".into(), "two".into(), "ten".into()));
-        assert!(unpack(&tar_path, Archive::Tar, &out, 2).unwrap_err().contains("more than 2"));
+        assert_eq!(
+            (read(0), read(1), read(2)),
+            ("one".into(), "two".into(), "ten".into())
+        );
+        assert!(unpack(&tar_path, Archive::Tar, &out, 2)
+            .unwrap_err()
+            .contains("more than 2"));
     }
 
     #[test]
@@ -267,6 +323,8 @@ mod tests {
             }
             z.finish().unwrap();
         }
-        assert!(unpack(&mixed, Archive::Zip, &dir.path().join("g"), 10).unwrap_err().contains("one type"));
+        assert!(unpack(&mixed, Archive::Zip, &dir.path().join("g"), 10)
+            .unwrap_err()
+            .contains("one type"));
     }
 }

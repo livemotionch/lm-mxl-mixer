@@ -112,10 +112,14 @@ pub struct Vk {
 /// The SPIR-V of the kernels.
 pub fn spirv() -> Result<Vec<u32>> {
     let module = naga::front::wgsl::parse_str(SHADER).map_err(|e| e.emit_to_string(SHADER))?;
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::PUSH_CONSTANT)
-        .validate(&module)
-        .map_err(|e| format!("shader: {e:?}"))?;
-    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None).map_err(|e| format!("shader: {e}"))
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::PUSH_CONSTANT,
+    )
+    .validate(&module)
+    .map_err(|e| format!("shader: {e:?}"))?;
+    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+        .map_err(|e| format!("shader: {e}"))
 }
 
 impl Vk {
@@ -128,12 +132,24 @@ impl Vk {
             let entry = ash::Entry::load().map_err(|e| format!("no Vulkan loader: {e}"))?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
             let instance = entry
-                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+                .create_instance(
+                    &vk::InstanceCreateInfo::default().application_info(&app),
+                    None,
+                )
                 .map_err(e("vkCreateInstance"))?;
-            let devices = instance.enumerate_physical_devices().map_err(e("devices"))?;
-            let props: Vec<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> =
-                devices.iter().map(|&d| (d, instance.get_physical_device_properties(d))).collect();
-            let name_of = |p: &vk::PhysicalDeviceProperties| p.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
+            let devices = instance
+                .enumerate_physical_devices()
+                .map_err(e("devices"))?;
+            let props: Vec<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> = devices
+                .iter()
+                .map(|&d| (d, instance.get_physical_device_properties(d)))
+                .collect();
+            let name_of = |p: &vk::PhysicalDeviceProperties| {
+                p.device_name_as_c_str()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
             let rank = |t: vk::PhysicalDeviceType| match t {
                 vk::PhysicalDeviceType::DISCRETE_GPU => 0,
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
@@ -144,28 +160,52 @@ impl Vk {
             let chosen = match pick.filter(|p| !p.is_empty()) {
                 Some(p) => match p.parse::<usize>() {
                     Ok(i) => props.get(i).copied(),
-                    Err(_) => props.iter().find(|(_, d)| name_of(d).to_lowercase().contains(&p.to_lowercase())).copied(),
+                    Err(_) => props
+                        .iter()
+                        .find(|(_, d)| name_of(d).to_lowercase().contains(&p.to_lowercase()))
+                        .copied(),
                 }
                 .filter(|(_, d)| rank(d.device_type) < 9),
-                None => props.iter().filter(|(_, d)| rank(d.device_type) < 9).min_by_key(|(_, d)| rank(d.device_type)).copied(),
+                None => props
+                    .iter()
+                    .filter(|(_, d)| rank(d.device_type) < 9)
+                    .min_by_key(|(_, d)| rank(d.device_type))
+                    .copied(),
             };
             let Some((pd, p)) = chosen else {
-                let seen: Vec<String> = props.iter().map(|(_, d)| format!("{} ({:?})", name_of(d), d.device_type)).collect();
+                let seen: Vec<String> = props
+                    .iter()
+                    .map(|(_, d)| format!("{} ({:?})", name_of(d), d.device_type))
+                    .collect();
                 instance.destroy_instance(None);
-                return Err(format!("no usable GPU (devices: {})", if seen.is_empty() { "none".into() } else { seen.join(", ") }));
+                return Err(format!(
+                    "no usable GPU (devices: {})",
+                    if seen.is_empty() {
+                        "none".into()
+                    } else {
+                        seen.join(", ")
+                    }
+                ));
             };
             let software = p.device_type == vk::PhysicalDeviceType::CPU;
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
             let mut ids = vk::PhysicalDeviceIDProperties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver).push_next(&mut ids);
+            let mut p2 = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut driver)
+                .push_next(&mut ids);
             instance.get_physical_device_properties2(pd, &mut p2);
             let uuid = ids.device_uuid;
             let name = format!(
                 "{} ({})",
                 name_of(&p),
-                driver.driver_info_as_c_str().unwrap_or_default().to_string_lossy()
+                driver
+                    .driver_info_as_c_str()
+                    .unwrap_or_default()
+                    .to_string_lossy()
             );
-            let exts = instance.enumerate_device_extension_properties(pd).map_err(e("extensions"))?;
+            let exts = instance
+                .enumerate_device_extension_properties(pd)
+                .map_err(e("extensions"))?;
             let has = |n: &CStr| exts.iter().any(|x| x.extension_name_as_c_str() == Ok(n));
             if !has(ash::khr::push_descriptor::NAME) {
                 instance.destroy_instance(None);
@@ -181,14 +221,25 @@ impl Vk {
             // A copy engine's family (transfer only), up to two queues of it.
             let copy = fams
                 .iter()
-                .position(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+                .position(|f| {
+                    f.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                        && !f
+                            .queue_flags
+                            .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })
                 .map(|i| i as u32)
                 .filter(|_| std::env::var("MIXER_GPU_OVERLAP").as_deref() != Ok("0"));
             let prio = [1.0f32, 1.0];
-            let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..1])];
+            let mut qinfo = vec![vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&prio[..1])];
             let copies = copy.map_or(0, |c| fams[c as usize].queue_count.min(2));
             if let Some(c) = copy {
-                qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio[..copies as usize]));
+                qinfo.push(
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(c)
+                        .queue_priorities(&prio[..copies as usize]),
+                );
             }
             let mut ext_names = vec![ash::khr::push_descriptor::NAME.as_ptr()];
             if import {
@@ -197,11 +248,16 @@ impl Vk {
             if fd_import {
                 ext_names.push(ash::khr::external_memory_fd::NAME.as_ptr());
             }
-            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).host_query_reset(true);
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                .timeline_semaphore(true)
+                .host_query_reset(true);
             let device = instance
                 .create_device(
                     pd,
-                    &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&ext_names).push_next(&mut f12),
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&qinfo)
+                        .enabled_extension_names(&ext_names)
+                        .push_next(&mut f12),
                     None,
                 )
                 .map_err(e("vkCreateDevice"))?;
@@ -211,17 +267,24 @@ impl Vk {
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
                 instance.get_physical_device_properties2(pd, &mut p2);
                 let align = hp.min_imported_host_pointer_alignment as usize;
-                (ash::ext::external_memory_host::Device::new(&instance, &device), align.max(1))
+                (
+                    ash::ext::external_memory_host::Device::new(&instance, &device),
+                    align.max(1),
+                )
             });
             let mem = instance.get_physical_device_memory_properties(pd);
             let stream = |fam: u32, index: u32| -> Result<Stream> {
                 let pool = device
                     .create_command_pool(
-                        &vk::CommandPoolCreateInfo::default().queue_family_index(fam).flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(fam)
+                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
                         None,
                     )
                     .map_err(e("command pool"))?;
-                let mut ti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                let mut ti = vk::SemaphoreTypeCreateInfo::default()
+                    .semaphore_type(vk::SemaphoreType::TIMELINE)
+                    .initial_value(0);
                 let sem = device
                     .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ti), None)
                     .map_err(e("semaphore"))?;
@@ -262,10 +325,18 @@ impl Vk {
                     None,
                 )
                 .map_err(e("set layout"))?;
-            let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
+            let ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(8)];
             let layouts = [set_layout];
             let layout = device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None)
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&layouts)
+                        .push_constant_ranges(&ranges),
+                    None,
+                )
                 .map_err(e("pipeline layout"))?;
             let code = spirv()?;
             let module = device
@@ -276,7 +347,9 @@ impl Vk {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
                     .name(entry);
-                let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                let info = vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout);
                 device
                     .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
                     .map(|v| v[0])
@@ -289,7 +362,9 @@ impl Vk {
             };
             let queries = device
                 .create_query_pool(
-                    &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS),
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(STAMPS),
                     None,
                 )
                 .map_err(e("query pool"))?;
@@ -324,44 +399,69 @@ impl Vk {
     /// A buffer of `size` bytes (zeroed when it is host-visible).
     pub fn buffer(&self, size: u64, kind: Kind) -> Result<Buf> {
         let size = size.max(16);
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
         // SAFETY: objects of this device; freed in `free`.
         unsafe {
-            let buffer = self.device.create_buffer(&self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)), None).map_err(e("buffer"))?;
+            let buffer = self
+                .device
+                .create_buffer(
+                    &self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)),
+                    None,
+                )
+                .map_err(e("buffer"))?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             use vk::MemoryPropertyFlags as M;
             let wants: &[M] = match kind {
                 Kind::Device => &[M::DEVICE_LOCAL, M::empty()],
                 Kind::Upload => &[M::HOST_VISIBLE | M::HOST_COHERENT],
-                Kind::Readback => &[M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED, M::HOST_VISIBLE | M::HOST_COHERENT],
+                Kind::Readback => &[
+                    M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+                    M::HOST_VISIBLE | M::HOST_COHERENT,
+                ],
             };
             let ty = wants.iter().find_map(|&w| {
-                (0..self.mem.memory_type_count)
-                    .find(|&i| req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(w))
+                (0..self.mem.memory_type_count).find(|&i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && self.mem.memory_types[i as usize].property_flags.contains(w)
+                })
             });
             let Some(ty) = ty else {
                 self.device.destroy_buffer(buffer, None);
                 return Err(format!("no memory type for {size} bytes"));
             };
-            let memory = match self
-                .device
-                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)
-            {
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            ) {
                 Ok(m) => m,
                 Err(r) => {
                     self.device.destroy_buffer(buffer, None);
                     return Err(format!("{} MB of GPU memory: {r:?}", size >> 20));
                 }
             };
-            self.device.bind_buffer_memory(buffer, memory, 0).map_err(e("bind"))?;
+            self.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(e("bind"))?;
             let ptr = if kind == Kind::Device {
                 std::ptr::null_mut()
             } else {
-                let p = self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(e("map"))? as *mut u8;
+                let p = self
+                    .device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(e("map"))? as *mut u8;
                 std::ptr::write_bytes(p, 0, size as usize);
                 p
             };
-            Ok(Buf { buffer, memory, size, ptr })
+            Ok(Buf {
+                buffer,
+                memory,
+                size,
+                ptr,
+            })
         }
     }
 
@@ -387,24 +487,43 @@ impl Vk {
         // SAFETY: the caller keeps the memory mapped while the buffer lives.
         unsafe {
             let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
-            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const _, &mut hp);
+            let r = (ext.fp().get_memory_host_pointer_properties_ext)(
+                self.device.handle(),
+                ht,
+                ptr as *const _,
+                &mut hp,
+            );
             if r != vk::Result::SUCCESS {
                 return Err(format!("host pointer: {r:?}"));
             }
             let mut ext_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST;
             let buffer = self
                 .device
-                .create_buffer(&self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ext_info), None)
+                .create_buffer(
+                    &self
+                        .shared(vk::BufferCreateInfo::default().size(size).usage(usage))
+                        .push_next(&mut ext_info),
+                    None,
+                )
                 .map_err(e("buffer"))?;
             let req = self.device.get_buffer_memory_requirements(buffer);
-            let Some(ty) = (0..self.mem.memory_type_count).find(|&i| (hp.memory_type_bits & req.memory_type_bits) & (1 << i) != 0) else {
+            let Some(ty) = (0..self.mem.memory_type_count)
+                .find(|&i| (hp.memory_type_bits & req.memory_type_bits) & (1 << i) != 0)
+            else {
                 self.device.destroy_buffer(buffer, None);
                 return Err("no memory type for imported host memory".into());
             };
-            let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut _);
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(ht)
+                .host_pointer(ptr as *mut _);
             let memory = match self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut import),
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(size)
+                    .memory_type_index(ty)
+                    .push_next(&mut import),
                 None,
             ) {
                 Ok(m) => m,
@@ -413,7 +532,9 @@ impl Vk {
                     return Err(format!("import: {r:?}"));
                 }
             };
-            self.device.bind_buffer_memory(buffer, memory, 0).map_err(e("bind"))?;
+            self.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(e("bind"))?;
             Ok(Buf {
                 buffer,
                 memory,
@@ -436,15 +557,24 @@ impl Vk {
         // successful import and closed here otherwise.
         unsafe {
             let mut ext_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST;
             let buffer = self
                 .device
-                .create_buffer(&self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ext_info), None)
+                .create_buffer(
+                    &self
+                        .shared(vk::BufferCreateInfo::default().size(size).usage(usage))
+                        .push_next(&mut ext_info),
+                    None,
+                )
                 .map_err(e("buffer"))?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             let Some(ty) = (0..self.mem.memory_type_count).find(|&i| {
                 req.memory_type_bits & (1 << i) != 0
-                    && self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    && self.mem.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             }) else {
                 self.device.destroy_buffer(buffer, None);
                 return Err("no device-local memory type for an imported fd".into());
@@ -490,7 +620,8 @@ impl Vk {
     /// A buffer shared by the queues' families.
     fn shared<'a>(&'a self, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
         if self.families.len() > 1 {
-            info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
+            info.sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&self.families)
         } else {
             info
         }
@@ -502,7 +633,9 @@ impl Vk {
         // SAFETY: nothing of the last frame is in flight.
         unsafe {
             for st in &mut self.streams {
-                self.device.reset_command_pool(st.pool, vk::CommandPoolResetFlags::empty()).map_err(e("reset pool"))?;
+                self.device
+                    .reset_command_pool(st.pool, vk::CommandPoolResetFlags::empty())
+                    .map_err(e("reset pool"))?;
                 st.used = 0;
             }
             self.device.reset_query_pool(self.queries, 0, STAMPS);
@@ -518,14 +651,22 @@ impl Vk {
             if st.used == st.cbs.len() {
                 let cb = self
                     .device
-                    .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.pool).command_buffer_count(1))
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(st.pool)
+                            .command_buffer_count(1),
+                    )
                     .map_err(e("command buffer"))?[0];
                 st.cbs.push(cb);
             }
             let cb = st.cbs[st.used];
             st.used += 1;
             self.device
-                .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
                 .map_err(e("begin"))?;
             self.cur.set((cb, q));
         }
@@ -543,13 +684,21 @@ impl Vk {
         let (cb, q) = self.cur.get();
         let st = &self.streams[q as usize];
         let value = st.value + 1;
-        let wait_sems: Vec<vk::Semaphore> = waits.iter().map(|(w, _)| self.streams[*w as usize].sem).collect();
+        let wait_sems: Vec<vk::Semaphore> = waits
+            .iter()
+            .map(|(w, _)| self.streams[*w as usize].sem)
+            .collect();
         let wait_values: Vec<u64> = waits.iter().map(|(_, v)| *v).collect();
-        let stages: Vec<vk::PipelineStageFlags> = waits.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
+        let stages: Vec<vk::PipelineStageFlags> = waits
+            .iter()
+            .map(|_| vk::PipelineStageFlags::ALL_COMMANDS)
+            .collect();
         let signal = [st.sem];
         let signal_values = [value];
         let cbs = [cb];
-        let mut ti = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+        let mut ti = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
         let info = vk::SubmitInfo::default()
             .wait_semaphores(&wait_sems)
             .wait_dst_stage_mask(&stages)
@@ -559,7 +708,9 @@ impl Vk {
         // SAFETY: recorded on this thread; the semaphores are ours.
         unsafe {
             self.device.end_command_buffer(cb).map_err(e("end"))?;
-            self.device.queue_submit(st.queue, &[info], vk::Fence::null()).map_err(e("submit"))?;
+            self.device
+                .queue_submit(st.queue, &[info], vk::Fence::null())
+                .map_err(e("submit"))?;
         }
         self.streams[q as usize].value = value;
         Ok(value)
@@ -572,7 +723,12 @@ impl Vk {
         // SAFETY: our semaphores. Two seconds: a GPU that hangs is an error.
         unsafe {
             self.device
-                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), 2_000_000_000)
+                .wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default()
+                        .semaphores(&sems)
+                        .values(&values),
+                    2_000_000_000,
+                )
                 .map_err(e("wait"))
         }
     }
@@ -585,7 +741,12 @@ impl Vk {
         // SAFETY: our semaphore.
         unsafe {
             self.device
-                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), timeout_ns)
+                .wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default()
+                        .semaphores(&sems)
+                        .values(&values),
+                    timeout_ns,
+                )
                 .map_err(e("wait"))
         }
     }
@@ -598,7 +759,14 @@ impl Vk {
             return;
         }
         // SAFETY: recording; the pool has STAMPS queries, reset this frame.
-        unsafe { self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, i) }
+        unsafe {
+            self.device.cmd_write_timestamp(
+                cb,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.queries,
+                i,
+            )
+        }
     }
 
     /// The frame's timestamps in ms after the first (after `wait`); a
@@ -609,7 +777,12 @@ impl Vk {
         // SAFETY: the frame was waited for.
         let ok = unsafe {
             self.device
-                .get_query_pool_results(self.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY)
+                .get_query_pool_results(
+                    self.queries,
+                    0,
+                    &mut t,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                )
                 .is_ok()
         };
         if ok && t[0][1] != 0 {
@@ -628,7 +801,13 @@ impl Vk {
         use vk::PipelineStageFlags as S;
         let b = [vk::MemoryBarrier::default()
             .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE | A::HOST_WRITE)
-            .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE | A::HOST_READ)];
+            .dst_access_mask(
+                A::SHADER_READ
+                    | A::SHADER_WRITE
+                    | A::TRANSFER_READ
+                    | A::TRANSFER_WRITE
+                    | A::HOST_READ,
+            )];
         // SAFETY: recording.
         unsafe {
             self.device.cmd_pipeline_barrier(
@@ -650,7 +829,10 @@ impl Vk {
             size,
         }];
         // SAFETY: recording; ranges inside both buffers (the callers size them).
-        unsafe { self.device.cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r) }
+        unsafe {
+            self.device
+                .cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r)
+        }
     }
 
     /// Regions `(source offset, destination offset, length)` in one command.
@@ -667,21 +849,38 @@ impl Vk {
             return;
         }
         // SAFETY: recording; the regions are inside both buffers.
-        unsafe { self.device.cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r) }
+        unsafe {
+            self.device
+                .cmd_copy_buffer(self.cur.get().0, src.buffer, dst.buffer, &r)
+        }
     }
 
     pub fn zero(&self, b: &Buf) {
         // SAFETY: recording.
-        unsafe { self.device.cmd_fill_buffer(self.cur.get().0, b.buffer, 0, vk::WHOLE_SIZE, 0) }
+        unsafe {
+            self.device
+                .cmd_fill_buffer(self.cur.get().0, b.buffer, 0, vk::WHOLE_SIZE, 0)
+        }
     }
 
     /// One dispatch of `pipeline` over `groups` with the bindings (canvas,
     /// source, parameters, scratch; each from a byte offset, a multiple of
     /// `storage_align`) and the parameters at word `off`.
-    pub fn dispatch(&self, pipeline: vk::Pipeline, bufs: [(&Buf, u64); 4], off: u32, groups: (u32, u32)) {
+    pub fn dispatch(
+        &self,
+        pipeline: vk::Pipeline,
+        bufs: [(&Buf, u64); 4],
+        off: u32,
+        groups: (u32, u32),
+    ) {
         let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs
             .iter()
-            .map(|(b, at)| [vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(*at).range(vk::WHOLE_SIZE)])
+            .map(|(b, at)| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(b.buffer)
+                    .offset(*at)
+                    .range(vk::WHOLE_SIZE)]
+            })
             .collect();
         let writes: Vec<vk::WriteDescriptorSet> = infos
             .iter()
@@ -697,14 +896,26 @@ impl Vk {
         // SAFETY: recording; the pipeline's layout has these bindings.
         let cb = self.cur.get().0;
         unsafe {
-            self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &writes);
+            self.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.push.cmd_push_descriptor_set(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &writes,
+            );
             let bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
-            self.device.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            self.device.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytes,
+            );
             self.device.cmd_dispatch(cb, groups.0, groups.1, 1);
         }
     }
-
 }
 
 impl Drop for Vk {
@@ -717,12 +928,17 @@ impl Drop for Vk {
                 self.device.destroy_command_pool(st.pool, None);
                 self.device.destroy_semaphore(st.sem, None);
             }
-            for p in [self.pipelines.fill, self.pipelines.vpass, self.pipelines.layer] {
+            for p in [
+                self.pipelines.fill,
+                self.pipelines.vpass,
+                self.pipelines.layer,
+            ] {
                 self.device.destroy_pipeline(p, None);
             }
             self.device.destroy_shader_module(self.module, None);
             self.device.destroy_pipeline_layout(self.layout, None);
-            self.device.destroy_descriptor_set_layout(self.set_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

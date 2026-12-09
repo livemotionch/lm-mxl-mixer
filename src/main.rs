@@ -40,7 +40,11 @@ fn main() -> ExitCode {
             config.log_level
         )))
         .init();
-    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
         Ok(r) => r,
         Err(e) => return fail(EX_UNAVAILABLE, format!("tokio runtime: {e}")),
     };
@@ -48,7 +52,11 @@ fn main() -> ExitCode {
 }
 
 async fn run(config: Config) -> ExitCode {
-    tracing::info!("lm-mxl-mixer {} starting: {}", api::VERSION, config.format.name());
+    tracing::info!(
+        "lm-mxl-mixer {} starting: {}",
+        api::VERSION,
+        config.format.name()
+    );
     let tai_offset_s = mxl_nmos::clock::tai_utc_offset_secs();
     if tai_offset_s != mxl_nmos::clock::TAI_UTC_OFFSET_SECS as i64 {
         tracing::error!(
@@ -60,13 +68,19 @@ async fn run(config: Config) -> ExitCode {
         return fail(EX_CONFIG, e);
     }
     if let Err(e) = std::fs::create_dir_all(&config.state_dir) {
-        return fail(EX_CONFIG, format!("MIXER_STATE_DIR {}: {e}", config.state_dir.display()));
+        return fail(
+            EX_CONFIG,
+            format!("MIXER_STATE_DIR {}: {e}", config.state_dir.display()),
+        );
     }
     let api = match mxlio::load() {
         Ok(a) => a,
         Err(e) => return fail(EX_UNAVAILABLE, e),
     };
-    for (name, port) in [("WEB_PORT", config.web_port), ("NMOS_PORT", config.nmos_port)] {
+    for (name, port) in [
+        ("WEB_PORT", config.web_port),
+        ("NMOS_PORT", config.nmos_port),
+    ] {
         if let Err(e) = std::net::TcpListener::bind(("0.0.0.0", port)) {
             return fail(EX_UNAVAILABLE, format!("cannot bind {name} {port}: {e}"));
         }
@@ -124,7 +138,10 @@ async fn run(config: Config) -> ExitCode {
     );
     let mut control = Control::with_topology(&config, topology.clone());
     if let Some(saved) = &saved {
-        let saved = control::Saved { topology: None, ..saved.clone() };
+        let saved = control::Saved {
+            topology: None,
+            ..saved.clone()
+        };
         for w in control.apply(&saved) {
             tracing::warn!("saved state: {w}");
         }
@@ -134,13 +151,19 @@ async fn run(config: Config) -> ExitCode {
     // The media pool, loaded in the background: whatever is on disk.
     {
         let store = lm_mxl_mixer::media::Store::of(&config);
-        let (shared, slots, clip_slots) = (shared.clone(), store.highest("still"), store.highest("clip"));
+        let (shared, slots, clip_slots) = (
+            shared.clone(),
+            store.highest("still"),
+            store.highest("clip"),
+        );
         std::thread::spawn(move || {
             let clips = store.load_clips(0..clip_slots);
             let n = clips.iter().filter(|s| s.is_some()).count();
             for (slot, c) in clips.into_iter().enumerate() {
                 if let Some(c) = c {
-                    shared.control().set_clip(slot, Some(std::sync::Arc::new(c)));
+                    shared
+                        .control()
+                        .set_clip(slot, Some(std::sync::Arc::new(c)));
                 }
             }
             if n > 0 {
@@ -202,12 +225,23 @@ async fn run(config: Config) -> ExitCode {
     let web_addr: SocketAddr = ([0, 0, 0, 0], config.web_port).into();
     let web_listener = match tokio::net::TcpListener::bind(web_addr).await {
         Ok(l) => l,
-        Err(e) => return abort(&config, EX_UNAVAILABLE, format!("cannot bind WEB_PORT {web_addr}: {e}")),
+        Err(e) => {
+            return abort(
+                &config,
+                EX_UNAVAILABLE,
+                format!("cannot bind WEB_PORT {web_addr}: {e}"),
+            )
+        }
     };
 
     // Previews.
     let mosaic = config.preview_publish_url.as_ref().map(|url| {
-        let ids: Vec<String> = shared.control().sources.iter().map(|s| s.id.clone()).collect();
+        let ids: Vec<String> = shared
+            .control()
+            .sources
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
         let layout = preview::layout(&ids);
         let (tx, rx) = preview::channel();
         let path = format!("{}/mosaic", config.preview_path_prefix.trim_matches('/'));
@@ -300,14 +334,21 @@ async fn run(config: Config) -> ExitCode {
     let sequence = async {
         shared.stop.store(true, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || engine_thread.join()).await;
-        node.shutdown(deadline.saturating_sub(Duration::from_secs(1)).max(Duration::from_secs(1)))
-            .await;
+        node.shutdown(
+            deadline
+                .saturating_sub(Duration::from_secs(1))
+                .max(Duration::from_secs(1)),
+        )
+        .await;
         if let Err(e) = control::store_saved(&state_path, &shared.control().saved()) {
             tracing::error!("saving {}: {e}", state_path.display());
         }
         if cleanup {
             match domain::remove_output_domain(&config.output_domain_dir, &config.scan_path) {
-                Ok(()) => tracing::info!("removed output domain {}", config.output_domain_dir.display()),
+                Ok(()) => tracing::info!(
+                    "removed output domain {}",
+                    config.output_domain_dir.display()
+                ),
                 Err(e) => tracing::error!("output domain cleanup failed: {e}"),
             }
         }
@@ -316,7 +357,10 @@ async fn run(config: Config) -> ExitCode {
         nmos_task.abort();
     };
     if tokio::time::timeout(deadline, sequence).await.is_err() {
-        tracing::error!("shutdown did not finish within SHUTDOWN_TIMEOUT_S ({} s)", deadline.as_secs());
+        tracing::error!(
+            "shutdown did not finish within SHUTDOWN_TIMEOUT_S ({} s)",
+            deadline.as_secs()
+        );
     }
     if term {
         ExitCode::from(EX_TERM)

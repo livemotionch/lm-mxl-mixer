@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit, PixelRect};
+use crate::compositor::config::{
+    BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit, PixelRect,
+};
 use crate::compositor::kernels10::KeyShape;
 use crate::compositor::mixer10::{Layer, SourceInfo};
 use crate::compositor::render10::Keying;
@@ -130,8 +132,12 @@ impl KeyerConfig {
     fn keying(&self, has_key: bool) -> Keying {
         match self.mode {
             KeyMode::Auto if has_key => Keying::Linear(KeyShape::linear(0.0, 1.0, self.invert)),
-            KeyMode::Auto | KeyMode::Luma => Keying::Luma(KeyShape::luma(self.clip, self.soft, self.invert)),
-            KeyMode::Linear if has_key => Keying::Linear(KeyShape::linear(self.clip, self.gain, self.invert)),
+            KeyMode::Auto | KeyMode::Luma => {
+                Keying::Luma(KeyShape::luma(self.clip, self.soft, self.invert))
+            }
+            KeyMode::Linear if has_key => {
+                Keying::Linear(KeyShape::linear(self.clip, self.gain, self.invert))
+            }
             // A linear key on a source without a key plane: opaque.
             KeyMode::Linear | KeyMode::Pip => Keying::None,
         }
@@ -237,8 +243,10 @@ pub fn layers<S: SourceInfo>(
                 let clip = clip.map(|c| PixelRect {
                     x: (c.x * width as f64).round() as i32,
                     y: (c.y * height as f64).round() as i32,
-                    width: ((c.x + c.w) * width as f64).round() as i32 - (c.x * width as f64).round() as i32,
-                    height: ((c.y + c.h) * height as f64).round() as i32 - (c.y * height as f64).round() as i32,
+                    width: ((c.x + c.w) * width as f64).round() as i32
+                        - (c.x * width as f64).round() as i32,
+                    height: ((c.y + c.h) * height as f64).round() as i32
+                        - (c.y * height as f64).round() as i32,
                 });
                 out.push(Layer {
                     source: Some(src),
@@ -305,11 +313,15 @@ mod tests {
         let k = KeyerConfig::default();
         assert_eq!(k.mode, KeyMode::Auto);
         // A source with a key plane (a still, a browser graphic): its alpha as it is.
-        assert!(matches!(k.keying(true), Keying::Linear(s) if s == KeyShape::linear(0.0, 1.0, false)));
+        assert!(
+            matches!(k.keying(true), Keying::Linear(s) if s == KeyShape::linear(0.0, 1.0, false))
+        );
         // Without: its luma.
         assert!(matches!(k.keying(false), Keying::Luma(s) if s == KeyShape::luma(0.5, 0.1, false)));
-        let lin = KeyerConfig { mode: KeyMode::Linear, ..Default::default() };
+        let lin = KeyerConfig {
+            mode: KeyMode::Linear,
+            ..Default::default()
+        };
         assert!(matches!(lin.keying(false), Keying::None));
     }
 }
-

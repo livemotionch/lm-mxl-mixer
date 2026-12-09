@@ -60,7 +60,12 @@ pub fn receivers(mode: AudioMode, inputs: usize, prefix: &str) -> Vec<(String, S
     match mode {
         AudioMode::Off => Vec::new(),
         AudioMode::Afv => (0..inputs)
-            .map(|i| (format!("in-{}-audio", i + 1), format!("{prefix} In {} Audio", i + 1)))
+            .map(|i| {
+                (
+                    format!("in-{}-audio", i + 1),
+                    format!("{prefix} In {} Audio", i + 1),
+                )
+            })
             .collect(),
         AudioMode::Passthrough => vec![("audio-in".into(), format!("{prefix} Audio In"))],
     }
@@ -93,7 +98,9 @@ impl AudioPath {
         let inst = Instance::new(api, domain)?;
         let id = flow_id(seed);
         let def = flowdef::audio(id, label, "Programme audio of ME 1", group, channels);
-        let (writer, _) = inst.writer(&def).map_err(|e| format!("audio output: {e}"))?;
+        let (writer, _) = inst
+            .writer(&def)
+            .map_err(|e| format!("audio output: {e}"))?;
         let names = receivers(mode, n_inputs, "");
         Ok(Some(AudioPath {
             video_inputs: n_inputs,
@@ -143,11 +150,21 @@ impl AudioPath {
                 .and_then(|i| i.audio_reader(route.flow).map_err(|e| e.to_string()));
             match r {
                 Ok(r) if r.rate.numerator == 48_000 => {
-                    tracing::info!("{}: reading audio {} ({} channels)", a.name, route.flow, r.channels);
+                    tracing::info!(
+                        "{}: reading audio {} ({} channels)",
+                        a.name,
+                        route.flow,
+                        r.channels
+                    );
                     a.reader = Some(r);
                     a.error = None;
                 }
-                Ok(r) => a.error = Some(format!("{} Hz audio is not supported (48 kHz)", r.rate.numerator)),
+                Ok(r) => {
+                    a.error = Some(format!(
+                        "{} Hz audio is not supported (48 kHz)",
+                        r.rate.numerator
+                    ))
+                }
                 Err(e) => a.error = Some(e),
             }
         }
@@ -174,7 +191,10 @@ impl AudioPath {
         let rate = mxlio::rational(RATE.0, RATE.1);
         let now = clock.now();
         self.open(api, instances, now);
-        let (s0, s1) = (clock.time_to_index(&rate, t0), clock.time_to_index(&rate, t1));
+        let (s0, s1) = (
+            clock.time_to_index(&rate, t0),
+            clock.time_to_index(&rate, t1),
+        );
         let count = (s1 - s0) as usize;
         if count == 0 || count > 48_000 {
             return;
@@ -184,7 +204,10 @@ impl AudioPath {
         for (i, a) in self.inputs.iter_mut().enumerate() {
             a.ok = false;
             let wanted = match self.mode {
-                AudioMode::Afv => w0.get(i).copied().unwrap_or(0.0) > 0.0 || w1.get(i).copied().unwrap_or(0.0) > 0.0,
+                AudioMode::Afv => {
+                    w0.get(i).copied().unwrap_or(0.0) > 0.0
+                        || w1.get(i).copied().unwrap_or(0.0) > 0.0
+                }
                 _ => true,
             };
             let Some(r) = &a.reader else { continue };
@@ -227,7 +250,10 @@ impl AudioPath {
                     if !a.ok {
                         continue;
                     }
-                    let (g0, g1) = (w0.get(i).copied().unwrap_or(0.0) as f32, w1.get(i).copied().unwrap_or(0.0) as f32);
+                    let (g0, g1) = (
+                        w0.get(i).copied().unwrap_or(0.0) as f32,
+                        w1.get(i).copied().unwrap_or(0.0) as f32,
+                    );
                     let step = (g1 - g0) / count as f32;
                     for (o, b) in self.out.iter_mut().zip(&a.buf) {
                         for (k, (o, &s)) in o.iter_mut().zip(b.iter()).enumerate() {
@@ -261,7 +287,11 @@ impl AudioPath {
             }
         }
         if self.stats.frames % 25 == 1 {
-            self.stats.inputs = self.inputs.iter().map(|a| (a.name.clone(), a.reader.is_some(), a.error.clone())).collect();
+            self.stats.inputs = self
+                .inputs
+                .iter()
+                .map(|a| (a.name.clone(), a.reader.is_some(), a.error.clone()))
+                .collect();
             self.stats.input_gaps_by_input = self.inputs.iter().map(|a| a.gaps).collect();
         }
     }

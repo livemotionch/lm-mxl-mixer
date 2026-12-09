@@ -47,8 +47,20 @@ pub fn plan(config: &Config, t: &Topology) -> Vec<(String, usize, OutputKind, St
     let mes = t.mes.len();
     let p = &config.label;
     let mut v = vec![
-        ("pgm".to_string(), 0, OutputKind::Program, format!("{p} PGM Video"), "Programme of ME 1".to_string()),
-        ("pvw".to_string(), 0, OutputKind::Preview, format!("{p} PVW Video"), "Preview of ME 1".to_string()),
+        (
+            "pgm".to_string(),
+            0,
+            OutputKind::Program,
+            format!("{p} PGM Video"),
+            "Programme of ME 1".to_string(),
+        ),
+        (
+            "pvw".to_string(),
+            0,
+            OutputKind::Preview,
+            format!("{p} PVW Video"),
+            "Preview of ME 1".to_string(),
+        ),
     ];
     if config.clean_feed {
         v.push((
@@ -79,7 +91,13 @@ pub fn plan(config: &Config, t: &Topology) -> Vec<(String, usize, OutputKind, St
     }
     // Every scene is an output.
     for (j, n) in t.scenes.iter().enumerate() {
-        v.push((format!("scene-{n}"), j, OutputKind::Scene, format!("{p} Scene {n} Video"), format!("Scene {n}")));
+        v.push((
+            format!("scene-{n}"),
+            j,
+            OutputKind::Scene,
+            format!("{p} Scene {n} Video"),
+            format!("Scene {n}"),
+        ));
     }
     v
 }
@@ -108,14 +126,28 @@ impl Outputs {
         Ok(o)
     }
 
-    fn open(&self, config: &Config, (key, me, kind, label, description): (String, usize, OutputKind, String, String)) -> Result<Output, String> {
+    fn open(
+        &self,
+        config: &Config,
+        (key, me, kind, label, description): (String, usize, OutputKind, String, String),
+    ) -> Result<Output, String> {
         let id = flow_id(&self.seed, &key);
-        let def = flowdef::video(id, &label, &description, flowdef::group_role(&label).0, &config.format, false);
+        let def = flowdef::video(
+            id,
+            &label,
+            &description,
+            flowdef::group_role(&label).0,
+            &config.format,
+            false,
+        );
         let (writer, created) = self
             .instance
             .writer(&def)
             .map_err(|e| format!("output flow {key} ({id}): {e}"))?;
-        tracing::info!("{} output {key}: flow {id} ({label})", if created { "created" } else { "opened" });
+        tracing::info!(
+            "{} output {key}: flow {id} ({label})",
+            if created { "created" } else { "opened" }
+        );
         Ok(Output {
             key,
             label,
@@ -134,18 +166,30 @@ impl Outputs {
     /// frame). Their flows stay in the domain until it is removed.
     pub fn sync(&mut self, config: &Config, t: &Topology) {
         let want = plan(config, t);
-        let (keep, gone): (Vec<Output>, Vec<Output>) = self.list.drain(..).partition(|o| want.iter().any(|w| w.0 == o.key));
+        let (keep, gone): (Vec<Output>, Vec<Output>) = self
+            .list
+            .drain(..)
+            .partition(|o| want.iter().any(|w| w.0 == o.key));
         self.list = keep;
         self.want = want.iter().map(|w| w.0.clone()).collect();
         if !gone.is_empty() {
             tracing::info!("closing {} output(s)", gone.len());
             std::thread::spawn(move || drop(gone));
         }
-        let new: Vec<_> = want.into_iter().filter(|w| !self.list.iter().any(|o| o.key == w.0)).collect();
+        let new: Vec<_> = want
+            .into_iter()
+            .filter(|w| !self.list.iter().any(|o| o.key == w.0))
+            .collect();
         if new.is_empty() {
             return;
         }
-        let opener = Outputs { list: Vec::new(), instance: self.instance.clone(), seed: self.seed.clone(), want: Vec::new(), opened: None };
+        let opener = Outputs {
+            list: Vec::new(),
+            instance: self.instance.clone(),
+            seed: self.seed.clone(),
+            want: Vec::new(),
+            opened: None,
+        };
         let config = config.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -187,7 +231,8 @@ impl Outputs {
         }
         if changed {
             let want = &self.want;
-            self.list.sort_by_key(|o| want.iter().position(|k| *k == o.key).unwrap_or(usize::MAX));
+            self.list
+                .sort_by_key(|o| want.iter().position(|k| *k == o.key).unwrap_or(usize::MAX));
         }
         changed
     }

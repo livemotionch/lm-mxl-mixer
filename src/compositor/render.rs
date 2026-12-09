@@ -24,10 +24,10 @@
 
 use std::cell::RefCell;
 
+use super::color::{argb_to, Model, Transform};
 use super::config::PixelRect;
-use super::color::{Model, Transform, argb_to};
-use super::formats::{FormatSpec, Loader, SrcFormat, load};
-use super::kernels::{self, Scale, q6_scale};
+use super::formats::{load, FormatSpec, Loader, SrcFormat};
+use super::kernels::{self, q6_scale, Scale};
 use super::layout::{Item, Plan};
 use super::pool::StripPool;
 use super::scale::Table;
@@ -868,7 +868,11 @@ pub fn render(frame: &Frame, pool: Option<&StripPool>) {
     let edges: Vec<usize> = (0..=strips)
         .map(|i| {
             let e = i * h / strips;
-            if i == strips { h } else { e & !1 }
+            if i == strips {
+                h
+            } else {
+                e & !1
+            }
         })
         .collect();
     match pool {

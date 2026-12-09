@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::vk::{Buf, Vk};
 use crate::compositor::job::{FlowGrain, OutputFlow};
-use crate::config::GpuFlowsHost;
+use crate::config::{AgentDrop, GpuFlowsHost};
 
 /// Slots of an output's GPU copy.
 pub const OUTPUT_SLOTS: u32 = 8;
@@ -48,6 +48,16 @@ const RETRY: u64 = 500;
 /// How long a reader waits for its filler's heartbeat (libmxl-gpu's
 /// default 100 ms): a filler that stops is noticed within this.
 const READER_OPTIONS: &str = r#"{"staleMs": 100}"#;
+
+/// Frames of an agent's copy not judged after its reader was first known to
+/// be an agent's (the agent starts uploading when the demand appears).
+const AGENT_WARMUP: u64 = 50;
+
+/// Grains of an agent's copy judged at once (`AgentDrop::Below`).
+const AGENT_WINDOW: u32 = 50;
+
+/// Frames between probes for a native writer of a dropped agent's copy.
+const NATIVE_PROBE: u64 = 100;
 
 /// Host demand: core readers that read an output within this are served.
 const HOST_WINDOW_NS: u64 = 1_000_000_000;
@@ -68,6 +78,20 @@ struct InCopy {
     used: u64,
     /// Not imported again before this frame (it failed)
     retry_at: u64,
+    /// An agent's copy: grains judged so far (`AgentDrop::Below`)
+    agent: Option<AgentHits>,
+    /// To be dropped between frames (an agent's copy at a read offset ≤ 1)
+    drop: bool,
+    /// Dropped (no reader, no demand): probe for a native writer at this frame
+    dropped: Option<u64>,
+}
+
+/// How many of an agent's grains were in the copy in time.
+struct AgentHits {
+    /// The frame it was first known to be an agent's
+    since: u64,
+    tries: u32,
+    hits: u32,
 }
 
 /// Where to read grain `index` of an input on the GPU: its slot.
@@ -148,7 +172,10 @@ impl Waits {
 
     /// The same for every copy (tests, benches).
     pub fn all(ns: u64) -> Waits {
-        Waits { native_ns: ns, agent_ns: ns }
+        Waits {
+            native_ns: ns,
+            agent_ns: ns,
+        }
     }
 }
 
@@ -163,6 +190,9 @@ pub struct Lookup {
     /// The grain was not there and not waited for (an agent's copy at a
     /// read offset ≤ 1)
     pub unwaited: bool,
+    /// The input no longer asks for its agent's copy ([`AgentDrop`]): read
+    /// from host memory
+    pub dropped: bool,
 }
 
 pub struct Flows {
@@ -170,6 +200,7 @@ pub struct Flows {
     uuid: [u8; 16],
     host: GpuFlowsHost,
     waits: Waits,
+    agent_drop: AgentDrop,
     inputs: HashMap<(PathBuf, Uuid), InCopy>,
     outputs: HashMap<Uuid, OutCopy>,
     /// Problems logged once per kind and flow
@@ -183,7 +214,12 @@ fn release<T: Send + 'static>(t: T) {
 
 impl Flows {
     /// libmxl-gpu loaded, for the GPU `uuid`.
-    pub fn new(vk: &Vk, host: GpuFlowsHost, waits: Waits) -> Result<Flows, String> {
+    pub fn new(
+        vk: &Vk,
+        host: GpuFlowsHost,
+        waits: Waits,
+        agent_drop: AgentDrop,
+    ) -> Result<Flows, String> {
         if !vk.fd_import {
             return Err(format!("{}: no VK_KHR_external_memory_fd", vk.name));
         }
@@ -193,6 +229,7 @@ impl Flows {
             uuid: vk.uuid,
             host,
             waits,
+            agent_drop,
             inputs: HashMap::new(),
             outputs: HashMap::new(),
             logged: Default::default(),
@@ -207,6 +244,21 @@ impl Flows {
 
     /// Between frames (the GPU idle): copies not used for a while go.
     pub fn collect(&mut self, vk: &Vk, frame: u64) {
+        // Agents' copies no longer asked for (the GPU is idle: nothing reads
+        // their rings): the reader goes, and with it the demand; the agent
+        // frees the copy after its grace time.
+        for (k, c) in self.inputs.iter_mut().filter(|(_, c)| c.drop) {
+            c.drop = false;
+            c.agent = None;
+            c.dropped = Some(frame + NATIVE_PROBE);
+            if let Some(r) = c.ring.take() {
+                vk.free(r.buf);
+            }
+            if let Some(r) = c.reader.take() {
+                release(r);
+            }
+            tracing::info!("GPU copy of {}: an agent's, dropped (read from host memory; a native writer is probed for)", k.1);
+        }
         let gone: Vec<(PathBuf, Uuid)> = self
             .inputs
             .iter()
@@ -264,7 +316,14 @@ impl Flows {
     /// (its frame): the slot of its flow's GPU copy, waited for until
     /// `start` plus the wait for who fills it ([`Waits`]). No slot: read it
     /// from host memory.
-    pub fn input(&mut self, vk: &Vk, frame: u64, g: &FlowGrain, bytes: u64, start: Instant) -> Lookup {
+    pub fn input(
+        &mut self,
+        vk: &Vk,
+        frame: u64,
+        g: &FlowGrain,
+        bytes: u64,
+        start: Instant,
+    ) -> Lookup {
         let mut found = Lookup::default();
         let key = (g.domain.clone(), g.flow);
         let c = self.inputs.entry(key.clone()).or_insert(InCopy {
@@ -272,8 +331,75 @@ impl Flows {
             ring: None,
             used: frame,
             retry_at: 0,
+            agent: None,
+            drop: false,
+            dropped: None,
         });
         c.used = frame;
+        if let Some(probe_at) = c.dropped {
+            // An agent's copy no longer asked for: until the flow's writer
+            // makes it itself (it holds `native`, protocol §1).
+            if frame < probe_at || !native_held(&g.domain, &g.flow, &self.uuid) {
+                if frame >= probe_at {
+                    c.dropped = Some(frame + NATIVE_PROBE);
+                }
+                found.dropped = true;
+                return found;
+            }
+            tracing::info!("GPU copy of {}: a native writer now, wanted again", g.flow);
+            c.dropped = None;
+            c.retry_at = 0;
+        }
+        let found = self.lookup(vk, frame, g, bytes, start, found, key.clone());
+        if let (Some(native), Some(c)) = (found.native, self.inputs.get_mut(&key)) {
+            if native {
+                c.agent = None;
+            } else {
+                match self.agent_drop {
+                    AgentDrop::Never => {}
+                    AgentDrop::Always => c.drop = true,
+                    AgentDrop::Below(min) => {
+                        let a = c.agent.get_or_insert(AgentHits {
+                            since: frame,
+                            tries: 0,
+                            hits: 0,
+                        });
+                        if frame >= a.since + AGENT_WARMUP {
+                            a.tries += 1;
+                            a.hits += found.grain.is_some() as u32;
+                            if a.tries >= AGENT_WINDOW {
+                                if a.hits * 100 < min * a.tries {
+                                    tracing::info!(
+                                        "GPU copy of {}: an agent's, {}/{} grains there in time (< {min} %)",
+                                        g.flow,
+                                        a.hits,
+                                        a.tries
+                                    );
+                                    c.drop = true;
+                                }
+                                (a.tries, a.hits) = (0, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// [`Flows::input`] for an input that asks for its copy.
+    #[allow(clippy::too_many_arguments)]
+    fn lookup(
+        &mut self,
+        vk: &Vk,
+        frame: u64,
+        g: &FlowGrain,
+        bytes: u64,
+        start: Instant,
+        mut found: Lookup,
+        key: (PathBuf, Uuid),
+    ) -> Lookup {
+        let c = self.inputs.get_mut(&key).expect("entered by input");
         if c.reader.is_none() {
             if frame < c.retry_at {
                 return found;
@@ -292,24 +418,32 @@ impl Flows {
                 Err(e) => {
                     c.retry_at = frame + RETRY;
                     let flow = g.flow;
-                    self.log_once(format!("reader {flow}"), || format!("GPU copy of {flow}: no reader ({e})"));
+                    self.log_once(format!("reader {flow}"), || {
+                        format!("GPU copy of {flow}: no reader ({e})")
+                    });
                     return found;
                 }
             }
         }
         for attempt in 0..2 {
-            let Some(c) = self.inputs.get_mut(&key) else { return found };
+            let Some(c) = self.inputs.get_mut(&key) else {
+                return found;
+            };
             if c.ring.is_none() {
                 if frame < c.retry_at {
                     return found;
                 }
-                let Some(reader) = c.reader.as_ref() else { return found };
+                let Some(reader) = c.reader.as_ref() else {
+                    return found;
+                };
                 let Ok(m) = reader.memory() else { return found };
-                if m.handle_type != mxl_gpu::HANDLE_CUDA_VMM_POSIX_FD || m.device_uuid != self.uuid {
+                if m.handle_type != mxl_gpu::HANDLE_CUDA_VMM_POSIX_FD || m.device_uuid != self.uuid
+                {
                     c.retry_at = frame + RETRY;
                     return found;
                 }
-                let (generation, slot_stride, grain_size, alloc_size) = (m.generation, m.slot_stride, m.grain_size, m.alloc_size);
+                let (generation, slot_stride, grain_size, alloc_size) =
+                    (m.generation, m.slot_stride, m.grain_size, m.alloc_size);
                 if slot_stride % vk.storage_align != 0 {
                     // The GPU draws from a slot bound at its offset.
                     c.retry_at = frame + RETRY;
@@ -344,8 +478,12 @@ impl Flows {
                     }
                 }
             }
-            let Some(c) = self.inputs.get_mut(&key) else { return found };
-            let (Some(ring), Some(reader)) = (c.ring.as_ref(), c.reader.as_ref()) else { return found };
+            let Some(c) = self.inputs.get_mut(&key) else {
+                return found;
+            };
+            let (Some(ring), Some(reader)) = (c.ring.as_ref(), c.reader.as_ref()) else {
+                return found;
+            };
             if bytes > ring.grain_size || ring.grain_size > ring.slot_stride {
                 // Another format than the host grain's (a re-created flow): wait
                 // for a new filler.
@@ -354,9 +492,15 @@ impl Flows {
             // Who fills it decides how long it is worth waiting for (§5.5).
             let native = reader.is_native();
             found.native = Some(native);
-            let budget = if native { self.waits.native_ns } else { self.waits.agent_ns };
+            let budget = if native {
+                self.waits.native_ns
+            } else {
+                self.waits.agent_ns
+            };
             let deadline = start + std::time::Duration::from_nanos(budget);
-            let timeout = deadline.saturating_duration_since(Instant::now()).as_nanos() as u64;
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .as_nanos() as u64;
             match reader.wait_grain(ring.generation, g.index, timeout) {
                 Ok((offset, _)) => {
                     found.grain = Some(InGrain {
@@ -389,15 +533,22 @@ impl Flows {
         // The ring copied from is still the one imported, and its slot still
         // holds the grain.
         self.inputs.get(&g.key).is_some_and(|c| {
-            c.ring.as_ref().is_some_and(|r| r.generation == g.generation)
-                && c.reader.as_ref().is_some_and(|r| r.check_grain(g.generation, g.index).is_ok())
+            c.ring
+                .as_ref()
+                .is_some_and(|r| r.generation == g.generation)
+                && c.reader
+                    .as_ref()
+                    .is_some_and(|r| r.check_grain(g.generation, g.index).is_ok())
         })
     }
 
     /// Whether the slot found for `g` is of the memory imported now (another
     /// input of the same flow may have imported it again since).
     pub fn current(&self, g: &InGrain) -> bool {
-        self.inputs.get(&g.key).and_then(|c| c.ring.as_ref()).is_some_and(|r| r.generation == g.generation)
+        self.inputs
+            .get(&g.key)
+            .and_then(|c| c.ring.as_ref())
+            .is_some_and(|r| r.generation == g.generation)
     }
 
     /// The imported ring of an input's copy.
@@ -407,7 +558,14 @@ impl Flows {
 
     /// Output `of`'s slot for grain `index` (`bytes` of it), begun; `None`
     /// while its copy is being made or failed.
-    pub fn output(&mut self, vk: &Vk, frame: u64, of: &OutputFlow, index: u64, bytes: u64) -> Option<OutGrain> {
+    pub fn output(
+        &mut self,
+        vk: &Vk,
+        frame: u64,
+        of: &OutputFlow,
+        index: u64,
+        bytes: u64,
+    ) -> Option<OutGrain> {
         let flow = of.flow;
         let c = self.outputs.entry(flow).or_insert(OutCopy {
             state: OutState::Failed { retry_at: 0 },
@@ -444,7 +602,9 @@ impl Flows {
                         }));
                     }
                     Err(e) => {
-                        c.state = OutState::Failed { retry_at: frame + RETRY };
+                        c.state = OutState::Failed {
+                            retry_at: frame + RETRY,
+                        };
                         release((o.writer, o.cuda, o.demand));
                         self.log_once(format!("out import {flow}"), || {
                             format!("GPU copy of output flow {flow}: not imported ({e})")
@@ -453,7 +613,9 @@ impl Flows {
                     }
                 },
                 Ok(Err(e)) => {
-                    c.state = OutState::Failed { retry_at: frame + RETRY };
+                    c.state = OutState::Failed {
+                        retry_at: frame + RETRY,
+                    };
                     self.log_once(format!("out {flow}"), || {
                         format!("GPU copy of output flow {flow}: not published ({e})")
                     });
@@ -461,7 +623,9 @@ impl Flows {
                 }
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
-                    c.state = OutState::Failed { retry_at: frame + RETRY };
+                    c.state = OutState::Failed {
+                        retry_at: frame + RETRY,
+                    };
                     return None;
                 }
             },
@@ -477,7 +641,11 @@ impl Flows {
             return None;
         }
         match r.writer.begin_grain(index) {
-            Ok(offset) => Some(OutGrain { flow, offset, index }),
+            Ok(offset) => Some(OutGrain {
+                flow,
+                offset,
+                index,
+            }),
             Err(e) => {
                 self.log_once(format!("begin {flow}"), || {
                     format!("GPU copy of output flow {flow}: grain {index} not begun ({e})")
@@ -489,7 +657,12 @@ impl Flows {
 }
 
 /// Allocate and publish an output's copy on another thread.
-fn open_output(api: &Api, uuid: [u8; 16], host: GpuFlowsHost, of: &OutputFlow) -> Receiver<Result<Opened, String>> {
+fn open_output(
+    api: &Api,
+    uuid: [u8; 16],
+    host: GpuFlowsHost,
+    of: &OutputFlow,
+) -> Receiver<Result<Opened, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (api, on_demand, of) = (api.clone(), host == GpuFlowsHost::OnDemand, of.clone());
     std::thread::spawn(move || {
@@ -498,18 +671,31 @@ fn open_output(api: &Api, uuid: [u8; 16], host: GpuFlowsHost, of: &OutputFlow) -
                 .cuda_ordinal(&uuid)
                 .map_err(|e| format!("CUDA has no GPU {}: {e}", hex(&uuid)))?;
             let (cuda, cfg) =
-                CudaMemory::allocate(&api, ordinal, of.grain_size as u64, OUTPUT_SLOTS).map_err(|e| format!("allocate: {e}"))?;
+                CudaMemory::allocate(&api, ordinal, of.grain_size as u64, OUTPUT_SLOTS)
+                    .map_err(|e| format!("allocate: {e}"))?;
             let fd = cfg.fd.try_clone().map_err(|e| format!("dup: {e}"))?;
-            let (alloc_size, slot_stride, grain_size) = (cfg.raw.alloc_size, cfg.raw.slot_stride, cfg.raw.grain_size);
-            let writer = Writer::new(&api, &of.domain.to_string_lossy(), &of.flow.to_string(), &cfg, true, 2_000_000_000)
-                .map_err(|e| format!("writer: {e}"))?;
+            let (alloc_size, slot_stride, grain_size) =
+                (cfg.raw.alloc_size, cfg.raw.slot_stride, cfg.raw.grain_size);
+            let writer = Writer::new(
+                &api,
+                &of.domain.to_string_lossy(),
+                &of.flow.to_string(),
+                &cfg,
+                true,
+                2_000_000_000,
+            )
+            .map_err(|e| format!("writer: {e}"))?;
             // SAFETY: the writer's own instance and flow; the instance
             // outlives the demand (OutReady keeps it).
             let demand = if on_demand {
-                match unsafe { HostDemand::new(&api, of.instance.raw_ptr(), &of.flow.to_string()) } {
+                match unsafe { HostDemand::new(&api, of.instance.raw_ptr(), &of.flow.to_string()) }
+                {
                     Ok(d) => Some(d),
                     Err(e) => {
-                        tracing::warn!("output flow {}: host demand unknown ({e}): host payload always", of.flow);
+                        tracing::warn!(
+                            "output flow {}: host demand unknown ({e}): host payload always",
+                            of.flow
+                        );
                         None
                     }
                 }
@@ -586,6 +772,24 @@ impl Flows {
     }
 }
 
+/// Whether a writer of `flow` makes its copy on the GPU `uuid` itself: it
+/// holds `native` (protocol §1; probed with `LOCK_EX|LOCK_NB` on an
+/// `O_RDONLY` fd, dropped at once). No reader is made, no demand taken.
+fn native_held(domain: &std::path::Path, flow: &Uuid, uuid: &[u8; 16]) -> bool {
+    use std::os::fd::AsRawFd;
+    let path = domain
+        .join(".mxl-gpu")
+        .join(flow.to_string())
+        .join(format!("g-{}", hex(&uuid[..4])))
+        .join("native");
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    // SAFETY: a valid fd, closed (the lock dropped) when `f` goes.
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -599,11 +803,77 @@ mod tests {
         let (host, agent) = (5_000_000, 1_000_000);
         // Read offset 0: a native copy as long as the host grain; an agent's
         // copy, always later than the grain just committed, not at all.
-        assert_eq!(Waits::for_offset(0, host, agent), Waits { native_ns: host, agent_ns: 0 });
+        assert_eq!(
+            Waits::for_offset(0, host, agent),
+            Waits {
+                native_ns: host,
+                agent_ns: 0
+            }
+        );
         // 1: the host path doesn't wait; neither copy is waited for.
-        assert_eq!(Waits::for_offset(1, host, agent), Waits { native_ns: 0, agent_ns: 0 });
+        assert_eq!(
+            Waits::for_offset(1, host, agent),
+            Waits {
+                native_ns: 0,
+                agent_ns: 0
+            }
+        );
         // 2 and up: slack for an agent's upload.
-        assert_eq!(Waits::for_offset(2, host, agent), Waits { native_ns: 0, agent_ns: agent });
-        assert_eq!(Waits::for_offset(3, host, agent), Waits { native_ns: 0, agent_ns: agent });
+        assert_eq!(
+            Waits::for_offset(2, host, agent),
+            Waits {
+                native_ns: 0,
+                agent_ns: agent
+            }
+        );
+        assert_eq!(
+            Waits::for_offset(3, host, agent),
+            Waits {
+                native_ns: 0,
+                agent_ns: agent
+            }
+        );
+    }
+
+    #[test]
+    fn agents_copies_dropped_by_offset() {
+        assert_eq!(AgentDrop::parse(None), Ok(AgentDrop::Below(80)));
+        assert_eq!(AgentDrop::parse(Some("always")), Ok(AgentDrop::Always));
+        assert_eq!(AgentDrop::parse(Some("never")), Ok(AgentDrop::Never));
+        assert_eq!(AgentDrop::parse(Some("50%")), Ok(AgentDrop::Below(50)));
+        assert!(AgentDrop::parse(Some("0")).is_err());
+        assert!(AgentDrop::parse(Some("101")).is_err());
+        // With slack an agent's copy is waited for, and kept.
+        assert_eq!(AgentDrop::Always.at_offset(1), AgentDrop::Always);
+        assert_eq!(AgentDrop::Below(80).at_offset(0), AgentDrop::Below(80));
+        assert_eq!(AgentDrop::Always.at_offset(2), AgentDrop::Never);
+    }
+
+    #[test]
+    fn native_writers_are_probed() {
+        use std::os::fd::AsRawFd;
+        let domain = std::env::temp_dir().join(format!("mixer-native-{}", std::process::id()));
+        let flow = Uuid::new_v4();
+        let uuid = [0xab, 0x01, 0x02, 0x03, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+        let dir = domain
+            .join(".mxl-gpu")
+            .join(flow.to_string())
+            .join("g-ab010203");
+        // No copy, then a copy without a native writer.
+        assert!(!native_held(&domain, &flow, &uuid));
+        std::fs::create_dir_all(&dir).unwrap();
+        let native = std::fs::File::create(dir.join("native")).unwrap();
+        assert!(!native_held(&domain, &flow, &uuid));
+        // Held by a writer (another open file description): native, and the
+        // probe leaves it held.
+        assert_eq!(
+            unsafe { libc::flock(native.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(native_held(&domain, &flow, &uuid));
+        assert!(native_held(&domain, &flow, &uuid));
+        drop(native);
+        assert!(!native_held(&domain, &flow, &uuid));
+        std::fs::remove_dir_all(&domain).unwrap();
     }
 }

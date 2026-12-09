@@ -21,7 +21,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::compositor::config::{BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit};
+use crate::compositor::config::{
+    BorderPosition, CompositionLayer, LayerBorder, LayerCrop, LayerFit,
+};
 use crate::compositor::kernels10::KeyShape;
 use crate::compositor::mixer10::{Layer, SourceInfo};
 use crate::compositor::render10::Keying;
@@ -158,7 +160,9 @@ impl LayerConfig {
     /// How it is keyed over `source` (`has_key`: the source has a key plane).
     fn keying(&self, has_key: bool) -> Keying {
         match self.key {
-            LayerKey::Alpha if has_key => Keying::Linear(KeyShape::linear(self.clip, self.gain, self.invert)),
+            LayerKey::Alpha if has_key => {
+                Keying::Linear(KeyShape::linear(self.clip, self.gain, self.invert))
+            }
             LayerKey::Alpha | LayerKey::None => Keying::None,
             LayerKey::Luma => Keying::Luma(KeyShape::luma(self.clip, self.soft, self.invert)),
         }
@@ -166,7 +170,10 @@ impl LayerConfig {
 
     /// The same layer, its number left out (what a layout compares).
     fn unnumbered(&self) -> LayerConfig {
-        LayerConfig { id: 0, ..self.clone() }
+        LayerConfig {
+            id: 0,
+            ..self.clone()
+        }
     }
 }
 
@@ -235,7 +242,10 @@ impl SceneConfig {
 
     /// Every source id it shows or may show (fixed sources and slots).
     pub fn source_ids(&self) -> impl Iterator<Item = &str> {
-        self.layers.iter().filter_map(|l| l.source.as_deref()).chain(self.slots.iter().filter_map(|s| s.as_deref()))
+        self.layers
+            .iter()
+            .filter_map(|l| l.source.as_deref())
+            .chain(self.slots.iter().filter_map(|s| s.as_deref()))
     }
 }
 
@@ -288,7 +298,10 @@ impl Layout {
             })
             .collect();
         let mut out = SceneConfig {
-            background: self.background.clone().unwrap_or_else(|| scene.background.clone()),
+            background: self
+                .background
+                .clone()
+                .unwrap_or_else(|| scene.background.clone()),
             layers,
             slots: scene.slots.clone(),
             layout: Some(self.id.clone()),
@@ -302,8 +315,15 @@ impl Layout {
     /// background too when the layout has one).
     pub fn matches(&self, scene: &SceneConfig) -> bool {
         self.layers.len() == scene.layers.len()
-            && self.layers.iter().zip(&scene.layers).all(|(a, b)| a.unnumbered() == b.unnumbered())
-            && self.background.as_ref().is_none_or(|bg| bg.eq_ignore_ascii_case(&scene.background))
+            && self
+                .layers
+                .iter()
+                .zip(&scene.layers)
+                .all(|(a, b)| a.unnumbered() == b.unnumbered())
+            && self
+                .background
+                .as_ref()
+                .is_none_or(|bg| bg.eq_ignore_ascii_case(&scene.background))
     }
 
     /// The layouts a mixer starts with (those of the SuperSource and a full
@@ -334,12 +354,30 @@ impl Layout {
         };
         vec![
             l("full", "Full", vec![g(1, 0.0, 0.0, 1.0, 1.0, none)]),
-            l("side", "2-up", vec![g(1, 0.02, 0.265, 0.47, 0.47, none), g(2, 0.51, 0.265, 0.47, 0.47, none)]),
-            l("side-crop", "2-up tall", vec![g(1, 0.01, 0.02, 0.48, 0.96, half), g(2, 0.51, 0.02, 0.48, 0.96, half)]),
+            l(
+                "side",
+                "2-up",
+                vec![
+                    g(1, 0.02, 0.265, 0.47, 0.47, none),
+                    g(2, 0.51, 0.265, 0.47, 0.47, none),
+                ],
+            ),
+            l(
+                "side-crop",
+                "2-up tall",
+                vec![
+                    g(1, 0.01, 0.02, 0.48, 0.96, half),
+                    g(2, 0.51, 0.02, 0.48, 0.96, half),
+                ],
+            ),
             l(
                 "three",
                 "3-up",
-                vec![g(1, 0.02, 0.02, 0.47, 0.47, none), g(2, 0.51, 0.02, 0.47, 0.47, none), g(3, 0.265, 0.51, 0.47, 0.47, none)],
+                vec![
+                    g(1, 0.02, 0.02, 0.47, 0.47, none),
+                    g(2, 0.51, 0.02, 0.47, 0.47, none),
+                    g(3, 0.265, 0.51, 0.47, 0.47, none),
+                ],
             ),
             l(
                 "quad",
@@ -354,9 +392,20 @@ impl Layout {
             l(
                 "big",
                 "1 + 2",
-                vec![g(1, 0.02, 0.15, 0.66, 0.66, none), g(2, 0.7, 0.15, 0.28, 0.32, none), g(3, 0.7, 0.49, 0.28, 0.32, none)],
+                vec![
+                    g(1, 0.02, 0.15, 0.66, 0.66, none),
+                    g(2, 0.7, 0.15, 0.28, 0.32, none),
+                    g(3, 0.7, 0.49, 0.28, 0.32, none),
+                ],
             ),
-            l("pip", "PiP", vec![g(1, 0.0, 0.0, 1.0, 1.0, none), g(2, 0.66, 0.62, 0.3, 0.3, none)]),
+            l(
+                "pip",
+                "PiP",
+                vec![
+                    g(1, 0.0, 0.0, 1.0, 1.0, none),
+                    g(2, 0.66, 0.62, 0.3, 0.3, none),
+                ],
+            ),
         ]
     }
 }
@@ -467,14 +516,21 @@ impl SceneRuntime {
         let old = std::mem::take(&mut self.layers);
         if animate {
             for (r, l) in old.iter().zip(&old_cfg.layers) {
-                if r.id != l.id || new.layers.iter().any(|n| n.id == r.id) || r.level <= 0.0 || l.rate_ms == 0 {
+                if r.id != l.id
+                    || new.layers.iter().any(|n| n.id == r.id)
+                    || r.level <= 0.0
+                    || l.rate_ms == 0
+                {
                     continue;
                 }
                 let mut rt = r.clone();
                 rt.fade = Some(Ramp::new(rt.level, l.rate_ms));
                 rt.moving = None;
                 self.leaving.push(Leaving {
-                    cfg: LayerConfig { on: false, ..l.clone() },
+                    cfg: LayerConfig {
+                        on: false,
+                        ..l.clone()
+                    },
                     source: old_cfg.source_of(l).map(str::to_string),
                     rt,
                 });
@@ -542,7 +598,11 @@ impl SceneRuntime {
 
     /// Whether a layer fades or moves.
     pub fn busy(&self) -> bool {
-        !self.leaving.is_empty() || self.layers.iter().any(|l| l.fade.is_some() || l.moving.is_some())
+        !self.leaving.is_empty()
+            || self
+                .layers
+                .iter()
+                .any(|l| l.fade.is_some() || l.moving.is_some())
     }
 
     /// The level of layer `k` (0–1).
@@ -579,7 +639,13 @@ impl SceneFrame {
             source: g.source.as_deref().and_then(&index),
         });
         let layers = cfg.layers.iter().enumerate().map(|(k, l)| {
-            let (level, geometry) = rt.layers.get(k).filter(|r| r.id == l.id).map_or((if l.on { 1.0 } else { 0.0 }, l.geometry()), |r| (r.level, r.drawn));
+            let (level, geometry) = rt
+                .layers
+                .get(k)
+                .filter(|r| r.id == l.id)
+                .map_or((if l.on { 1.0 } else { 0.0 }, l.geometry()), |r| {
+                    (r.level, r.drawn)
+                });
             FrameLayer {
                 cfg: l.clone(),
                 level,
@@ -589,7 +655,11 @@ impl SceneFrame {
         });
         Self {
             background: cfg.background.clone(),
-            layers: leaving.collect::<Vec<_>>().into_iter().chain(layers).collect(),
+            layers: leaving
+                .collect::<Vec<_>>()
+                .into_iter()
+                .chain(layers)
+                .collect(),
         }
     }
 
@@ -614,7 +684,9 @@ impl SceneFrame {
             if alpha <= 0.0 {
                 continue;
             }
-            let Some(src) = fl.source.and_then(frames) else { continue };
+            let Some(src) = fl.source.and_then(frames) else {
+                continue;
+            };
             let mut layer = CompositionLayer {
                 x: g.x,
                 y: g.y,
@@ -684,7 +756,11 @@ mod tests {
     #[test]
     fn a_layer_fades_on_and_off_over_its_rate() {
         let mut c = SceneConfig {
-            layers: vec![LayerConfig { on: false, rate_ms: 1000, ..layer(1, "a") }],
+            layers: vec![LayerConfig {
+                on: false,
+                rate_ms: 1000,
+                ..layer(1, "a")
+            }],
             ..Default::default()
         };
         let mut rt = SceneRuntime::new(&c);
@@ -707,7 +783,16 @@ mod tests {
     #[test]
     fn a_reordered_layer_keeps_its_state() {
         let mut c = SceneConfig {
-            layers: vec![LayerConfig { rate_ms: 0, ..layer(1, "a") }, LayerConfig { rate_ms: 1000, ..layer(2, "b") }],
+            layers: vec![
+                LayerConfig {
+                    rate_ms: 0,
+                    ..layer(1, "a")
+                },
+                LayerConfig {
+                    rate_ms: 1000,
+                    ..layer(2, "b")
+                },
+            ],
             ..Default::default()
         };
         let mut rt = SceneRuntime::new(&c);
@@ -726,7 +811,10 @@ mod tests {
     #[test]
     fn a_box_change_moves() {
         let mut c = SceneConfig {
-            layers: vec![LayerConfig { rate_ms: 1000, ..layer(1, "a") }],
+            layers: vec![LayerConfig {
+                rate_ms: 1000,
+                ..layer(1, "a")
+            }],
             ..Default::default()
         };
         let mut rt = SceneRuntime::new(&c);
@@ -743,7 +831,18 @@ mod tests {
     #[test]
     fn sources_are_the_visible_layers() {
         let c = SceneConfig {
-            layers: vec![layer(1, "a"), LayerConfig { on: false, ..layer(2, "b") }, LayerConfig { opacity: 0.0, ..layer(3, "c") }, layer(4, "d")],
+            layers: vec![
+                layer(1, "a"),
+                LayerConfig {
+                    on: false,
+                    ..layer(2, "b")
+                },
+                LayerConfig {
+                    opacity: 0.0,
+                    ..layer(3, "c")
+                },
+                layer(4, "d"),
+            ],
             ..Default::default()
         };
         let rt = SceneRuntime::new(&c);
@@ -772,13 +871,20 @@ mod tests {
         };
         assert_eq!(c.source_of(&c.layers[0]), Some("in-2"));
         assert_eq!(c.source_of(&c.layers[1]), Some("logo"));
-        assert_eq!(c.source_of(&c.layers[2]), None, "a slot it has not: nothing");
+        assert_eq!(
+            c.source_of(&c.layers[2]),
+            None,
+            "a slot it has not: nothing"
+        );
         let mut g = c.clone();
         g.grow_slots();
         assert_eq!(g.slots.len(), 5);
         let rt = SceneRuntime::new(&c);
         let f = SceneFrame::of(&c, &rt, |s| Some(s.len()));
-        assert_eq!(f.layers.iter().map(|l| l.source).collect::<Vec<_>>(), vec![Some(4), Some(4), None]);
+        assert_eq!(
+            f.layers.iter().map(|l| l.source).collect::<Vec<_>>(),
+            vec![Some(4), Some(4), None]
+        );
     }
 
     #[test]
@@ -793,11 +899,23 @@ mod tests {
         };
         scene = side.apply(&scene);
         assert_eq!(scene.layout.as_deref(), Some("side"));
-        assert_eq!(scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![8, 9], "new numbers after the scene's");
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![8, 9],
+            "new numbers after the scene's"
+        );
         assert!(side.matches(&scene));
         let s3 = three.apply(&scene);
-        assert_eq!(s3.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![8, 9, 10], "slots 1 and 2 keep their layers");
-        assert_eq!(s3.slots, vec![Some("in-1".into()), Some("in-2".into()), None], "slots kept, grown");
+        assert_eq!(
+            s3.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![8, 9, 10],
+            "slots 1 and 2 keep their layers"
+        );
+        assert_eq!(
+            s3.slots,
+            vec![Some("in-1".into()), Some("in-2".into()), None],
+            "slots kept, grown"
+        );
         assert_eq!(s3.source_of(&s3.layers[1]), Some("in-2"));
         assert!(three.matches(&s3) && !side.matches(&s3));
         let mut moved = s3.clone();
@@ -812,14 +930,26 @@ mod tests {
             layers: vec![slot(0, 1, 0.0), layer(0, "frame")],
             ..Default::default()
         };
-        let s = with_logo.apply(&SceneConfig { layers: vec![layer(3, "frame"), slot(4, 1, 0.5)], ..Default::default() });
-        assert_eq!(s.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![4, 3]);
+        let s = with_logo.apply(&SceneConfig {
+            layers: vec![layer(3, "frame"), slot(4, 1, 0.5)],
+            ..Default::default()
+        });
+        assert_eq!(
+            s.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![4, 3]
+        );
     }
 
     #[test]
     fn a_layer_taken_away_fades_out() {
         let old = SceneConfig {
-            layers: vec![layer(1, "a"), LayerConfig { rate_ms: 1000, ..layer(2, "b") }],
+            layers: vec![
+                layer(1, "a"),
+                LayerConfig {
+                    rate_ms: 1000,
+                    ..layer(2, "b")
+                },
+            ],
             ..Default::default()
         };
         let mut rt = SceneRuntime::new(&old);
@@ -848,13 +978,22 @@ mod tests {
         let fill = v210::frame_bytes(W, H, false);
         let mut f = vec![0u8; v210::frame_bytes(W, H, true)];
         for row in 0..H {
-            v210::fill(&mut f[row * stride..(row + 1) * stride], 0, 2 * W, [y, 512, 512]);
+            v210::fill(
+                &mut f[row * stride..(row + 1) * stride],
+                0,
+                2 * W,
+                [y, 512, 512],
+            );
         }
         // The key plane: one sample per pixel (64 transparent, 940 opaque).
         let kstride = v210::key_line_bytes(W);
         let keys: Vec<u16> = (0..W).map(|x| if x < W / 2 { 940 } else { 64 }).collect();
         for row in 0..H {
-            v210::pack(&mut f[fill + row * kstride..fill + (row + 1) * kstride], 0, &keys);
+            v210::pack(
+                &mut f[fill + row * kstride..fill + (row + 1) * kstride],
+                0,
+                &keys,
+            );
         }
         f
     }
@@ -869,22 +1008,50 @@ mod tests {
         let stride = v210::line_bytes(W);
         let mut camera = vec![0u8; v210::frame_bytes(W, H, false)];
         for row in 0..H {
-            v210::fill(&mut camera[row * stride..(row + 1) * stride], 0, 2 * W, [500, 512, 512]);
+            v210::fill(
+                &mut camera[row * stride..(row + 1) * stride],
+                0,
+                2 * W,
+                [500, 512, 512],
+            );
         }
         // A dark graphic (a luma key at 0.5 would cut it out): alpha keeps it.
         let g = graphic(200);
         let c = SceneConfig {
-            layers: vec![LayerConfig { fit: LayerFit::Stretch, ..layer(1, "cam") }, LayerConfig { fit: LayerFit::Stretch, ..layer(2, "gfx") }],
+            layers: vec![
+                LayerConfig {
+                    fit: LayerFit::Stretch,
+                    ..layer(1, "cam")
+                },
+                LayerConfig {
+                    fit: LayerFit::Stretch,
+                    ..layer(2, "gfx")
+                },
+            ],
             ..Default::default()
         };
         let rt = SceneRuntime::new(&c);
         let f = SceneFrame::of(&c, &rt, |s| Some(if s == "cam" { 0 } else { 1 }));
-        let src = |i: usize| if i == 0 { Source10::new(&camera, W, H, false) } else { Source10::new(&g, W, H, true) };
+        let src = |i: usize| {
+            if i == 0 {
+                Source10::new(&camera, W, H, false)
+            } else {
+                Source10::new(&g, W, H, true)
+            }
+        };
         let layers = f.layers(&src);
         let mut out = vec![0u8; v210::frame_bytes(W, H, false)];
         Mixer10::new().draw(&mut out, W, H, &layers, Some(BLACK10), None, 1.0);
-        assert_eq!(luma(&out, 10, 20), 200, "the graphic where its key is opaque");
-        assert_eq!(luma(&out, 80, 20), 500, "the camera where it is transparent");
+        assert_eq!(
+            luma(&out, 10, 20),
+            200,
+            "the graphic where its key is opaque"
+        );
+        assert_eq!(
+            luma(&out, 80, 20),
+            500,
+            "the camera where it is transparent"
+        );
     }
 
     #[test]
@@ -892,10 +1059,19 @@ mod tests {
         let stride = v210::line_bytes(W);
         let mut white = vec![0u8; v210::frame_bytes(W, H, false)];
         for row in 0..H {
-            v210::fill(&mut white[row * stride..(row + 1) * stride], 0, 2 * W, [940, 512, 512]);
+            v210::fill(
+                &mut white[row * stride..(row + 1) * stride],
+                0,
+                2 * W,
+                [940, 512, 512],
+            );
         }
         let c = SceneConfig {
-            layers: vec![LayerConfig { fit: LayerFit::Stretch, opacity: 0.5, ..layer(1, "w") }],
+            layers: vec![LayerConfig {
+                fit: LayerFit::Stretch,
+                opacity: 0.5,
+                ..layer(1, "w")
+            }],
             ..Default::default()
         };
         let rt = SceneRuntime::new(&c);

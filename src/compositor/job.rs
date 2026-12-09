@@ -163,7 +163,10 @@ pub trait Sources {
     /// The source's bytes in memory a GPU may import (a writable view of an
     /// input's grain), and what lives exactly as long as they stay mapped
     /// there. `None`: not importable (copied).
-    fn importable(&self, _at: SrcRef) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
+    fn importable(
+        &self,
+        _at: SrcRef,
+    ) -> Option<(*const u8, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
         None
     }
 
@@ -214,6 +217,9 @@ pub struct FlowReport {
     /// Inputs whose agent's copy did not hold the grain and was not waited
     /// for (read offset ≤ 1): from host memory
     pub inputs_unwaited: Vec<usize>,
+    /// Inputs that stopped asking for their agent's copy (read offset ≤ 1,
+    /// too few grains there in time): from host memory, not a fallback
+    pub inputs_dropped: Vec<usize>,
     /// Drawn twice: a slot of a GPU copy drawn from no longer held its grain
     /// once the GPU was done (those inputs then from host memory)
     pub redrawn: bool,
@@ -294,7 +300,12 @@ pub trait Compositor: Send {
     /// `cpu`, `gpu`
     fn name(&self) -> &'static str;
     /// Draw every drawing of `job`, the outputs through `sink`.
-    fn render(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Vec<OutputDrawn>;
+    fn render(
+        &mut self,
+        job: &FrameJob,
+        sources: &dyn Sources,
+        sink: &mut dyn OutputSink,
+    ) -> Vec<OutputDrawn>;
     /// The outputs were opened or closed (their indices moved).
     fn outputs_changed(&mut self);
     /// It could not draw (a GPU lost, out of memory): the engine draws on

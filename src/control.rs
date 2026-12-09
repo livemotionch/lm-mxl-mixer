@@ -8,15 +8,17 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::Config;
-use crate::mxlio::flowdef::Alpha;
-use crate::engine::scene::{self, KeyerConfig};
-use crate::engine::scenes::{Layout, SceneConfig, SceneFrame, SceneRuntime, MAX_LAYERS, MAX_LAYOUTS, MAX_SLOTS};
-use crate::compositor::config::parse_color;
 use crate::clips::{ClipInfo, ClipRef};
+use crate::compositor::config::parse_color;
+use crate::config::Config;
+use crate::engine::scene::{self, KeyerConfig};
+use crate::engine::scenes::{
+    Layout, SceneConfig, SceneFrame, SceneRuntime, MAX_LAYERS, MAX_LAYOUTS, MAX_SLOTS,
+};
 use crate::media::{PlayerConfig, StillInfo, StillRef};
-use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
+use crate::mxlio::flowdef::Alpha;
 use crate::topology::{Ids, MeShape, Topology, LIMITS, MAX_NUMBER};
+use crate::vision::me::{Me, MeFrame, TransitionSpec, VisionError};
 use crate::vision::transition::{Direction, StingerSpec, TransitionKind, WipeParams};
 
 /// What a source is.
@@ -96,7 +98,9 @@ impl CommandError {
 impl From<VisionError> for CommandError {
     fn from(e: VisionError) -> Self {
         match e {
-            VisionError::NoInput(_) | VisionError::NoKeyer(_) => CommandError::not_found(e.to_string()),
+            VisionError::NoInput(_) | VisionError::NoKeyer(_) => {
+                CommandError::not_found(e.to_string())
+            }
             _ => CommandError::conflict(e.to_string()),
         }
     }
@@ -144,8 +148,9 @@ impl TransitionSettings {
     /// The ME's spec; a stinger takes its clip's length and cut from `clips`
     /// (an empty slot: no length, AUTO cuts).
     fn spec(&self, clips: &[Option<ClipRef>]) -> Result<TransitionSpec, CommandError> {
-        let dip = parse_color(&self.dip_color)
-            .ok_or_else(|| CommandError::bad(format!("dip_color {:?}: expected #RRGGBB", self.dip_color)))?;
+        let dip = parse_color(&self.dip_color).ok_or_else(|| {
+            CommandError::bad(format!("dip_color {:?}: expected #RRGGBB", self.dip_color))
+        })?;
         if self.duration_ms > 60_000 {
             return Err(CommandError::bad("duration_ms: at most 60000"));
         }
@@ -170,7 +175,9 @@ impl TransitionSettings {
             return Ok(StingerSpec::default());
         };
         if n == 0 || n > MAX_NUMBER {
-            return Err(CommandError::not_found(format!("stinger.clip: no clip {n} (1–{MAX_NUMBER})")));
+            return Err(CommandError::not_found(format!(
+                "stinger.clip: no clip {n} (1–{MAX_NUMBER})"
+            )));
         }
         // A number without a clip (yet: the pool loads after the state): no
         // length until it is there.
@@ -389,7 +396,10 @@ impl Control {
 
     /// Still `n` of the media pool as a source id (`still-<n>`), its number.
     pub fn still_number(id: &str) -> Option<usize> {
-        id.strip_prefix("still-")?.parse().ok().filter(|n| (1..=MAX_NUMBER).contains(n))
+        id.strip_prefix("still-")?
+            .parse()
+            .ok()
+            .filter(|n| (1..=MAX_NUMBER).contains(n))
     }
 
     /// What the engine draws for a source id: a source's index, or for a
@@ -400,7 +410,11 @@ impl Control {
     /// there (nothing is drawn).
     pub fn resolve(&self, id: &str) -> Option<usize> {
         if let Some(n) = Self::still_number(id) {
-            return self.stills.get(n - 1)?.as_ref().map(|_| self.sources.len() + n - 1);
+            return self
+                .stills
+                .get(n - 1)?
+                .as_ref()
+                .map(|_| self.sources.len() + n - 1);
         }
         self.source_index(id)
     }
@@ -413,16 +427,26 @@ impl Control {
         }
         Some(match Self::still_number(id) {
             Some(_) => Ok(()),
-            None => Err(CommandError::bad(format!("{field}: still-<n>, n 1–{MAX_NUMBER}"))),
+            None => Err(CommandError::bad(format!(
+                "{field}: still-<n>, n 1–{MAX_NUMBER}"
+            ))),
         })
     }
 
     /// Keyer number `n` (a DSK when `dsk`) of ME `me` (1-based): its index
     /// in the ME's list.
     pub fn keyer_index(&self, me: usize, n: usize, dsk: bool) -> Result<usize, CommandError> {
-        let shape = me.checked_sub(1).and_then(|m| self.topology.mes.get(m)).ok_or_else(|| CommandError::not_found(format!("no ME {me}")))?;
+        let shape = me
+            .checked_sub(1)
+            .and_then(|m| self.topology.mes.get(m))
+            .ok_or_else(|| CommandError::not_found(format!("no ME {me}")))?;
         let ids = if dsk { &shape.dsks } else { &shape.keyers };
-        ids.position(n).ok_or_else(|| CommandError::not_found(format!("no {} {n} on ME {me}", if dsk { "DSK" } else { "key" })))
+        ids.position(n).ok_or_else(|| {
+            CommandError::not_found(format!(
+                "no {} {n} on ME {me}",
+                if dsk { "DSK" } else { "key" }
+            ))
+        })
     }
 
     /// The id of keyer `k` (0-based, a DSK when `dsk`) of ME `m` (0-based).
@@ -444,7 +468,11 @@ impl Control {
     /// away (delete it first). References to what goes (buses, keyer and
     /// scene layer and slot sources, a player's still, a stinger's clip) are cleared
     /// and reported.
-    pub fn set_topology(&mut self, new: Topology, force: bool) -> Result<Vec<String>, CommandError> {
+    pub fn set_topology(
+        &mut self,
+        new: Topology,
+        force: bool,
+    ) -> Result<Vec<String>, CommandError> {
         new.check().map_err(CommandError::bad)?;
         if new == self.topology {
             return Ok(Vec::new());
@@ -474,7 +502,11 @@ impl Control {
                 if let Some((from, to)) = me.transition_sources() {
                     for i in [from, to].into_iter().flatten() {
                         if !ids.contains(&self.sources[i].id) {
-                            on_air.push(format!("ME {} is in a transition with {}", m + 1, self.sources[i].id));
+                            on_air.push(format!(
+                                "ME {} is in a transition with {}",
+                                m + 1,
+                                self.sources[i].id
+                            ));
                         }
                     }
                 }
@@ -482,7 +514,10 @@ impl Control {
         }
         if !on_air.is_empty() && !force {
             on_air.dedup();
-            return Err(CommandError::conflict(format!("{} (force to take it away anyway)", on_air.join("; "))));
+            return Err(CommandError::conflict(format!(
+                "{} (force to take it away anyway)",
+                on_air.join("; ")
+            )));
         }
         let mut warnings = on_air;
         tracing::info!("topology: {}", self.topology.describe_change(&new));
@@ -498,7 +533,11 @@ impl Control {
         // Sources: by id, labels kept.
         let ids = t.source_ids();
         let old: Vec<String> = self.sources.iter().map(|s| s.id.clone()).collect();
-        let labels: BTreeMap<String, String> = self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect();
+        let labels: BTreeMap<String, String> = self
+            .sources
+            .iter()
+            .map(|s| (s.id.clone(), s.label.clone()))
+            .collect();
         self.sources = ids
             .iter()
             .map(|id| SourceDef {
@@ -518,13 +557,23 @@ impl Control {
         self.order.retain(|id| ids.contains(id));
         for (k, id) in ids.iter().enumerate() {
             if !self.order.contains(id) {
-                let at = ids[..k].iter().rev().find_map(|p| self.order.iter().position(|x| x == p)).map_or(0, |i| i + 1);
+                let at = ids[..k]
+                    .iter()
+                    .rev()
+                    .find_map(|p| self.order.iter().position(|x| x == p))
+                    .map_or(0, |i| i + 1);
                 self.order.insert(at, id.clone());
             }
         }
         let n = self.sources.len();
-        let map = |i: usize| -> Option<usize> { old.get(i).and_then(|id| ids.iter().position(|x| x == id)) };
-        let gone = |id: &Option<String>| id.as_deref().is_some_and(|s| s != "black" && !s.starts_with("still-") && !ids.iter().any(|x| x == s));
+        let map = |i: usize| -> Option<usize> {
+            old.get(i).and_then(|id| ids.iter().position(|x| x == id))
+        };
+        let gone = |id: &Option<String>| {
+            id.as_deref().is_some_and(|s| {
+                s != "black" && !s.starts_with("still-") && !ids.iter().any(|x| x == s)
+            })
+        };
 
         // MEs.
         self.mes.truncate(t.mes.len());
@@ -533,14 +582,31 @@ impl Control {
             let (p, v) = (me.program(), me.preview());
             me.remap_sources(n, &map);
             if p.is_some() && me.program().is_none() {
-                warnings.push(format!("ME {} programme: {} is gone (black)", m + 1, old[p.unwrap()]));
+                warnings.push(format!(
+                    "ME {} programme: {} is gone (black)",
+                    m + 1,
+                    old[p.unwrap()]
+                ));
             }
             if v.is_some() && me.preview().is_none() {
-                warnings.push(format!("ME {} preview: {} is gone (black)", m + 1, old[v.unwrap()]));
+                warnings.push(format!(
+                    "ME {} preview: {} is gone (black)",
+                    m + 1,
+                    old[v.unwrap()]
+                ));
             }
         }
         // A new ME's keyers are made below (from none).
-        let old_shapes: Vec<MeShape> = (0..t.mes.len()).map(|m| self.topology.mes.get(m).filter(|_| m < self.mes.len()).cloned().unwrap_or_default()).collect();
+        let old_shapes: Vec<MeShape> = (0..t.mes.len())
+            .map(|m| {
+                self.topology
+                    .mes
+                    .get(m)
+                    .filter(|_| m < self.mes.len())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
         while self.mes.len() < t.mes.len() {
             self.mes.push(Me::new(n, 0, 0, rate_n, rate_d));
             self.settings.push(MeSettings {
@@ -551,7 +617,9 @@ impl Control {
         }
         // Keyers and DSKs by number: each kept one keeps its settings and
         // state wherever it is in the list, a new one is made, any one goes.
-        let from = |was: &Ids, now: &Ids| -> Vec<Option<usize>> { now.iter().map(|n| was.position(n)).collect() };
+        let from = |was: &Ids, now: &Ids| -> Vec<Option<usize>> {
+            now.iter().map(|n| was.position(n)).collect()
+        };
         for (m, shape) in t.mes.iter().enumerate() {
             let was = &old_shapes[m];
             let me = &mut self.mes[m];
@@ -560,7 +628,15 @@ impl Control {
                 let map = from(&was.keyers, &shape.keyers);
                 me.remap_keyers(&map, 500);
                 let old = std::mem::take(&mut st.keyers);
-                st.keyers = shape.keyers.iter().zip(&map).map(|(n, o)| o.and_then(|i| old.get(i).cloned()).unwrap_or_else(|| Self::default_keyer(n))).collect();
+                st.keyers = shape
+                    .keyers
+                    .iter()
+                    .zip(&map)
+                    .map(|(n, o)| {
+                        o.and_then(|i| old.get(i).cloned())
+                            .unwrap_or_else(|| Self::default_keyer(n))
+                    })
+                    .collect();
                 for (k, c) in st.keyers.iter().enumerate() {
                     me.keyer_ms[k] = c.rate_ms;
                 }
@@ -578,16 +654,26 @@ impl Control {
                     .dsks
                     .iter()
                     .zip(&map)
-                    .map(|(n, o)| o.and_then(|i| old.get(i).cloned()).unwrap_or_else(|| Self::default_dsk(n)))
+                    .map(|(n, o)| {
+                        o.and_then(|i| old.get(i).cloned())
+                            .unwrap_or_else(|| Self::default_dsk(n))
+                    })
                     .collect();
                 for (k, c) in st.dsks.iter().enumerate() {
                     me.dsk_ms[k] = c.rate_ms;
                 }
             }
-            for (what, list, ids) in [("key", &mut st.keyers, &shape.keyers), ("DSK", &mut st.dsks, &shape.dsks)] {
+            for (what, list, ids) in [
+                ("key", &mut st.keyers, &shape.keyers),
+                ("DSK", &mut st.dsks, &shape.dsks),
+            ] {
                 for (c, n) in list.iter_mut().zip(ids.iter()) {
                     if gone(&c.source) {
-                        warnings.push(format!("ME {} {what} {n}: {} is gone", m + 1, c.source.take().unwrap_or_default()));
+                        warnings.push(format!(
+                            "ME {} {what} {n}: {} is gone",
+                            m + 1,
+                            c.source.take().unwrap_or_default()
+                        ));
                     }
                 }
             }
@@ -595,19 +681,37 @@ impl Control {
 
         // Media players and scenes by number.
         if self.topology.media_players != t.media_players {
-            let mut old: Vec<Option<PlayerConfig>> = std::mem::take(&mut self.players).into_iter().map(Some).collect();
+            let mut old: Vec<Option<PlayerConfig>> = std::mem::take(&mut self.players)
+                .into_iter()
+                .map(Some)
+                .collect();
             self.players = t
                 .media_players
                 .iter()
-                .map(|n| self.topology.media_players.position(n).and_then(|i| old.get_mut(i)?.take()).unwrap_or_default())
+                .map(|n| {
+                    self.topology
+                        .media_players
+                        .position(n)
+                        .and_then(|i| old.get_mut(i)?.take())
+                        .unwrap_or_default()
+                })
                 .collect();
         }
         if self.topology.scenes != t.scenes {
-            let (old, old_rt) = (std::mem::take(&mut self.scenes), std::mem::take(&mut self.scene_runtime));
-            let mut old: Vec<Option<(SceneConfig, SceneRuntime)>> = old.into_iter().zip(old_rt).map(Some).collect();
+            let (old, old_rt) = (
+                std::mem::take(&mut self.scenes),
+                std::mem::take(&mut self.scene_runtime),
+            );
+            let mut old: Vec<Option<(SceneConfig, SceneRuntime)>> =
+                old.into_iter().zip(old_rt).map(Some).collect();
             for n in t.scenes.iter() {
-                let kept = self.topology.scenes.position(n).and_then(|i| old.get_mut(i)?.take());
-                let (cfg, rt) = kept.unwrap_or_else(|| (SceneConfig::default(), SceneRuntime::default()));
+                let kept = self
+                    .topology
+                    .scenes
+                    .position(n)
+                    .and_then(|i| old.get_mut(i)?.take());
+                let (cfg, rt) =
+                    kept.unwrap_or_else(|| (SceneConfig::default(), SceneRuntime::default()));
                 self.scenes.push(cfg);
                 self.scene_runtime.push(rt);
             }
@@ -617,13 +721,21 @@ impl Control {
             let mut cleared = false;
             for l in cfg.layers.iter_mut() {
                 if gone(&l.source) {
-                    warnings.push(format!("Scene {n} layer {}: {} is gone", l.id, l.source.take().unwrap_or_default()));
+                    warnings.push(format!(
+                        "Scene {n} layer {}: {} is gone",
+                        l.id,
+                        l.source.take().unwrap_or_default()
+                    ));
                     cleared = true;
                 }
             }
             for (k, slot) in cfg.slots.iter_mut().enumerate() {
                 if gone(slot) {
-                    warnings.push(format!("Scene {n} slot {}: {} is gone", k + 1, slot.take().unwrap_or_default()));
+                    warnings.push(format!(
+                        "Scene {n} slot {}: {} is gone",
+                        k + 1,
+                        slot.take().unwrap_or_default()
+                    ));
                 }
             }
             if cleared {
@@ -633,7 +745,11 @@ impl Control {
         for l in self.layouts.iter_mut() {
             for x in l.layers.iter_mut() {
                 if gone(&x.source) {
-                    warnings.push(format!("Layout {}: {} is gone", l.name, x.source.take().unwrap_or_default()));
+                    warnings.push(format!(
+                        "Layout {}: {} is gone",
+                        l.name,
+                        x.source.take().unwrap_or_default()
+                    ));
                 }
             }
         }
@@ -646,7 +762,12 @@ impl Control {
         // Each source that stays keeps its tally until the next frame.
         self.tally = ids
             .iter()
-            .map(|id| old.iter().position(|o| o == id).and_then(|j| self.tally.get(j).copied()).unwrap_or_default())
+            .map(|id| {
+                old.iter()
+                    .position(|o| o == id)
+                    .and_then(|j| self.tally.get(j).copied())
+                    .unwrap_or_default()
+            })
             .collect();
         self.topology = t.clone();
         for m in 0..self.mes.len() {
@@ -769,7 +890,12 @@ impl Control {
         Ok(())
     }
 
-    pub fn set_ties(&mut self, me: usize, background: Option<bool>, ties: Option<Vec<bool>>) -> CmdResult {
+    pub fn set_ties(
+        &mut self,
+        me: usize,
+        background: Option<bool>,
+        ties: Option<Vec<bool>>,
+    ) -> CmdResult {
         let m = self.me_index(me)?;
         let n = self.mes[m].keyers();
         let ties = ties.unwrap_or_else(|| self.mes[m].ties.clone());
@@ -778,7 +904,9 @@ impl Control {
         }
         let background = background.unwrap_or(self.mes[m].next_background);
         if !background && !ties.iter().any(|&t| t) {
-            return Err(CommandError::bad("the next transition needs the background or a keyer"));
+            return Err(CommandError::bad(
+                "the next transition needs the background or a keyer",
+            ));
         }
         self.mes[m].ties = ties.clone();
         self.mes[m].next_background = background;
@@ -804,8 +932,13 @@ impl Control {
             return Err(CommandError::bad("dme.border.color: expected #RRGGBB"));
         }
         let c = &cfg.dme.crop;
-        if c.left + c.right >= 1.0 || c.top + c.bottom >= 1.0 || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0) {
-            return Err(CommandError::bad("dme.crop: fractions, left + right and top + bottom below 1"));
+        if c.left + c.right >= 1.0
+            || c.top + c.bottom >= 1.0
+            || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0)
+        {
+            return Err(CommandError::bad(
+                "dme.crop: fractions, left + right and top + bottom below 1",
+            ));
         }
         Ok(())
     }
@@ -814,7 +947,11 @@ impl Control {
     pub fn set_keyer(&mut self, me: usize, keyer: usize, dsk: bool, cfg: KeyerConfig) -> CmdResult {
         let m = self.me_index(me)?;
         self.check_keyer(m, &cfg, !dsk)?;
-        let list = if dsk { &mut self.settings[m].dsks } else { &mut self.settings[m].keyers };
+        let list = if dsk {
+            &mut self.settings[m].dsks
+        } else {
+            &mut self.settings[m].keyers
+        };
         let slot = list
             .get_mut(keyer)
             .ok_or_else(|| CommandError::not_found(format!("no keyer {}", keyer + 1)))?;
@@ -829,7 +966,14 @@ impl Control {
     }
 
     /// On, off or toggle a keyer, cut or faded (AUTO).
-    pub fn key_onair(&mut self, me: usize, keyer: usize, dsk: bool, on: Option<bool>, cut: bool) -> CmdResult {
+    pub fn key_onair(
+        &mut self,
+        me: usize,
+        keyer: usize,
+        dsk: bool,
+        on: Option<bool>,
+        cut: bool,
+    ) -> CmdResult {
         let m = self.me_index(me)?;
         if dsk {
             self.mes[m].set_dsk(keyer, on, cut)?;
@@ -854,23 +998,29 @@ impl Control {
         match self.sources[i].kind {
             SourceKind::Input(_) | SourceKind::MediaPlayer(_) => Ok(()),
             SourceKind::Scene(k) => match of {
-                Some(j) if k == j || self.scene_shows(k, j) => {
-                    Err(CommandError::bad(format!("{field}: {id} shows this scene (a scene can't show itself)")))
-                }
+                Some(j) if k == j || self.scene_shows(k, j) => Err(CommandError::bad(format!(
+                    "{field}: {id} shows this scene (a scene can't show itself)"
+                ))),
                 _ => Ok(()),
             },
-            _ => Err(CommandError::bad(format!("{field}: a layer shows inputs, stills, media players and scenes, not {id:?}"))),
+            _ => Err(CommandError::bad(format!(
+                "{field}: a layer shows inputs, stills, media players and scenes, not {id:?}"
+            ))),
         }
     }
 
     /// The scenes scene `j` shows straight (its layers' sources and slots).
     fn scene_children(&self, j: usize) -> Vec<usize> {
-        let Some(cfg) = self.scenes.get(j) else { return Vec::new() };
+        let Some(cfg) = self.scenes.get(j) else {
+            return Vec::new();
+        };
         cfg.source_ids()
-            .filter_map(|id| match self.source_index(id).map(|i| self.sources[i].kind) {
-                Some(SourceKind::Scene(k)) => Some(k),
-                _ => None,
-            })
+            .filter_map(
+                |id| match self.source_index(id).map(|i| self.sources[i].kind) {
+                    Some(SourceKind::Scene(k)) => Some(k),
+                    _ => None,
+                },
+            )
             .collect()
     }
 
@@ -913,14 +1063,23 @@ impl Control {
     }
 
     /// One layer's settings (`n` 1-based, for messages).
-    fn check_layer(&self, field: &str, l: &crate::engine::scenes::LayerConfig, of: Option<usize>) -> CmdResult {
+    fn check_layer(
+        &self,
+        field: &str,
+        l: &crate::engine::scenes::LayerConfig,
+        of: Option<usize>,
+    ) -> CmdResult {
         match l.slot {
-            Some(s) if s == 0 || s as usize > MAX_SLOTS => return Err(CommandError::bad(format!("{field}.slot: 1–{MAX_SLOTS}"))),
+            Some(s) if s == 0 || s as usize > MAX_SLOTS => {
+                return Err(CommandError::bad(format!("{field}.slot: 1–{MAX_SLOTS}")))
+            }
             Some(_) => {}
             None => self.layer_source(&format!("{field}.source"), l.source.as_deref(), of)?,
         }
         if l.name.chars().count() > 40 {
-            return Err(CommandError::bad(format!("{field}.name: at most 40 characters")));
+            return Err(CommandError::bad(format!(
+                "{field}.name: at most 40 characters"
+            )));
         }
         if !(0.0..=1.0).contains(&l.opacity) {
             return Err(CommandError::bad(format!("{field}.opacity: 0–1")));
@@ -954,14 +1113,22 @@ impl Control {
 
     /// An id for a new layout: `layout-<n>`, the next free.
     pub fn new_layout_id(&self) -> String {
-        (1..).map(|n| format!("layout-{n}")).find(|id| self.layout(id).is_err()).unwrap_or_default()
+        (1..)
+            .map(|n| format!("layout-{n}"))
+            .find(|id| self.layout(id).is_err())
+            .unwrap_or_default()
     }
 
     /// Add a layout, or replace the one with its id. A scene in it stays
     /// as it is (it may no longer match).
     pub fn set_layout(&mut self, mut l: Layout) -> CmdResult {
         let id = l.id.trim().to_string();
-        if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Err(CommandError::bad("id: 1–64 letters, digits, - and _"));
         }
         l.id = id;
@@ -972,7 +1139,10 @@ impl Control {
         if l.name.chars().count() > 40 {
             return Err(CommandError::bad("name: at most 40 characters"));
         }
-        if l.background.as_deref().is_some_and(|b| parse_color(b).is_none()) {
+        if l.background
+            .as_deref()
+            .is_some_and(|b| parse_color(b).is_none())
+        {
             return Err(CommandError::bad("background: expected #RRGGBB"));
         }
         if l.layers.len() > MAX_LAYERS {
@@ -987,7 +1157,11 @@ impl Control {
         }
         match self.layouts.iter().position(|x| x.id == l.id) {
             Some(i) => self.layouts[i] = l,
-            None if self.layouts.len() >= MAX_LAYOUTS => return Err(CommandError::conflict(format!("at most {MAX_LAYOUTS} layouts"))),
+            None if self.layouts.len() >= MAX_LAYOUTS => {
+                return Err(CommandError::conflict(format!(
+                    "at most {MAX_LAYOUTS} layouts"
+                )))
+            }
             None => self.layouts.push(l),
         }
         self.changed();
@@ -998,8 +1172,14 @@ impl Control {
     /// replaced; `name` none keeps the name, or the id for a new one); the
     /// scene is in it then.
     pub fn save_layout(&mut self, j: usize, id: &str, name: Option<&str>) -> CmdResult {
-        let cfg = self.scenes.get(j).ok_or_else(|| CommandError::not_found(format!("no scene {}", j + 1)))?;
-        let name = name.map(str::to_string).or_else(|| self.layout(id).ok().map(|l| l.name.clone())).unwrap_or_default();
+        let cfg = self
+            .scenes
+            .get(j)
+            .ok_or_else(|| CommandError::not_found(format!("no scene {}", j + 1)))?;
+        let name = name
+            .map(str::to_string)
+            .or_else(|| self.layout(id).ok().map(|l| l.name.clone()))
+            .unwrap_or_default();
         let l = Layout::of(id, &name, cfg);
         self.set_layout(l)?;
         self.scenes[j].layout = Some(id.trim().to_string());
@@ -1026,7 +1206,10 @@ impl Control {
     /// slots stay.
     pub fn load_layout(&mut self, j: usize, id: &str, animate: bool) -> CmdResult {
         let l = self.layout(id)?.clone();
-        let cfg = self.scenes.get(j).ok_or_else(|| CommandError::not_found(format!("no scene {}", j + 1)))?;
+        let cfg = self
+            .scenes
+            .get(j)
+            .ok_or_else(|| CommandError::not_found(format!("no scene {}", j + 1)))?;
         let new = l.apply(cfg);
         self.set_scene(j, new, animate)
     }
@@ -1037,7 +1220,11 @@ impl Control {
         if n == 0 || n > MAX_SLOTS {
             return Err(CommandError::bad(format!("slot: 1–{MAX_SLOTS}")));
         }
-        let mut cfg = self.scenes.get(j).cloned().ok_or_else(|| CommandError::not_found(format!("no scene {}", j + 1)))?;
+        let mut cfg = self
+            .scenes
+            .get(j)
+            .cloned()
+            .ok_or_else(|| CommandError::not_found(format!("no scene {}", j + 1)))?;
         if cfg.slots.len() < n {
             cfg.slots.resize(n, None);
         }
@@ -1047,8 +1234,13 @@ impl Control {
 
     /// Whether scene `j` was changed since its layout was loaded or saved.
     pub fn layout_changed(&self, j: usize) -> bool {
-        let Some(cfg) = self.scenes.get(j) else { return false };
-        cfg.layout.as_deref().and_then(|id| self.layout(id).ok()).is_some_and(|l| !l.matches(cfg))
+        let Some(cfg) = self.scenes.get(j) else {
+            return false;
+        };
+        cfg.layout
+            .as_deref()
+            .and_then(|id| self.layout(id).ok())
+            .is_some_and(|l| !l.matches(cfg))
     }
 
     /// A scene by id (`scene-<n>`) or number: its index.
@@ -1060,7 +1252,10 @@ impl Control {
 
     /// The id of scene `j` (0-based).
     pub fn scene_id(&self, j: usize) -> String {
-        format!("scene-{}", self.topology.scenes.0.get(j).copied().unwrap_or(j + 1))
+        format!(
+            "scene-{}",
+            self.topology.scenes.0.get(j).copied().unwrap_or(j + 1)
+        )
     }
 
     /// Replace a scene's settings (index 0-based). Layers turned on or off
@@ -1112,18 +1307,28 @@ impl Control {
         if (1..=MAX_NUMBER).contains(&n) {
             Ok(n - 1)
         } else {
-            Err(CommandError::not_found(format!("no still {n} (1–{MAX_NUMBER})")))
+            Err(CommandError::not_found(format!(
+                "no still {n} (1–{MAX_NUMBER})"
+            )))
         }
     }
 
     /// The number a new still gets: the lowest without one.
     pub fn free_still(&self) -> usize {
-        self.stills.iter().position(Option::is_none).unwrap_or(self.stills.len()) + 1
+        self.stills
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.stills.len())
+            + 1
     }
 
     /// The number a new clip gets: the lowest without one.
     pub fn free_clip(&self) -> usize {
-        self.clips.iter().position(Option::is_none).unwrap_or(self.clips.len()) + 1
+        self.clips
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.clips.len())
+            + 1
     }
 
     /// Set what a media player shows (a still's number, or none; a number
@@ -1131,7 +1336,10 @@ impl Control {
     /// the saved state).
     pub fn set_player(&mut self, j: usize, cfg: PlayerConfig) -> CmdResult {
         if j >= self.players.len() {
-            return Err(CommandError::not_found(format!("no media player {}", j + 1)));
+            return Err(CommandError::not_found(format!(
+                "no media player {}",
+                j + 1
+            )));
         }
         if let Some(n) = cfg.still {
             self.still_index(n)?;
@@ -1195,7 +1403,9 @@ impl Control {
         if (1..=MAX_NUMBER).contains(&n) {
             Ok(n - 1)
         } else {
-            Err(CommandError::not_found(format!("no clip {n} (1–{MAX_NUMBER})")))
+            Err(CommandError::not_found(format!(
+                "no clip {n} (1–{MAX_NUMBER})"
+            )))
         }
     }
 
@@ -1234,7 +1444,13 @@ impl Control {
     }
 
     /// Change a clip's name, cut frame or mix (0-based slot): its new info.
-    pub fn edit_clip(&mut self, slot: usize, name: Option<&str>, cut_frame: Option<u32>, mix_frames: Option<u32>) -> Result<ClipInfo, CommandError> {
+    pub fn edit_clip(
+        &mut self,
+        slot: usize,
+        name: Option<&str>,
+        cut_frame: Option<u32>,
+        mix_frames: Option<u32>,
+    ) -> Result<ClipInfo, CommandError> {
         let clip = self
             .clips
             .get(slot)
@@ -1251,7 +1467,10 @@ impl Control {
         }
         if let Some(c) = cut_frame {
             if c >= info.frames {
-                return Err(CommandError::bad(format!("cut_frame: 0–{}", info.frames - 1)));
+                return Err(CommandError::bad(format!(
+                    "cut_frame: 0–{}",
+                    info.frames - 1
+                )));
             }
             info.cut_frame = c;
         }
@@ -1259,7 +1478,10 @@ impl Control {
             info.mix_frames = m;
         }
         if info.mix_frames > info.frames - info.cut_frame {
-            return Err(CommandError::bad(format!("mix_frames: at most {} (to the clip's end)", info.frames - info.cut_frame)));
+            return Err(CommandError::bad(format!(
+                "mix_frames: at most {} (to the clip's end)",
+                info.frames - info.cut_frame
+            )));
         }
         self.clips[slot] = Some(std::sync::Arc::new(crate::clips::Clip {
             info: info.clone(),
@@ -1310,7 +1532,11 @@ impl Control {
             return Err(CommandError::bad("label: at most 64 characters"));
         }
         // Empty: its own name again (In 3, MP 1, ...).
-        self.sources[i].label = if label.is_empty() { Self::default_label(source, &self.topology) } else { label.to_string() };
+        self.sources[i].label = if label.is_empty() {
+            Self::default_label(source, &self.topology)
+        } else {
+            label.to_string()
+        };
         self.changed();
         Ok(())
     }
@@ -1322,7 +1548,9 @@ impl Control {
             .source_index(source)
             .ok_or_else(|| CommandError::not_found(format!("no source {source:?}")))?;
         if !matches!(self.sources[i].kind, SourceKind::Input(_)) {
-            return Err(CommandError::bad(format!("alpha: {source} is not an input")));
+            return Err(CommandError::bad(format!(
+                "alpha: {source} is not an input"
+            )));
         }
         if alpha == AlphaSetting::Auto {
             self.alpha.remove(source);
@@ -1367,7 +1595,13 @@ impl Control {
     /// (its keyers and DSKs too) and a scene (its visible layers) show, all
     /// the way down. A still (past the sources) has no tally. `me` is an ME
     /// already counted (ME 1 for its own programme).
-    fn shown(&self, outs: &[MeOut], scenes: &[SceneFrame], mut s: Vec<usize>, me: Option<usize>) -> Vec<usize> {
+    fn shown(
+        &self,
+        outs: &[MeOut],
+        scenes: &[SceneFrame],
+        mut s: Vec<usize>,
+        me: Option<usize>,
+    ) -> Vec<usize> {
         let mut seen = vec![false; outs.len()];
         if let Some(m) = me.and_then(|m| seen.get_mut(m)) {
             *m = true;
@@ -1376,7 +1610,9 @@ impl Control {
         while k < s.len() {
             let i = s[k];
             k += 1;
-            let Some(src) = self.sources.get(i) else { continue };
+            let Some(src) = self.sources.get(i) else {
+                continue;
+            };
             match src.kind {
                 SourceKind::Me(j) => {
                     if let (Some(false), Some(o)) = (seen.get(j).copied(), outs.get(j)) {
@@ -1411,7 +1647,9 @@ impl Control {
             let was = self.scene_runtime[j].busy();
             let busy = self.scene_runtime[j].advance(cfg, time);
             moved |= was != busy;
-            scenes.push(SceneFrame::of(cfg, &self.scene_runtime[j], |s| self.resolve(s)));
+            scenes.push(SceneFrame::of(cfg, &self.scene_runtime[j], |s| {
+                self.resolve(s)
+            }));
         }
         if moved {
             self.changed();
@@ -1468,7 +1706,10 @@ impl Control {
         let players = self
             .players
             .iter()
-            .map(|p| p.still.and_then(|n| self.stills.get(n.checked_sub(1)?).cloned().flatten()))
+            .map(|p| {
+                p.still
+                    .and_then(|n| self.stills.get(n.checked_sub(1)?).cloned().flatten())
+            })
             .collect();
         FrameAll {
             topology_rev: self.topology_rev,
@@ -1526,7 +1767,11 @@ impl Control {
     pub fn saved(&self) -> Saved {
         Saved {
             topology: Some(self.topology.clone()),
-            labels: self.sources.iter().map(|s| (s.id.clone(), s.label.clone())).collect(),
+            labels: self
+                .sources
+                .iter()
+                .map(|s| (s.id.clone(), s.label.clone()))
+                .collect(),
             order: self.order.clone(),
             mes: self.settings.clone(),
             layouts: Some(self.layouts.clone()),
@@ -1534,7 +1779,12 @@ impl Control {
             scenes: self.scenes.clone(),
             tally_targets: self.tally_targets.clone(),
             // Only inputs there are.
-            alpha: self.alpha.iter().filter(|(id, _)| self.source_index(id).is_some()).map(|(k, v)| (k.clone(), *v)).collect(),
+            alpha: self
+                .alpha
+                .iter()
+                .filter(|(id, _)| self.source_index(id).is_some())
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
         }
     }
 
@@ -1581,7 +1831,14 @@ impl Control {
             }
             let mut ties = s.ties.clone();
             ties.resize(self.mes[m].keyers(), false);
-            warn("ties", self.set_ties(me, Some(s.background || !ties.iter().any(|&t| t)), Some(ties)));
+            warn(
+                "ties",
+                self.set_ties(
+                    me,
+                    Some(s.background || !ties.iter().any(|&t| t)),
+                    Some(ties),
+                ),
+            );
             self.mes[m].ftb_ms = s.ftb_ms.max(1);
             self.settings[m].ftb_ms = self.mes[m].ftb_ms;
             warn("program", self.program(me, s.program.as_deref()));
@@ -1600,7 +1857,12 @@ impl Control {
                 warnings.push(format!("scene {}: {}", j + 1, e.message));
             }
         }
-        for (j, cfg) in saved.media_players.iter().enumerate().take(self.players.len()) {
+        for (j, cfg) in saved
+            .media_players
+            .iter()
+            .enumerate()
+            .take(self.players.len())
+        {
             if let Err(e) = self.set_player(j, cfg.clone()) {
                 warnings.push(format!("media player {}: {}", j + 1, e.message));
             }
@@ -1612,7 +1874,10 @@ impl Control {
 
     /// The whole state for the UI and `GET /api/v1/state`.
     pub fn snapshot(&self) -> Value {
-        let name = |i: Option<usize>| i.map(|i| self.sources[i].id.clone()).unwrap_or_else(|| "black".into());
+        let name = |i: Option<usize>| {
+            i.map(|i| self.sources[i].id.clone())
+                .unwrap_or_else(|| "black".into())
+        };
         let mes: Vec<Value> = self
             .mes
             .iter()
@@ -1691,18 +1956,32 @@ impl Control {
 }
 
 /// A layer's border, crop and place (`n`: the field, for messages).
-fn check_box(n: &str, border: &crate::engine::scene::Border, c: &crate::engine::scene::Crop, [x, y, w, h]: [f64; 4]) -> CmdResult {
+fn check_box(
+    n: &str,
+    border: &crate::engine::scene::Border,
+    c: &crate::engine::scene::Crop,
+    [x, y, w, h]: [f64; 4],
+) -> CmdResult {
     if parse_color(&border.color).is_none() {
-        return Err(CommandError::bad(format!("{n}.border.color: expected #RRGGBB")));
+        return Err(CommandError::bad(format!(
+            "{n}.border.color: expected #RRGGBB"
+        )));
     }
     if border.width > 64 {
         return Err(CommandError::bad(format!("{n}.border.width: at most 64")));
     }
-    if c.left + c.right >= 1.0 || c.top + c.bottom >= 1.0 || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0) {
-        return Err(CommandError::bad(format!("{n}.crop: fractions, left + right and top + bottom below 1")));
+    if c.left + c.right >= 1.0
+        || c.top + c.bottom >= 1.0
+        || [c.left, c.right, c.top, c.bottom].iter().any(|v| *v < 0.0)
+    {
+        return Err(CommandError::bad(format!(
+            "{n}.crop: fractions, left + right and top + bottom below 1"
+        )));
     }
     if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 || w > 2.0 || h > 2.0 {
-        return Err(CommandError::bad(format!("{n}: x, y, w, h are canvas fractions, w and h 0–2")));
+        return Err(CommandError::bad(format!(
+            "{n}: x, y, w, h are canvas fractions, w and h 0–2"
+        )));
     }
     Ok(())
 }
@@ -1717,14 +1996,24 @@ pub fn load_saved(path: &Path) -> Option<(Saved, Vec<(String, String)>)> {
         let moved = crate::migrate::key_inputs(&mut v);
         let scenes = crate::migrate::super_sources(&mut v);
         if !scenes.is_empty() {
-            tracing::info!("SuperSources are scenes now: {}", scenes.iter().map(|(a, b)| format!("{a} → {b}")).collect::<Vec<_>>().join(", "));
+            tracing::info!(
+                "SuperSources are scenes now: {}",
+                scenes
+                    .iter()
+                    .map(|(a, b)| format!("{a} → {b}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         serde_json::from_value::<Saved>(v).map(|s| (s, moved))
     });
     match parsed {
         Ok(s) => Some(s),
         Err(e) => {
-            tracing::error!("{} is not valid ({e}); starting with defaults", path.display());
+            tracing::error!(
+                "{} is not valid ({e}); starting with defaults",
+                path.display()
+            );
             let _ = std::fs::rename(path, path.with_extension("json.bad"));
             None
         }
@@ -1770,14 +2059,20 @@ mod tests {
         c.program(2, Some("in-4")).unwrap();
         let mut t = c.topology().clone();
         t.inputs = Ids::upto(6);
-        t.mes.push(MeShape { keyers: Ids::upto(1), dsks: Ids::upto(0) });
+        t.mes.push(MeShape {
+            keyers: Ids::upto(1),
+            dsks: Ids::upto(0),
+        });
         t.media_players = Ids::upto(2);
         let rev = c.topology_rev;
         assert_eq!(c.set_topology(t, false).unwrap(), Vec::<String>::new());
         assert!(c.topology_rev > rev);
         assert_eq!(
             ids(&c),
-            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "me-2", "me-3", "mp-1", "mp-2", "scene-1"]
+            [
+                "in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "me-2", "me-3", "mp-1", "mp-2",
+                "scene-1"
+            ]
         );
         // Buses follow their sources' new places.
         assert_eq!(c.settings[0].program.as_deref(), Some("mp-1"));
@@ -1790,9 +2085,18 @@ mod tests {
         c.cut(3).unwrap();
         c.program(1, Some("me-3")).unwrap();
         c.frame(0);
-        let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
+        let on: Vec<&str> = c
+            .sources
+            .iter()
+            .zip(&c.tally)
+            .filter(|(_, t)| t.program)
+            .map(|(s, _)| s.id.as_str())
+            .collect();
         assert_eq!(on, ["in-6", "me-3"]);
-        assert_eq!(c.snapshot()["topology"]["inputs"], json!([1, 2, 3, 4, 5, 6]));
+        assert_eq!(
+            c.snapshot()["topology"]["inputs"],
+            json!([1, 2, 3, 4, 5, 6])
+        );
     }
 
     #[test]
@@ -1853,10 +2157,28 @@ mod tests {
         c.set_topology(t, false).unwrap();
         assert_eq!(c.players[0].still, None);
         assert_eq!(c.settings[0].keyers.len(), 3);
-        assert_eq!(c.settings[0].dsks[1].source, None, "a new DSK has no source");
-        assert_eq!(c.settings[0].dsks[1].mode, scene::KeyMode::Auto, "its key: the source's alpha, else its luma");
+        assert_eq!(
+            c.settings[0].dsks[1].source, None,
+            "a new DSK has no source"
+        );
+        assert_eq!(
+            c.settings[0].dsks[1].mode,
+            scene::KeyMode::Auto,
+            "its key: the source's alpha, else its luma"
+        );
         assert_eq!(c.set_keyer(1, 2, false, Control::default_keyer(3)), Ok(()));
-        assert_eq!(c.set_topology(Topology { inputs: Ids::upto(0), ..c.topology().clone() }, false).unwrap_err().status, 400);
+        assert_eq!(
+            c.set_topology(
+                Topology {
+                    inputs: Ids::upto(0),
+                    ..c.topology().clone()
+                },
+                false
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
     }
 
     #[test]
@@ -1882,18 +2204,41 @@ mod tests {
         assert_eq!(c.alpha_of("in-2"), AlphaSetting::Auto);
         c.set_alpha("in-2", AlphaSetting::Premultiplied).unwrap();
         c.set_alpha("in-3", AlphaSetting::Straight).unwrap();
-        assert_eq!(c.set_alpha("me-2", AlphaSetting::Straight).unwrap_err().status, 400);
-        assert_eq!(c.set_alpha("in-99", AlphaSetting::Straight).unwrap_err().status, 404);
+        assert_eq!(
+            c.set_alpha("me-2", AlphaSetting::Straight)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            c.set_alpha("in-99", AlphaSetting::Straight)
+                .unwrap_err()
+                .status,
+            404
+        );
         // In the state (inputs only), for the engine (by input), saved.
         let snap = c.snapshot();
-        let src = |id: &str| snap["sources"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap().clone();
+        let src = |id: &str| {
+            snap["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .unwrap()
+                .clone()
+        };
         assert_eq!(src("in-1")["alpha"], "auto");
         assert_eq!(src("in-2")["alpha"], "premultiplied");
         assert!(src("me-2").get("alpha").is_none());
         let all = c.frame_all(0);
         assert_eq!(
             all.input_alpha,
-            vec![AlphaSetting::Auto, AlphaSetting::Premultiplied, AlphaSetting::Straight, AlphaSetting::Auto]
+            vec![
+                AlphaSetting::Auto,
+                AlphaSetting::Premultiplied,
+                AlphaSetting::Straight,
+                AlphaSetting::Auto
+            ]
         );
         let saved = c.saved();
         assert_eq!(saved.alpha.len(), 2);
@@ -1907,17 +2252,29 @@ mod tests {
         assert!(old.alpha.is_empty());
         // What is drawn.
         use crate::mxlio::flowdef::Alpha;
-        assert_eq!(AlphaSetting::Auto.resolve(Some(Alpha::Premultiplied)), Alpha::Premultiplied);
+        assert_eq!(
+            AlphaSetting::Auto.resolve(Some(Alpha::Premultiplied)),
+            Alpha::Premultiplied
+        );
         assert_eq!(AlphaSetting::Auto.resolve(None), Alpha::Straight);
-        assert_eq!(AlphaSetting::Straight.resolve(Some(Alpha::Premultiplied)), Alpha::Straight);
-        assert_eq!(AlphaSetting::Premultiplied.resolve(Some(Alpha::Straight)), Alpha::Premultiplied);
+        assert_eq!(
+            AlphaSetting::Straight.resolve(Some(Alpha::Premultiplied)),
+            Alpha::Straight
+        );
+        assert_eq!(
+            AlphaSetting::Premultiplied.resolve(Some(Alpha::Straight)),
+            Alpha::Premultiplied
+        );
     }
 
     #[test]
     fn sources_and_buses() {
         let mut c = Control::new(&config());
         let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["in-1", "in-2", "in-3", "in-4", "me-2", "mp-1", "scene-1"]);
+        assert_eq!(
+            ids,
+            vec!["in-1", "in-2", "in-3", "in-4", "me-2", "mp-1", "scene-1"]
+        );
         c.preview(1, Some("in-3")).unwrap();
         c.cut(1).unwrap();
         assert_eq!(c.settings[0].program.as_deref(), Some("in-3"));
@@ -1933,12 +2290,31 @@ mod tests {
     #[test]
     fn order_of_the_buttons_is_kept_and_followed() {
         let mut c = Control::new(&config());
-        let ids = |c: &Control| c.snapshot()["sources"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(ids(&c), vec!["in-1", "in-2", "in-3", "in-4", "me-2", "mp-1", "scene-1"]);
+        let ids = |c: &Control| {
+            c.snapshot()["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&c),
+            vec!["in-1", "in-2", "in-3", "in-4", "me-2", "mp-1", "scene-1"]
+        );
         // Given ids first, the rest after in their order; a gone id left out; twice refused.
-        c.set_order(&["mp-1".into(), "in-3".into(), "nope".into()]).unwrap();
-        assert_eq!(ids(&c), vec!["mp-1", "in-3", "in-1", "in-2", "in-4", "me-2", "scene-1"]);
-        assert_eq!(c.set_order(&["in-1".into(), "in-1".into()]).unwrap_err().status, 400);
+        c.set_order(&["mp-1".into(), "in-3".into(), "nope".into()])
+            .unwrap();
+        assert_eq!(
+            ids(&c),
+            vec!["mp-1", "in-3", "in-1", "in-2", "in-4", "me-2", "scene-1"]
+        );
+        assert_eq!(
+            c.set_order(&["in-1".into(), "in-1".into()])
+                .unwrap_err()
+                .status,
+            400
+        );
         // The engine's order does not move.
         assert_eq!(c.sources[0].id, "in-1");
         // A new input after the last input, a new player after the player; a removed one goes.
@@ -1946,10 +2322,16 @@ mod tests {
         t.inputs = Ids::upto(5);
         t.media_players = Ids::upto(2);
         c.set_topology(t.clone(), true).unwrap();
-        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-3", "in-1", "in-2", "in-4", "in-5", "me-2", "scene-1"]);
+        assert_eq!(
+            ids(&c),
+            vec!["mp-1", "mp-2", "in-3", "in-1", "in-2", "in-4", "in-5", "me-2", "scene-1"]
+        );
         t.inputs = Ids::upto(2);
         c.set_topology(t, true).unwrap();
-        assert_eq!(ids(&c), vec!["mp-1", "mp-2", "in-1", "in-2", "me-2", "scene-1"]);
+        assert_eq!(
+            ids(&c),
+            vec!["mp-1", "mp-2", "in-1", "in-2", "me-2", "scene-1"]
+        );
         // Saved and applied.
         let saved = c.saved();
         let mut d = Control::new(&config());
@@ -1977,7 +2359,18 @@ mod tests {
         c.preview(1, Some("in-2")).unwrap();
         c.frame(0);
         let t: Vec<(bool, bool)> = c.tally.iter().map(|t| (t.program, t.preview)).collect();
-        assert_eq!(t, vec![(false, false), (false, true), (false, false), (true, false), (true, false), (false, false), (false, false)]);
+        assert_eq!(
+            t,
+            vec![
+                (false, false),
+                (false, true),
+                (false, false),
+                (true, false),
+                (true, false),
+                (false, false),
+                (false, false)
+            ]
+        );
     }
 
     #[test]
@@ -1987,7 +2380,12 @@ mod tests {
         c.set_slot(j, 1, Some("in-3".into())).unwrap();
         c.set_slot(j, 2, Some("in-4".into())).unwrap();
         let lit = |c: &Control, program: bool| -> Vec<String> {
-            c.sources.iter().zip(&c.tally).filter(|(_, t)| if program { t.program } else { t.preview }).map(|(s, _)| s.id.clone()).collect()
+            c.sources
+                .iter()
+                .zip(&c.tally)
+                .filter(|(_, t)| if program { t.program } else { t.preview })
+                .map(|(s, _)| s.id.clone())
+                .collect()
         };
         // On preview: the scene and both its inputs green.
         c.program(1, Some("in-1")).unwrap();
@@ -2048,7 +2446,9 @@ mod tests {
         assert!(d.apply(&saved).is_empty());
         assert_eq!(d.saved(), saved);
         assert_eq!(d.sources[0].label, "Cam 1");
-        assert!(c.set_ties(1, Some(false), Some(vec![false, false])).is_err());
+        assert!(c
+            .set_ties(1, Some(false), Some(vec![false, false]))
+            .is_err());
         let bad = TransitionSettings {
             dip_color: "red".into(),
             ..Default::default()
@@ -2069,7 +2469,10 @@ mod tests {
         c.set_slot(0, 4, Some("in-4".into())).unwrap();
         assert_eq!(c.scenes[0].slots.len(), 4, "the slots grow");
         assert_eq!(c.set_slot(0, 0, None).unwrap_err().status, 400);
-        assert_eq!(c.set_slot(0, 2, Some("me-2".into())).unwrap_err().status, 400);
+        assert_eq!(
+            c.set_slot(0, 2, Some("me-2".into())).unwrap_err().status,
+            400
+        );
         // A source in a slot is no layout change.
         assert_eq!(c.snapshot()["scenes"][0]["layout_changed"], json!(false));
         // Loading a layout keeps the slots; slot 1's layer moves (same id).
@@ -2081,7 +2484,10 @@ mod tests {
         assert_eq!(sc.layers[0].id, id1);
         assert_eq!(sc.source_of(&sc.layers[0]), Some("in-2"));
         assert_eq!(sc.source_of(&sc.layers[3]), Some("in-4"));
-        assert!(c.frame_all(0).scenes[0].layers.iter().any(|l| l.source == c.source_index("in-4")));
+        assert!(c.frame_all(0).scenes[0]
+            .layers
+            .iter()
+            .any(|l| l.source == c.source_index("in-4")));
         // A layer moved: changed.
         let mut cfg = c.scenes[0].clone();
         cfg.layers[1].x = 0.6;
@@ -2105,7 +2511,10 @@ mod tests {
         // A layout with a fixed source: checked like a scene's.
         let mut l = c.layout("full").unwrap().clone();
         l.id = "frame".into();
-        l.layers.push(LayerConfig { source: Some("mp-1".into()), ..Default::default() });
+        l.layers.push(LayerConfig {
+            source: Some("mp-1".into()),
+            ..Default::default()
+        });
         c.set_layout(l.clone()).unwrap();
         l.layers[1].source = Some("me-2".into());
         assert_eq!(c.set_layout(l).unwrap_err().status, 400);
@@ -2116,7 +2525,15 @@ mod tests {
         let mut bad = c.layout("quad").unwrap().clone();
         bad.layers[0].slot = Some(99);
         assert_eq!(c.set_layout(bad).unwrap_err().status, 400);
-        assert_eq!(c.set_layout(Layout { id: "a b".into(), ..Default::default() }).unwrap_err().status, 400);
+        assert_eq!(
+            c.set_layout(Layout {
+                id: "a b".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .status,
+            400
+        );
         assert_eq!(c.load_layout(0, "nope", true).unwrap_err().status, 404);
         // Saved and restored; a removed layout leaves its scenes in none.
         let saved = c.saved();
@@ -2142,16 +2559,67 @@ mod tests {
         let mut t = c.topology().clone();
         t.scenes = Ids(vec![1, 2, 3]);
         c.set_topology(t, false).unwrap();
-        let l = |src: &str| LayerConfig { source: Some(src.into()), rate_ms: 0, ..Default::default() };
+        let l = |src: &str| LayerConfig {
+            source: Some(src.into()),
+            rate_ms: 0,
+            ..Default::default()
+        };
         // Scene 2 shows scene 1 (and in-3); scene 3 shows scene 2 in a slot.
         c.set_slot(0, 1, Some("in-2".into())).unwrap();
-        c.set_scene(1, SceneConfig { layers: vec![l("scene-1"), l("in-3")], ..Default::default() }, false).unwrap();
+        c.set_scene(
+            1,
+            SceneConfig {
+                layers: vec![l("scene-1"), l("in-3")],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
         c.set_slot(2, 1, Some("scene-2".into())).unwrap();
-        c.set_scene(2, SceneConfig { slots: c.scenes[2].slots.clone(), layers: vec![LayerConfig { slot: Some(1), ..Default::default() }], ..Default::default() }, false).unwrap();
+        c.set_scene(
+            2,
+            SceneConfig {
+                slots: c.scenes[2].slots.clone(),
+                layers: vec![LayerConfig {
+                    slot: Some(1),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
         // Not itself, nor one that shows it (at any depth).
-        assert_eq!(c.set_scene(0, SceneConfig { layers: vec![l("scene-1")], ..Default::default() }, false).unwrap_err().status, 400);
-        assert_eq!(c.set_scene(0, SceneConfig { layers: vec![l("scene-3")], ..Default::default() }, false).unwrap_err().status, 400);
-        assert_eq!(c.set_slot(0, 2, Some("scene-2".into())).unwrap_err().status, 400);
+        assert_eq!(
+            c.set_scene(
+                0,
+                SceneConfig {
+                    layers: vec![l("scene-1")],
+                    ..Default::default()
+                },
+                false
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            c.set_scene(
+                0,
+                SceneConfig {
+                    layers: vec![l("scene-3")],
+                    ..Default::default()
+                },
+                false
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            c.set_slot(0, 2, Some("scene-2".into())).unwrap_err().status,
+            400
+        );
         // Drawn after what it shows.
         let order = c.frame_all(0).scene_order;
         let at = |j: usize| order.iter().position(|&x| x == j).unwrap();
@@ -2159,7 +2627,13 @@ mod tests {
         // On air through all of them.
         c.program(1, Some("scene-3")).unwrap();
         c.frame(0);
-        let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
+        let on: Vec<&str> = c
+            .sources
+            .iter()
+            .zip(&c.tally)
+            .filter(|(_, t)| t.program)
+            .map(|(s, _)| s.id.as_str())
+            .collect();
         assert_eq!(on, vec!["in-2", "in-3", "scene-1", "scene-2", "scene-3"]);
     }
 
@@ -2176,16 +2650,37 @@ mod tests {
         assert_eq!(c.scene_index("scene-2").unwrap_err().status, 404);
         let ids: Vec<&str> = c.sources.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(&ids[ids.len() - 2..], ["scene-1", "scene-4"]);
-        assert_eq!(c.sources.iter().find(|s| s.id == "scene-4").unwrap().label, "Scene 4");
-        let l = |id: u32, src: &str| LayerConfig { id, source: Some(src.into()), rate_ms: 0, ..Default::default() };
+        assert_eq!(
+            c.sources.iter().find(|s| s.id == "scene-4").unwrap().label,
+            "Scene 4"
+        );
+        let l = |id: u32, src: &str| LayerConfig {
+            id,
+            source: Some(src.into()),
+            rate_ms: 0,
+            ..Default::default()
+        };
         let cfg = SceneConfig {
-            layers: vec![l(0, "in-2"), l(0, "mp-1"), LayerConfig { on: false, ..l(0, "in-4") }],
+            layers: vec![
+                l(0, "in-2"),
+                l(0, "mp-1"),
+                LayerConfig {
+                    on: false,
+                    ..l(0, "in-4")
+                },
+            ],
             ..Default::default()
         };
         c.set_scene(0, cfg, true).unwrap();
         // Layers get numbers; a new one is on top, keyed with its alpha.
-        assert_eq!(c.scenes[0].layers.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2, 3]);
-        assert_eq!(c.scenes[0].layers[1].key, crate::engine::scenes::LayerKey::Alpha);
+        assert_eq!(
+            c.scenes[0].layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            c.scenes[0].layers[1].key,
+            crate::engine::scenes::LayerKey::Alpha
+        );
         // A layer shows inputs, stills, media players and other scenes; not an ME or itself.
         for bad in ["me-2", "scene-1", "nope"] {
             let mut b = c.scenes[0].clone();
@@ -2198,7 +2693,13 @@ mod tests {
         // On air: its visible layers are on air too (not the one that is off).
         c.program(1, Some("scene-1")).unwrap();
         c.frame(0);
-        let on: Vec<&str> = c.sources.iter().zip(&c.tally).filter(|(_, t)| t.program).map(|(s, _)| s.id.as_str()).collect();
+        let on: Vec<&str> = c
+            .sources
+            .iter()
+            .zip(&c.tally)
+            .filter(|(_, t)| t.program)
+            .map(|(s, _)| s.id.as_str())
+            .collect();
         assert_eq!(on, vec!["in-2", "mp-1", "scene-1"]);
         // Every scene is in the frame (drawn as an output), shown or not.
         assert_eq!(c.frame_all(0).scenes.len(), 2);
@@ -2215,7 +2716,11 @@ mod tests {
         let mut t = c.topology().clone();
         t.inputs = Ids(vec![1, 3, 4]);
         let w = c.set_topology(t, true).unwrap();
-        assert!(w.iter().any(|w| w.contains("Scene 1 layer 1: in-2 is gone")), "{w:?}");
+        assert!(
+            w.iter()
+                .any(|w| w.contains("Scene 1 layer 1: in-2 is gone")),
+            "{w:?}"
+        );
         assert_eq!(c.scenes[0].layers[0].source, None);
         // A state of 1.0 (no scenes) loads.
         let old: Saved = serde_json::from_value(json!({"topology": {"inputs": [1], "key_inputs": [], "mes": [{"keyers": [], "dsks": []}], "super_sources": [], "media_players": []}})).unwrap();
@@ -2227,8 +2732,22 @@ mod tests {
         use crate::engine::scenes::{LayerConfig, SceneConfig};
         use crate::media::{Still, StillInfo};
         let mut c = Control::new(&config());
-        let info = StillInfo { name: "Bug".into(), width: 4, height: 2, alpha: true, bytes: 9, uploaded: 1 };
-        c.set_still(2, Some(std::sync::Arc::new(Still { info, frame: vec![1u8; 8].into(), thumb: vec![].into() })));
+        let info = StillInfo {
+            name: "Bug".into(),
+            width: 4,
+            height: 2,
+            alpha: true,
+            bytes: 9,
+            uploaded: 1,
+        };
+        c.set_still(
+            2,
+            Some(std::sync::Arc::new(Still {
+                info,
+                frame: vec![1u8; 8].into(),
+                thumb: vec![].into(),
+            })),
+        );
         // A key on a still: no media player; its type Auto (the still's alpha).
         let mut k = c.settings[0].dsks[0].clone();
         assert_eq!(k.mode, scene::KeyMode::Auto);
@@ -2245,14 +2764,33 @@ mod tests {
         bad.source = Some("still-x".into());
         assert_eq!(c.set_keyer(1, 0, true, bad).unwrap_err().status, 400);
         // A layer and a slot too.
-        c.set_scene(0, SceneConfig { layers: vec![LayerConfig { source: Some("still-3".into()), ..Default::default() }], ..Default::default() }, false).unwrap();
+        c.set_scene(
+            0,
+            SceneConfig {
+                layers: vec![LayerConfig {
+                    source: Some("still-3".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
         c.set_slot(0, 1, Some("still-3".into())).unwrap();
         let f = c.frame_all(0);
-        assert_eq!(f.scenes[0].layers[0].source, Some(n + 2), "the stills come after the sources");
+        assert_eq!(
+            f.scenes[0].layers[0].source,
+            Some(n + 2),
+            "the stills come after the sources"
+        );
         let mut t = c.topology().clone();
         t.scenes = Ids(vec![1, 2]);
         c.set_topology(t, false).unwrap();
-        assert_eq!(c.resolve("still-3"), Some(n + 3), "a scene adds a source: the stills move");
+        assert_eq!(
+            c.resolve("still-3"),
+            Some(n + 3),
+            "a scene adds a source: the stills move"
+        );
         // On air, the still has no tally (it is no button), its key has.
         c.key_onair(1, 0, true, Some(true), true).unwrap();
         c.frame(0);
@@ -2274,17 +2812,44 @@ mod tests {
         use crate::media::{Still, StillInfo};
         let mut c = Control::new(&config());
         assert_eq!(c.player_index("mp-2").unwrap_err().status, 404);
-        assert_eq!(c.set_player(0, PlayerConfig { still: Some(MAX_NUMBER + 1) }).unwrap_err().status, 404);
+        assert_eq!(
+            c.set_player(
+                0,
+                PlayerConfig {
+                    still: Some(MAX_NUMBER + 1)
+                }
+            )
+            .unwrap_err()
+            .status,
+            404
+        );
         // A slot that is still empty: nothing shown.
         c.set_player(0, PlayerConfig { still: Some(2) }).unwrap();
         assert!(c.frame_all(0).players[0].is_none());
-        let info = StillInfo { name: "Logo".into(), width: 4, height: 2, alpha: true, bytes: 9, uploaded: 1 };
-        c.set_still(1, Some(std::sync::Arc::new(Still { info: info.clone(), frame: vec![1u8; 8].into(), thumb: vec![].into() })));
+        let info = StillInfo {
+            name: "Logo".into(),
+            width: 4,
+            height: 2,
+            alpha: true,
+            bytes: 9,
+            uploaded: 1,
+        };
+        c.set_still(
+            1,
+            Some(std::sync::Arc::new(Still {
+                info: info.clone(),
+                frame: vec![1u8; 8].into(),
+                thumb: vec![].into(),
+            })),
+        );
         assert_eq!(c.frame_all(0).players[0].as_ref().unwrap().info, info);
         assert_eq!(c.rename_still(1, " Bug ").unwrap().name, "Bug");
         assert_eq!(c.rename_still(0, "x").unwrap_err().status, 404);
         // Only what is in the pool, by its number.
-        assert_eq!(c.media_json()["stills"], json!([{"index": 2, "still": {"name": "Bug", "width": 4, "height": 2, "alpha": true, "bytes": 9, "uploaded": 1}}]));
+        assert_eq!(
+            c.media_json()["stills"],
+            json!([{"index": 2, "still": {"name": "Bug", "width": 4, "height": 2, "alpha": true, "bytes": 9, "uploaded": 1}}])
+        );
         assert_eq!(c.free_still(), 1);
         // A media player is a source for keyers, the buses and scenes.
         c.preview(1, Some("mp-1")).unwrap();
@@ -2319,18 +2884,38 @@ mod tests {
         t.inputs = Ids(vec![1, 3, 4]);
         c.set_topology(t, false).unwrap();
         let snap = c.snapshot();
-        let keys: Vec<(&str, &str, bool)> = snap["mes"][0]["keyers"].as_array().unwrap().iter().map(|k| (k["id"].as_str().unwrap(), k["config"]["label"].as_str().unwrap(), k["on"].as_bool().unwrap())).collect();
-        assert_eq!(keys, [("me-1-key-1", "Key 1", false), ("me-1-key-3", "Bug", true)]);
+        let keys: Vec<(&str, &str, bool)> = snap["mes"][0]["keyers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                (
+                    k["id"].as_str().unwrap(),
+                    k["config"]["label"].as_str().unwrap(),
+                    k["on"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [("me-1-key-1", "Key 1", false), ("me-1-key-3", "Bug", true)]
+        );
         assert_eq!(c.keyer_index(1, 3, false), Ok(1));
         assert_eq!(c.keyer_index(1, 2, false).unwrap_err().status, 404);
         assert_eq!(c.player_index("mp-3"), Ok(1));
         assert_eq!(c.players[1].still, Some(7));
-        assert_eq!(c.sources.iter().find(|s| s.id == "in-3").map(|s| s.kind), Some(SourceKind::Input(1)));
+        assert_eq!(
+            c.sources.iter().find(|s| s.id == "in-3").map(|s| s.kind),
+            Some(SourceKind::Input(1))
+        );
         // A new key is number 4, after key 3; a key on air is not taken away.
         let mut t = c.topology().clone();
         t.mes[0].keyers = Ids(vec![1, 3, 4]);
         c.set_topology(t, false).unwrap();
-        assert_eq!(c.snapshot()["mes"][0]["keyers"][2]["config"]["label"], "Key 4");
+        assert_eq!(
+            c.snapshot()["mes"][0]["keyers"][2]["config"]["label"],
+            "Key 4"
+        );
         let mut t = c.topology().clone();
         t.mes[0].keyers = Ids(vec![1, 4]);
         assert_eq!(c.set_topology(t, false).unwrap_err().status, 409);
@@ -2353,7 +2938,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.set_transition(1, sting(None)).unwrap_err().status, 400);
-        assert_eq!(c.set_transition(1, sting(Some(MAX_NUMBER + 1))).unwrap_err().status, 404);
+        assert_eq!(
+            c.set_transition(1, sting(Some(MAX_NUMBER + 1)))
+                .unwrap_err()
+                .status,
+            404
+        );
         // An empty slot: no length yet.
         c.set_transition(1, sting(Some(2))).unwrap();
         assert_eq!(c.mes[0].spec.stinger.frames, 0);
@@ -2361,13 +2951,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.v210a");
         std::fs::write(&path, vec![0u8; 3 * 16]).unwrap();
-        let info = ClipInfo { name: "Sting".into(), frames: 3, width: 8, height: 2, alpha: true, bytes: 1, uploaded: 1, cut_frame: 1, mix_frames: 0, sequence: None };
-        let clip = Clip { info, frames: std::sync::Arc::new(Frames::open(&path, 16).unwrap()), thumb: vec![].into(), strip: vec![].into() };
+        let info = ClipInfo {
+            name: "Sting".into(),
+            frames: 3,
+            width: 8,
+            height: 2,
+            alpha: true,
+            bytes: 1,
+            uploaded: 1,
+            cut_frame: 1,
+            mix_frames: 0,
+            sequence: None,
+        };
+        let clip = Clip {
+            info,
+            frames: std::sync::Arc::new(Frames::open(&path, 16).unwrap()),
+            thumb: vec![].into(),
+            strip: vec![].into(),
+        };
         c.set_clip(1, Some(std::sync::Arc::new(clip)));
-        assert_eq!(c.mes[0].spec.stinger, StingerSpec { clip: 1, frames: 3, cut_frame: 1, mix_frames: 0 });
+        assert_eq!(
+            c.mes[0].spec.stinger,
+            StingerSpec {
+                clip: 1,
+                frames: 3,
+                cut_frame: 1,
+                mix_frames: 0
+            }
+        );
         assert_eq!(c.edit_clip(1, None, Some(3), None).unwrap_err().status, 400);
-        assert_eq!(c.edit_clip(1, None, Some(2), Some(2)).unwrap_err().status, 400);
-        c.edit_clip(1, Some("Logo sting"), Some(2), Some(1)).unwrap();
+        assert_eq!(
+            c.edit_clip(1, None, Some(2), Some(2)).unwrap_err().status,
+            400
+        );
+        c.edit_clip(1, Some("Logo sting"), Some(2), Some(1))
+            .unwrap();
         assert_eq!(c.mes[0].spec.stinger.cut_frame, 2);
         assert_eq!(c.media_json()["clips"][0]["index"], 2);
         assert_eq!(c.media_json()["clips"][0]["clip"]["name"], "Logo sting");

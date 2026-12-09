@@ -6,15 +6,15 @@
 // Index loops over several slices at once are intentional here.
 #![allow(clippy::needless_range_loop)]
 
+use super::color::{argb_to, Transform};
 use super::config::{
     BorderPosition, CompositionBackground, CompositionLayer, LayerBorder, LayerCrop, LayerFit,
     PixelRect,
 };
-use super::color::{Transform, argb_to};
 use super::formats::SrcFormat;
-use super::layout::{Item, MixerLayer, MixerLayout, Plan, SourceGeom, plan};
-use super::render::{CacheMode, CanvasFormat, Frame, LayerInput, PixelCache, Prepared, render};
-use super::testing::{Lcg, OwnedCanvas, OwnedSource, draw_one, key_for};
+use super::layout::{plan, Item, MixerLayer, MixerLayout, Plan, SourceGeom};
+use super::render::{render, CacheMode, CanvasFormat, Frame, LayerInput, PixelCache, Prepared};
+use super::testing::{draw_one, key_for, Lcg, OwnedCanvas, OwnedSource};
 
 /// Float weights of output `j` of `[a, b)` → `n` (same definition as the
 /// tables, without quantization).
@@ -853,8 +853,6 @@ fn colours_are_exact() {
     assert_eq!(&canvas.planes[1][..2], &[102, 240]);
 }
 
-
-
 /// `src`'s planes and strides as they are.
 fn tight(src: &OwnedSource) -> (Vec<Vec<u8>>, [usize; 3]) {
     let mut planes: Vec<Vec<u8>> = src.planes.iter().cloned().collect();
@@ -892,12 +890,20 @@ fn odd_sizes_tiny_layers_and_tight_buffers() {
         let even = canvas_format.is_420();
         let mut size = |m: u32| {
             let v = 1 + (rng.next_u32() % m) as i32;
-            if even { (v + 1) & !1 } else { v }
+            if even {
+                (v + 1) & !1
+            } else {
+                v
+            }
         };
         let (w, h) = (size(50), size(36));
         let mut pos = |m: i32| {
             let v = (rng.next_u32() % (m as u32 + 20)) as i32 - 10;
-            if even { v & !1 } else { v }
+            if even {
+                v & !1
+            } else {
+                v
+            }
         };
         let pic = rect(pos(cw as i32), pos(ch as i32), w, h);
         let opacity = [255u8, 255, 128][round % 3];
@@ -1034,10 +1040,6 @@ fn cache_holds_only_the_part_on_the_canvas() {
         }
     }
 }
-
-
-
-
 
 /// Every size the composition allows for a source with transparency
 /// (`config::alpha_sizes`) has a dedicated kernel, on both canvases.
@@ -1370,4 +1372,3 @@ fn planar_sources_take_dedicated_kernels() {
     ));
     assert_eq!(p.path(), "packed422");
 }
-

@@ -167,7 +167,12 @@ impl StingerSpec {
 /// What the programme shows during a stinger from `a` to `b`: the
 /// background (cut or mixed at the cut frame), and the clip's frame on top
 /// (the last layer) while it runs.
-pub fn stinger_layers(s: &StingerSpec, a: Option<usize>, b: Option<usize>, progress: f64) -> Vec<SceneLayer> {
+pub fn stinger_layers(
+    s: &StingerSpec,
+    a: Option<usize>,
+    b: Option<usize>,
+    progress: f64,
+) -> Vec<SceneLayer> {
     let p = progress.clamp(0.0, 1.0);
     if p >= 1.0 {
         return input(b, Rect::FULL, 1.0, None).into_iter().collect();
@@ -178,7 +183,13 @@ pub fn stinger_layers(s: &StingerSpec, a: Option<usize>, b: Option<usize>, progr
     } else if bg >= 1.0 {
         input(b, Rect::FULL, 1.0, None).into_iter().collect()
     } else {
-        [input(a, Rect::FULL, 1.0, None), input(b, Rect::FULL, bg, None)].into_iter().flatten().collect()
+        [
+            input(a, Rect::FULL, 1.0, None),
+            input(b, Rect::FULL, bg, None),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     };
     if p > 0.0 && s.frames > 0 {
         out.push(SceneLayer::Clip {
@@ -232,7 +243,10 @@ fn input(input: Option<usize>, rect: Rect, alpha: f64, clip: Option<Rect>) -> Op
 fn wiped(b: Option<usize>, wipe: &WipeParams, p: f64) -> Option<SceneLayer> {
     let b = b?;
     if wipe.soft <= 0.0 {
-        if let Some(r) = wipe.pattern.clip_rect(p as f32, wipe.reverse, 10_000, 10_000) {
+        if let Some(r) = wipe
+            .pattern
+            .clip_rect(p as f32, wipe.reverse, 10_000, 10_000)
+        {
             let f = |v: i32| v as f64 / 10_000.0;
             return Some(SceneLayer::Input {
                 input: b,
@@ -450,11 +464,29 @@ mod tests {
     #[test]
     fn wipes_clip_hard_rectangles_and_mask_the_rest() {
         let wipe = |pattern, soft, reverse, p| {
-            let w = WipeParams { pattern, soft, reverse };
-            layers(TransitionKind::Wipe, Direction::LeftToRight, &w, BLACK, Some(0), Some(1), p)
+            let w = WipeParams {
+                pattern,
+                soft,
+                reverse,
+            };
+            layers(
+                TransitionKind::Wipe,
+                Direction::LeftToRight,
+                &w,
+                BLACK,
+                Some(0),
+                Some(1),
+                p,
+            )
         };
         let clip_of = |l: &[SceneLayer]| match &l[1] {
-            SceneLayer::Input { input: 1, clip, mask, rect, .. } => {
+            SceneLayer::Input {
+                input: 1,
+                clip,
+                mask,
+                rect,
+                ..
+            } => {
                 assert_eq!(*rect, Rect::FULL);
                 (*clip, *mask)
             }
@@ -567,12 +599,21 @@ mod tests {
         let l = stinger_layers(&s, Some(0), Some(3), at(4.0));
         assert_eq!(alphas(&l), vec![(Some(0), 1.0), (None, 1.0)]);
         assert_eq!(l[1], SceneLayer::Clip { clip: 1, frame: 3 });
-        assert_eq!(alphas(&stinger_layers(&s, Some(0), Some(3), at(7.0))), vec![(Some(3), 1.0), (None, 1.0)]);
-        assert_eq!(alphas(&stinger_layers(&s, Some(0), Some(3), 1.0)), vec![(Some(3), 1.0)]);
+        assert_eq!(
+            alphas(&stinger_layers(&s, Some(0), Some(3), at(7.0))),
+            vec![(Some(3), 1.0), (None, 1.0)]
+        );
+        assert_eq!(
+            alphas(&stinger_layers(&s, Some(0), Some(3), 1.0)),
+            vec![(Some(3), 1.0)]
+        );
         // A mix of 2 frames from the cut frame.
         let m = StingerSpec { mix_frames: 2, ..s };
         assert_eq!(m.background(at(6.0)), 0.5);
-        assert_eq!(alphas(&stinger_layers(&m, Some(0), Some(3), at(6.0))), vec![(Some(0), 1.0), (Some(3), 0.5), (None, 1.0)]);
+        assert_eq!(
+            alphas(&stinger_layers(&m, Some(0), Some(3), at(6.0))),
+            vec![(Some(0), 1.0), (Some(3), 0.5), (None, 1.0)]
+        );
         assert_eq!(m.background(at(7.0)), 1.0);
     }
 }

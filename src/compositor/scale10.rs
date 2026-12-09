@@ -75,7 +75,11 @@ impl HTab {
 /// Split UYVY samples (`2·n` for `n` pixels, `n` even) into Y (`n`), Cb and
 /// Cr (`n/2` each).
 pub fn deinterleave(src: &[u16], y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
-    let n = (src.len() / 2).min(y.len()).min(2 * cb.len()).min(2 * cr.len()) & !1;
+    let n = (src.len() / 2)
+        .min(y.len())
+        .min(2 * cb.len())
+        .min(2 * cr.len())
+        & !1;
     #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
@@ -94,13 +98,19 @@ pub fn deinterleave(src: &[u16], y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) 
 
 /// UYVY samples from Y (`n`), Cb and Cr (`n/2`).
 pub fn interleave(y: &[u16], cb: &[u16], cr: &[u16], out: &mut [u16]) {
-    let n = (out.len() / 2).min(y.len()).min(2 * cb.len()).min(2 * cr.len()) & !1;
+    let n = (out.len() / 2)
+        .min(y.len())
+        .min(2 * cb.len())
+        .min(2 * cr.len())
+        & !1;
     #[allow(unused_assignments, unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        done = unsafe { simd::interleave_sse2(&y[..n], &cb[..n / 2], &cr[..n / 2], &mut out[..2 * n]) };
+        done = unsafe {
+            simd::interleave_sse2(&y[..n], &cb[..n / 2], &cr[..n / 2], &mut out[..2 * n])
+        };
     }
     for q in done / 2..n / 2 {
         out[4 * q] = cb[q];
@@ -226,7 +236,12 @@ mod simd {
 
     /// 8 pixels per round: `[cb y cr y]×4` → 8 Y, 4 Cb, 4 Cr.
     #[target_feature(enable = "ssse3")]
-    pub unsafe fn deinterleave_ssse3(src: &[u16], y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) -> usize {
+    pub unsafe fn deinterleave_ssse3(
+        src: &[u16],
+        y: &mut [u16],
+        cb: &mut [u16],
+        cr: &mut [u16],
+    ) -> usize {
         let n = src.len() / 2;
         let rounds = n / 8;
         unsafe {
@@ -237,10 +252,16 @@ mod simd {
                 let a = _mm_shuffle_epi8(_mm_loadu_si128(p as *const __m128i), sh);
                 let b = _mm_shuffle_epi8(_mm_loadu_si128(p.add(8) as *const __m128i), sh);
                 // a = Ya | Cba Cra (as 32-bit pairs); b likewise.
-                _mm_storeu_si128(y.as_mut_ptr().add(8 * r) as *mut __m128i, _mm_unpacklo_epi64(a, b));
+                _mm_storeu_si128(
+                    y.as_mut_ptr().add(8 * r) as *mut __m128i,
+                    _mm_unpacklo_epi64(a, b),
+                );
                 let c = _mm_unpackhi_epi32(a, b); // Cba Cbb Cra Crb (pairs)
                 _mm_storel_epi64(cb.as_mut_ptr().add(4 * r) as *mut __m128i, c);
-                _mm_storel_epi64(cr.as_mut_ptr().add(4 * r) as *mut __m128i, _mm_unpackhi_epi64(c, c));
+                _mm_storel_epi64(
+                    cr.as_mut_ptr().add(4 * r) as *mut __m128i,
+                    _mm_unpackhi_epi64(c, c),
+                );
             }
         }
         8 * rounds
@@ -257,7 +278,7 @@ mod simd {
                 let b = _mm_loadl_epi64(cb.as_ptr().add(4 * r) as *const __m128i);
                 let c = _mm_loadl_epi64(cr.as_ptr().add(4 * r) as *const __m128i);
                 let bc = _mm_unpacklo_epi16(b, c); // cb0 cr0 cb1 cr1 ...
-                // cb y cr y: pairs (cb, cr) and pairs (y, y) interleaved as 16-bit.
+                                                   // cb y cr y: pairs (cb, cr) and pairs (y, y) interleaved as 16-bit.
                 let o = out.as_mut_ptr().add(16 * r);
                 _mm_storeu_si128(o as *mut __m128i, _mm_unpacklo_epi16(bc, yv));
                 _mm_storeu_si128(o.add(8) as *mut __m128i, _mm_unpackhi_epi16(bc, yv));
@@ -301,7 +322,14 @@ mod simd {
 
     /// 8 outputs per round, two taps per step (gather + `pmaddwd`).
     #[target_feature(enable = "avx2")]
-    pub unsafe fn hfilter_avx2(out: &mut [u16], q: &[u16], tab: &HTab, j0: usize, base: i32, inv: f32) -> usize {
+    pub unsafe fn hfilter_avx2(
+        out: &mut [u16],
+        q: &[u16],
+        tab: &HTab,
+        j0: usize,
+        base: i32,
+        inv: f32,
+    ) -> usize {
         let n = out.len();
         let rounds = n / 8;
         let stride = tab.len + 8;
@@ -313,21 +341,32 @@ mod simd {
             let qp = q.as_ptr() as *const i32;
             for r in 0..rounds {
                 let j = j0 + 8 * r;
-                let mut idx = _mm256_sub_epi32(_mm256_loadu_si256(tab.start.as_ptr().add(j) as *const __m256i), basev);
+                let mut idx = _mm256_sub_epi32(
+                    _mm256_loadu_si256(tab.start.as_ptr().add(j) as *const __m256i),
+                    basev,
+                );
                 let mut sum = _mm256_setzero_si256();
                 for p in 0..tab.pairs {
                     // Scale 2: the i32 at q + 2·idx is samples idx, idx + 1.
                     let v = _mm256_i32gather_epi32::<2>(qp, idx);
-                    let w = _mm256_loadu_si256(tab.weights.as_ptr().add(p * stride + j) as *const __m256i);
+                    let w = _mm256_loadu_si256(
+                        tab.weights.as_ptr().add(p * stride + j) as *const __m256i
+                    );
                     sum = _mm256_add_epi32(sum, _mm256_madd_epi16(v, w));
                     idx = _mm256_add_epi32(idx, _mm256_set1_epi32(2));
                 }
                 let f = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum), inv), half);
-                let i = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(f), _mm256_setzero_si256()), max);
+                let i = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_cvttps_epi32(f), _mm256_setzero_si256()),
+                    max,
+                );
                 // 8 × i32 → 8 × u16.
                 let packed = _mm256_packus_epi32(i, i);
                 let packed = _mm256_permute4x64_epi64::<0b1000>(packed);
-                _mm_storeu_si128(out.as_mut_ptr().add(8 * r) as *mut __m128i, _mm256_castsi256_si128(packed));
+                _mm_storeu_si128(
+                    out.as_mut_ptr().add(8 * r) as *mut __m128i,
+                    _mm256_castsi256_si128(packed),
+                );
             }
         }
         8 * rounds
@@ -357,7 +396,10 @@ mod tests {
             let (mut y, mut cb, mut cr) = (vec![0; n], vec![0; n / 2], vec![0; n / 2]);
             deinterleave(&src, &mut y, &mut cb, &mut cr);
             for q in 0..n / 2 {
-                assert_eq!((cb[q], y[2 * q], cr[q], y[2 * q + 1]), (src[4 * q], src[4 * q + 1], src[4 * q + 2], src[4 * q + 3]));
+                assert_eq!(
+                    (cb[q], y[2 * q], cr[q], y[2 * q + 1]),
+                    (src[4 * q], src[4 * q + 1], src[4 * q + 2], src[4 * q + 3])
+                );
             }
             let mut back = vec![0; 2 * n];
             interleave(&y, &cb, &cr, &mut back);
@@ -380,7 +422,8 @@ mod tests {
                 let tab = HTab::new(&t);
                 let total_w = t.total;
                 let q = {
-                    let mut v: Vec<u16> = rnd(limit, n as u32, 1024).iter().map(|&s| s * 32).collect();
+                    let mut v: Vec<u16> =
+                        rnd(limit, n as u32, 1024).iter().map(|&s| s * 32).collect();
                     v.resize(limit + tab.reach + 16, 0);
                     v
                 };
@@ -414,7 +457,10 @@ mod tests {
                     continue;
                 }
                 let n = 101;
-                let sums: Vec<u16> = rnd(k * n, k as u32 * 7 + ky, 1024 * ky).iter().map(|&v| v.min(1023 * ky as u16)).collect();
+                let sums: Vec<u16> = rnd(k * n, k as u32 * 7 + ky, 1024 * ky)
+                    .iter()
+                    .map(|&v| v.min(1023 * ky as u16))
+                    .collect();
                 let div = k as u32 * ky;
                 let (mut a, mut b) = (vec![0u16; n], vec![0u16; n]);
                 hbox(&mut a, &sums, k, div);

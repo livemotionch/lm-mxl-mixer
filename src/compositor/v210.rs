@@ -37,7 +37,12 @@ pub fn key_line_bytes(width: usize) -> usize {
 
 /// Bytes of a v210 frame, and of a v210a frame (fill, then key).
 pub fn frame_bytes(width: usize, height: usize, with_key: bool) -> usize {
-    line_bytes(width) * height + if with_key { key_line_bytes(width) * height } else { 0 }
+    line_bytes(width) * height
+        + if with_key {
+            key_line_bytes(width) * height
+        } else {
+            0
+        }
 }
 
 const MASK: u32 = 0x3FF;
@@ -300,7 +305,10 @@ pub fn unpack_key(row: &[u8], x0: usize, out: &mut [u16]) {
     }
     let whole = (x1 - x) / 3;
     if whole > 0 {
-        unpack_words(&row[4 * (x / 3)..4 * (x / 3 + whole)], &mut out[x - x0..x - x0 + 3 * whole]);
+        unpack_words(
+            &row[4 * (x / 3)..4 * (x / 3 + whole)],
+            &mut out[x - x0..x - x0 + 3 * whole],
+        );
         x += 3 * whole;
     }
     while x < x1 {
@@ -430,7 +438,11 @@ mod tests {
                 let before: Vec<u16> = (0..n).map(|s| sample(&dst, s)).collect();
                 pack(&mut dst, s0, &out);
                 for s in 0..n {
-                    let want = if s >= s0 && s < s0 + len { src[s] } else { before[s] };
+                    let want = if s >= s0 && s < s0 + len {
+                        src[s]
+                    } else {
+                        before[s]
+                    };
                     assert_eq!(sample(&dst, s), want, "pack {s0} {len} at {s}");
                 }
             }
@@ -465,7 +477,8 @@ mod tests {
                     mix(&mut dst, &row_of(&b), s0, s1, level);
                     for s in 0..n {
                         let want = if (s0..s1).contains(&s) {
-                            let f = a[s] as f64 + (b[s] as f64 - a[s] as f64) * level as f64 / 32768.0;
+                            let f =
+                                a[s] as f64 + (b[s] as f64 - a[s] as f64) * level as f64 / 32768.0;
                             f.round() as i32
                         } else {
                             a[s] as i32
@@ -513,12 +526,17 @@ mod tests {
         let row = row_of(&src);
         for p0 in [0usize, 2, 4, 6, 8, 10, 12] {
             for len in [0usize, 2, 4, 6, 10, 12, 14, 36, 100] {
-                let (mut y, mut cb, mut cr) = (vec![0; len + 2], vec![0; len / 2 + 1], vec![0; len / 2 + 1]);
+                let (mut y, mut cb, mut cr) =
+                    (vec![0; len + 2], vec![0; len / 2 + 1], vec![0; len / 2 + 1]);
                 // As callers pass them: exactly len + slack.
                 unpack_planar(&row, p0, &mut y, &mut cb, &mut cr);
                 for q in 0..len / 2 {
                     let s = 2 * p0 + 4 * q;
-                    assert_eq!((cb[q], y[2 * q], cr[q], y[2 * q + 1]), (src[s], src[s + 1], src[s + 2], src[s + 3]), "{p0} {len} {q}");
+                    assert_eq!(
+                        (cb[q], y[2 * q], cr[q], y[2 * q + 1]),
+                        (src[s], src[s + 1], src[s + 2], src[s + 3]),
+                        "{p0} {len} {q}"
+                    );
                 }
             }
         }

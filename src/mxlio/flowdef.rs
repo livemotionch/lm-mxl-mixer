@@ -17,14 +17,18 @@ impl VideoFormat {
     /// `1080p50`, `720p59.94`, `2160p25`, `1080p29.97`, ...
     pub fn parse(s: &str) -> Result<VideoFormat, String> {
         let s = s.trim().to_ascii_lowercase();
-        let (lines, rate) = s
-            .split_once('p')
-            .ok_or_else(|| format!("video format {s:?}: expected e.g. 1080p50 (progressive only)"))?;
+        let (lines, rate) = s.split_once('p').ok_or_else(|| {
+            format!("video format {s:?}: expected e.g. 1080p50 (progressive only)")
+        })?;
         let (width, height) = match lines {
             "720" => (1280, 720),
             "1080" => (1920, 1080),
             "2160" => (3840, 2160),
-            other => return Err(format!("video format {s:?}: {other} lines not supported (720, 1080, 2160)")),
+            other => {
+                return Err(format!(
+                    "video format {s:?}: {other} lines not supported (720, 1080, 2160)"
+                ))
+            }
         };
         let (rate_n, rate_d) = match rate {
             "23.98" | "23.976" => (24000, 1001),
@@ -81,14 +85,22 @@ pub fn grouphint(group: &str, role: &str) -> Value {
 }
 
 /// A v210 (or v210a with `key`) flow definition.
-pub fn video(id: Uuid, label: &str, description: &str, group: &str, f: &VideoFormat, key: bool) -> String {
+pub fn video(
+    id: Uuid,
+    label: &str,
+    description: &str,
+    group: &str,
+    f: &VideoFormat,
+    key: bool,
+) -> String {
     let mut components = vec![
         json!({"name": "Y", "width": f.width, "height": f.height, "bit_depth": 10}),
         json!({"name": "Cb", "width": f.width / 2, "height": f.height, "bit_depth": 10}),
         json!({"name": "Cr", "width": f.width / 2, "height": f.height, "bit_depth": 10}),
     ];
     if key {
-        components.push(json!({"name": "A", "width": f.width, "height": f.height, "bit_depth": 10}));
+        components
+            .push(json!({"name": "A", "width": f.width, "height": f.height, "bit_depth": 10}));
     }
     json!({
         "id": id.to_string(),
@@ -160,14 +172,22 @@ impl InputFlow {
         let v: Value = serde_json::from_str(def).map_err(|e| format!("flow definition: {e}"))?;
         let media_type = v["media_type"].as_str().unwrap_or_default().to_string();
         if media_type != "video/v210" && media_type != "video/v210a" {
-            return Err(format!("media type {media_type:?} is not video/v210 or video/v210a"));
+            return Err(format!(
+                "media type {media_type:?} is not video/v210 or video/v210a"
+            ));
         }
         let num = |k: &str| v[k].as_f64().unwrap_or(0.0) as usize;
-        let interlaced = v["interlace_mode"].as_str().is_some_and(|m| m != "progressive");
+        let interlaced = v["interlace_mode"]
+            .as_str()
+            .is_some_and(|m| m != "progressive");
         let premultiplied = v["tags"][ALPHA_TAG]
             .as_array()
             .is_some_and(|a| a.iter().any(|t| t.as_str() == Some("premultiplied")));
-        let alpha = if premultiplied && media_type == "video/v210a" { Alpha::Premultiplied } else { Alpha::Straight };
+        let alpha = if premultiplied && media_type == "video/v210a" {
+            Alpha::Premultiplied
+        } else {
+            Alpha::Straight
+        };
         Ok(InputFlow {
             label: v["label"].as_str().unwrap_or_default().to_string(),
             media_type,
@@ -190,7 +210,10 @@ impl InputFlow {
             return Some("interlaced flows are not supported".into());
         }
         if self.width == 0 || self.height == 0 || self.width % 2 != 0 {
-            return Some(format!("frame size {}x{} not supported", self.width, self.height));
+            return Some(format!(
+                "frame size {}x{} not supported",
+                self.width, self.height
+            ));
         }
         if self.rate_n == 0 {
             return Some("no grain rate".into());
@@ -233,11 +256,32 @@ mod tests {
             .to_string()
         };
         let tagged = json!({"urn:x-nmos:tag:grouphint/v1.0": ["cg:Video"], "urn:x-livemotion:alpha": ["premultiplied"]});
-        assert_eq!(InputFlow::parse(&def("video/v210a", tagged.clone())).unwrap().alpha, Alpha::Premultiplied);
-        assert_eq!(InputFlow::parse(&def("video/v210a", json!({"urn:x-livemotion:alpha": ["straight"]}))).unwrap().alpha, Alpha::Straight);
-        assert_eq!(InputFlow::parse(&def("video/v210a", json!({}))).unwrap().alpha, Alpha::Straight);
+        assert_eq!(
+            InputFlow::parse(&def("video/v210a", tagged.clone()))
+                .unwrap()
+                .alpha,
+            Alpha::Premultiplied
+        );
+        assert_eq!(
+            InputFlow::parse(&def(
+                "video/v210a",
+                json!({"urn:x-livemotion:alpha": ["straight"]})
+            ))
+            .unwrap()
+            .alpha,
+            Alpha::Straight
+        );
+        assert_eq!(
+            InputFlow::parse(&def("video/v210a", json!({})))
+                .unwrap()
+                .alpha,
+            Alpha::Straight
+        );
         // No key, nothing premultiplied.
-        assert_eq!(InputFlow::parse(&def("video/v210", tagged)).unwrap().alpha, Alpha::Straight);
+        assert_eq!(
+            InputFlow::parse(&def("video/v210", tagged)).unwrap().alpha,
+            Alpha::Straight
+        );
         let v: Value = serde_json::to_value(Alpha::Premultiplied).unwrap();
         assert_eq!(v, "premultiplied");
     }

@@ -114,7 +114,12 @@ pub fn premul16_m(dst: &mut [u16], src: &[u16], alpha: &[u16], m: &[u16]) {
         };
     }
     let n = dst.len().min(src.len()).min(alpha.len()).min(m.len());
-    premul16_scalar(&mut dst[done..n], &src[done..n], &alpha[done..n], Some(&m[done..n]))
+    premul16_scalar(
+        &mut dst[done..n],
+        &src[done..n],
+        &alpha[done..n],
+        Some(&m[done..n]),
+    )
 }
 
 /// The scalar twin of [`premul16`] and [`premul16_m`]. `dst` must start at
@@ -398,7 +403,9 @@ mod tests {
         let n = 1000;
         let d: Vec<u16> = (0..n).map(|_| (next() % 1024) as u16).collect();
         let s: Vec<u16> = (0..n).map(|_| (next() % 1024) as u16).collect();
-        let a: Vec<u16> = (0..n).map(|i| [0, 32768, (next() % 32769) as u16][i % 3]).collect();
+        let a: Vec<u16> = (0..n)
+            .map(|i| [0, 32768, (next() % 32769) as u16][i % 3])
+            .collect();
         let (mut d1, mut d2) = (d.clone(), d.clone());
         blend16(&mut d1, &s, &a);
         blend16_scalar(&mut d2, &s, &a);
@@ -410,7 +417,9 @@ mod tests {
             assert_eq!(d1, d2, "{level}");
         }
         // Premultiplied, also past the legal range (clamped the same way).
-        let m: Vec<u16> = (0..n).map(|i| [0, 32768, (next() % 32769) as u16][(i + 1) % 3]).collect();
+        let m: Vec<u16> = (0..n)
+            .map(|i| [0, 32768, (next() % 32769) as u16][(i + 1) % 3])
+            .collect();
         for start in [0usize, 2, 16] {
             let (mut d1, mut d2) = (d[start..].to_vec(), d[start..].to_vec());
             premul16(&mut d1, &s[start..], &a[start..]);

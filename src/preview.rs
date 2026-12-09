@@ -24,7 +24,9 @@ use crate::compositor::color::{argb_to, Model, BT709};
 use crate::compositor::config::PixelRect;
 use crate::compositor::formats::SrcFormat;
 use crate::compositor::layout::{Item, Plan};
-use crate::compositor::render::{render, CacheMode, Canvas, CanvasFormat, Frame, LayerInput, LayerKey, Prepared, SourceFrame};
+use crate::compositor::render::{
+    render, CacheMode, Canvas, CanvasFormat, Frame, LayerInput, LayerKey, Prepared, SourceFrame,
+};
 use crate::compositor::v210;
 
 /// Where each picture is in the mosaic (pixels), for the UI.
@@ -50,11 +52,26 @@ pub struct MosaicLayout {
 pub fn layout(source_ids: &[String]) -> MosaicLayout {
     let (w, h) = (1280usize, 720usize);
     let mut tiles = vec![
-        Tile { id: "pvw".into(), x: 0, y: 0, w: 640, h: 360 },
-        Tile { id: "pgm".into(), x: 640, y: 0, w: 640, h: 360 },
+        Tile {
+            id: "pvw".into(),
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 360,
+        },
+        Tile {
+            id: "pgm".into(),
+            x: 640,
+            y: 0,
+            w: 640,
+            h: 360,
+        },
     ];
     let n = source_ids.len().max(1);
-    let cols = [4usize, 6, 8].into_iter().find(|c| c * (c / 2) >= n).unwrap_or(8);
+    let cols = [4usize, 6, 8]
+        .into_iter()
+        .find(|c| c * (c / 2) >= n)
+        .unwrap_or(8);
     let tw = (w / cols) & !1;
     let th = (tw * 9 / 16) & !1;
     for (i, id) in source_ids.iter().enumerate() {
@@ -71,7 +88,11 @@ pub fn layout(source_ids: &[String]) -> MosaicLayout {
             h: th as i32,
         });
     }
-    MosaicLayout { width: w, height: h, tiles }
+    MosaicLayout {
+        width: w,
+        height: h,
+        tiles,
+    }
 }
 
 /// Draws the mosaic on the engine thread and hands frames to the encoder.
@@ -97,11 +118,22 @@ pub struct Tap {
 const BLACK: u32 = 0xFF00_0000;
 
 impl Tap {
-    pub fn new(layout: MosaicLayout, out_fps: f64, fps: u32, width: usize, height: usize, tx: SyncSender<Vec<u8>>) -> Tap {
+    pub fn new(
+        layout: MosaicLayout,
+        out_fps: f64,
+        fps: u32,
+        width: usize,
+        height: usize,
+        tx: SyncSender<Vec<u8>>,
+    ) -> Tap {
         let (w, h) = (layout.width, layout.height);
         let model = Model::yuv(BT709);
         let black = argb_to(model, BLACK);
-        let canvas = [vec![black[0]; w * h], vec![black[1]; w * h / 4], vec![black[2]; w * h / 4]];
+        let canvas = [
+            vec![black[0]; w * h],
+            vec![black[1]; w * h / 4],
+            vec![black[2]; w * h / 4],
+        ];
         let tiles = layout.tiles.len();
         Tap {
             layout,
@@ -123,7 +155,12 @@ impl Tap {
 
     fn draw(&mut self, tile: usize, data: &[u8], width: usize, height: usize) {
         let t = &self.layout.tiles[tile];
-        let picture = PixelRect { x: t.x, y: t.y, width: t.w, height: t.h };
+        let picture = PixelRect {
+            x: t.x,
+            y: t.y,
+            width: t.w,
+            height: t.h,
+        };
         let stride = v210::line_bytes(width);
         if data.len() < stride * height {
             return;
@@ -171,7 +208,11 @@ impl Tap {
                 w,
                 h,
                 Model::yuv(BT709),
-                [(y.as_mut_ptr(), y.len()), (u.as_mut_ptr(), u.len()), (v.as_mut_ptr(), v.len())],
+                [
+                    (y.as_mut_ptr(), y.len()),
+                    (u.as_mut_ptr(), u.len()),
+                    (v.as_mut_ptr(), v.len()),
+                ],
                 [w, w / 2, w / 2],
             )
         };
@@ -260,7 +301,9 @@ impl Tap {
             }
             match self.tx.try_send(buf) {
                 Ok(()) => self.drawn += 1,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => self.dropped += 1,
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    self.dropped += 1
+                }
             }
         }
         self.count += 1;
@@ -325,15 +368,47 @@ pub fn spawn_encoder(
         .expect("preview thread")
 }
 
-fn start_ffmpeg(ffmpeg: &str, url: &str, w: usize, h: usize, fps: u32, kbps: u32) -> std::io::Result<Child> {
+fn start_ffmpeg(
+    ffmpeg: &str,
+    url: &str,
+    w: usize,
+    h: usize,
+    fps: u32,
+    kbps: u32,
+) -> std::io::Result<Child> {
     let gop = (fps * 2).to_string();
     Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-r", &fps.to_string()])
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &fps.to_string(),
+        ])
         .args(["-i", "pipe:0", "-an"])
-        .args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "baseline",
+        ])
         .args(["-g", &gop, "-keyint_min", &gop, "-bf", "0", "-threads", "2"])
-        .args(["-b:v", &format!("{kbps}k"), "-maxrate", &format!("{kbps}k"), "-bufsize", &format!("{}k", kbps / 2)])
+        .args([
+            "-b:v",
+            &format!("{kbps}k"),
+            "-maxrate",
+            &format!("{kbps}k"),
+            "-bufsize",
+            &format!("{}k", kbps / 2),
+        ])
         .args(["-f", "rtsp", "-rtsp_transport", "tcp", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -357,7 +432,9 @@ mod tests {
         let mut frame = vec![0u8; v210::frame_bytes(w, h, false)];
         let stride = v210::line_bytes(w);
         // Y 502 (8-bit 126), Cb Cr 512.
-        let row: Vec<u16> = (0..2 * w).map(|s| if s % 2 == 1 { 502 } else { 512 }).collect();
+        let row: Vec<u16> = (0..2 * w)
+            .map(|s| if s % 2 == 1 { 502 } else { 512 })
+            .collect();
         for y in 0..h {
             v210::pack(&mut frame[y * stride..(y + 1) * stride], 0, &row);
         }
@@ -369,7 +446,8 @@ mod tests {
             tap.frame_done();
             tap.offer_preview(&frame);
             tap.offer_program(&frame);
-            let pics: Vec<Option<(&[u8], usize, usize)>> = (0..n).map(|_| Some((&frame[..], w, h))).collect();
+            let pics: Vec<Option<(&[u8], usize, usize)>> =
+                (0..n).map(|_| Some((&frame[..], w, h))).collect();
             for _ in 0..n {
                 tap.offer_sources(&pics);
             }
@@ -378,7 +456,11 @@ mod tests {
             for t in &layout.tiles {
                 let (x, y) = ((t.x + t.w / 2) as usize, (t.y + t.h / 2) as usize);
                 let v = mosaic[y * layout.width + x];
-                assert!((v as i32 - 126).abs() <= 1, "{n} sources, tile {}: {v}", t.id);
+                assert!(
+                    (v as i32 - 126).abs() <= 1,
+                    "{n} sources, tile {}: {v}",
+                    t.id
+                );
             }
         }
     }

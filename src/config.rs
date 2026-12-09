@@ -71,6 +71,8 @@ pub struct Config {
     pub gpu_flows_host: GpuFlowsHost,
     /// How long a frame waits for inputs' GPU copies (`MIXER_GPU_FLOWS_WAIT_US`)
     pub gpu_flows_wait_ns: u64,
+    /// When an input stops asking for an agent's copy (read offset ≤ 1)
+    pub gpu_flows_agent_drop: AgentDrop,
     pub audio: AudioMode,
     pub audio_channels: usize,
     pub preview_publish_url: Option<String>,
@@ -135,13 +137,58 @@ impl GpuFlowsHost {
         match v {
             None | Some("always") => Ok(GpuFlowsHost::Always),
             Some("on-demand") => Ok(GpuFlowsHost::OnDemand),
-            Some(v) => Err(format!("MIXER_GPU_FLOWS_HOST={v:?}: expected always or on-demand")),
+            Some(v) => Err(format!(
+                "MIXER_GPU_FLOWS_HOST={v:?}: expected always or on-demand"
+            )),
+        }
+    }
+}
+
+/// Whether an input stops asking for an agent's GPU copy of its flow
+/// (`MIXER_GPU_FLOWS_AGENT_DROP`, docs/gpu-backend.md §13). Only at a read
+/// offset of 0 or 1: an agent's copy is never waited for there, and its
+/// upload competes with the mixer's own uploads for the PCIe link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentDrop {
+    /// Kept as long as the input is read (as 2.7.0)
+    Never,
+    /// Dropped as soon as the copy is known to be an agent's
+    Always,
+    /// Dropped when fewer than this percentage of the grains read (over a
+    /// second, after the first) were in the copy in time
+    Below(u32),
+}
+
+impl AgentDrop {
+    pub fn parse(v: Option<&str>) -> Result<AgentDrop, String> {
+        match v {
+            None | Some("auto") => Ok(AgentDrop::Below(80)),
+            Some("never") => Ok(AgentDrop::Never),
+            Some("always") => Ok(AgentDrop::Always),
+            Some(v) => match v.trim_end_matches('%').parse::<u32>() {
+                Ok(p) if (1..=100).contains(&p) => Ok(AgentDrop::Below(p)),
+                _ => Err(format!("MIXER_GPU_FLOWS_AGENT_DROP={v:?}: expected auto, never, always or a percentage (1-100)")),
+            },
+        }
+    }
+
+    /// What applies at the read offset `read_offset` (grains): with slack
+    /// (2 and more) an agent's copy is waited for and always kept.
+    pub fn at_offset(self, read_offset: u64) -> AgentDrop {
+        if read_offset >= 2 {
+            AgentDrop::Never
+        } else {
+            self
         }
     }
 }
 
 fn var(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
@@ -176,9 +223,11 @@ fn is_set(name: &str) -> bool {
 impl Config {
     pub fn from_env() -> Result<Config, String> {
         let format = VideoFormat::parse(&var("MIXER_FORMAT").unwrap_or_else(|| "1080p50".into()))?;
-        let scan_path = PathBuf::from(var("MXL_DOMAIN_SCAN_PATH").unwrap_or_else(|| "/Volumes/mxl".into()));
+        let scan_path =
+            PathBuf::from(var("MXL_DOMAIN_SCAN_PATH").unwrap_or_else(|| "/Volumes/mxl".into()));
         let output_domain_dir = PathBuf::from(
-            var("MXL_OUTPUT_DOMAIN_DIR").unwrap_or_else(|| scan_path.join("vision-mixer").to_string_lossy().into()),
+            var("MXL_OUTPUT_DOMAIN_DIR")
+                .unwrap_or_else(|| scan_path.join("vision-mixer").to_string_lossy().into()),
         );
         let seed = var("NMOS_SEED").unwrap_or_else(|| "lm-mxl-mixer".into());
         let output_domain_id = mxl_nmos::ids::derive_id(&seed, "mxl-output-domain");
@@ -192,29 +241,42 @@ impl Config {
             None | Some("auto") => Backend::Auto,
             Some("cpu") => Backend::Cpu,
             Some("gpu") if cfg!(feature = "gpu") => Backend::Gpu,
-            Some("gpu") => return Err("MIXER_BACKEND=gpu: this build has no GPU support (cargo feature gpu)".into()),
+            Some("gpu") => {
+                return Err(
+                    "MIXER_BACKEND=gpu: this build has no GPU support (cargo feature gpu)".into(),
+                )
+            }
             Some(v) => return Err(format!("MIXER_BACKEND={v:?}: expected auto, cpu or gpu")),
         };
         let audio = match var("MIXER_AUDIO").as_deref() {
             None | Some("afv") => AudioMode::Afv,
             Some("passthrough") => AudioMode::Passthrough,
             Some("off") => AudioMode::Off,
-            Some(v) => return Err(format!("MIXER_AUDIO={v:?}: expected afv, passthrough or off")),
+            Some(v) => {
+                return Err(format!(
+                    "MIXER_AUDIO={v:?}: expected afv, passthrough or off"
+                ))
+            }
         };
-        let default_threads = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 4);
+        let default_threads =
+            (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 4);
         let label = var("MIXER_LABEL_PREFIX").unwrap_or_else(|| "VM".into());
         let l = crate::topology::LIMITS;
         let inputs = ranged("MIXER_INPUTS", 8, 1, l.inputs)?;
         if is_set("MIXER_KEY_INPUTS") {
             // 1.2: every input takes a fill + key (v210a); there are no key inputs of their own.
-            tracing::warn!("MIXER_KEY_INPUTS is not used any more: every input takes video with a key (v210a)");
+            tracing::warn!(
+                "MIXER_KEY_INPUTS is not used any more: every input takes video with a key (v210a)"
+            );
         }
         let mes = ranged("MIXER_MES", 1, 1, l.mes)?;
         let keyers_per_me = ranged("MIXER_KEYERS_PER_ME", 2, 0, l.keyers)?;
         let dsks = ranged("MIXER_DSKS", 2, 0, l.dsks)?;
         if is_set("MIXER_SUPERSOURCES") {
             // 2.0: SuperSources are scenes.
-            tracing::warn!("MIXER_SUPERSOURCES is not used any more: SuperSources are scenes (MIXER_SCENES)");
+            tracing::warn!(
+                "MIXER_SUPERSOURCES is not used any more: SuperSources are scenes (MIXER_SCENES)"
+            );
         }
         let scenes = ranged("MIXER_SCENES", 1, 0, l.scenes)?;
         let stills = ranged("MIXER_STILLS", 20, 0, l.stills)?;
@@ -266,10 +328,12 @@ impl Config {
             gpu_flows: GpuFlows::parse(var("MIXER_GPU_FLOWS").as_deref())?,
             gpu_flows_host: GpuFlowsHost::parse(var("MIXER_GPU_FLOWS_HOST").as_deref())?,
             gpu_flows_wait_ns: parse::<u64>("MIXER_GPU_FLOWS_WAIT_US", 1000)?.min(20_000) * 1000,
+            gpu_flows_agent_drop: AgentDrop::parse(var("MIXER_GPU_FLOWS_AGENT_DROP").as_deref())?,
             audio,
             audio_channels: ranged("MIXER_AUDIO_CHANNELS", 2, 1, 64)?,
             preview_publish_url: var("PREVIEW_PUBLISH_URL"),
-            preview_path_prefix: var("PREVIEW_PATH_PREFIX").unwrap_or_else(|| "vision-mixer".into()),
+            preview_path_prefix: var("PREVIEW_PATH_PREFIX")
+                .unwrap_or_else(|| "vision-mixer".into()),
             preview_whep_url: var("PREVIEW_WHEP_URL"),
             preview_hls_url: var("PREVIEW_HLS_URL"),
             mediamtx_api_url: var("MEDIAMTX_API_URL"),
@@ -277,7 +341,12 @@ impl Config {
             preview_kbps: ranged("PREVIEW_KBPS", 1500, 100, 20_000)? as u32,
             ffmpeg: var("PREVIEW_FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
             tsl_targets: var("TSL_TARGETS")
-                .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
                 .unwrap_or_default(),
             tsl_screen: parse("TSL_SCREEN", 0)?,
             log_level: var("LOG_LEVEL").unwrap_or_else(|| "info".into()),
@@ -314,8 +383,14 @@ mod tests {
         assert!(GpuFlows::parse(Some("on")).is_err());
         assert!(GpuFlows::parse(Some("Auto")).is_err());
         assert_eq!(GpuFlowsHost::parse(None), Ok(GpuFlowsHost::Always));
-        assert_eq!(GpuFlowsHost::parse(Some("always")), Ok(GpuFlowsHost::Always));
-        assert_eq!(GpuFlowsHost::parse(Some("on-demand")), Ok(GpuFlowsHost::OnDemand));
+        assert_eq!(
+            GpuFlowsHost::parse(Some("always")),
+            Ok(GpuFlowsHost::Always)
+        );
+        assert_eq!(
+            GpuFlowsHost::parse(Some("on-demand")),
+            Ok(GpuFlowsHost::OnDemand)
+        );
         assert!(GpuFlowsHost::parse(Some("never")).is_err());
         assert!(GpuFlowsHost::parse(Some("ondemand")).is_err());
     }

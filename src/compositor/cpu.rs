@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::job::{Compositor, Drawing, FrameJob, JobSrc, OutputDrawn, OutputSink, SrcRef, Sources, Target};
+use super::job::{
+    Compositor, Drawing, FrameJob, JobSrc, OutputDrawn, OutputSink, Sources, SrcRef, Target,
+};
 use super::mixer10::{Layer, Layer10, Mixer10};
 use super::pool::StripPool;
 use super::render10::Source10;
@@ -55,7 +57,10 @@ fn resolved<'a>(
     width: usize,
     height: usize,
 ) -> Vec<Layer10<'a>> {
-    layers.iter().map(|l| l.map_source(|s| resolve(s, sources, bufs, width, height))).collect()
+    layers
+        .iter()
+        .map(|l| l.map_source(|s| resolve(s, sources, bufs, width, height)))
+        .collect()
 }
 
 fn copy_frame(dst: &mut [u8], src: &[u8]) {
@@ -68,7 +73,12 @@ impl Compositor for CpuCompositor {
         "cpu"
     }
 
-    fn render(&mut self, job: &FrameJob, sources: &dyn Sources, sink: &mut dyn OutputSink) -> Vec<OutputDrawn> {
+    fn render(
+        &mut self,
+        job: &FrameJob,
+        sources: &dyn Sources,
+        sink: &mut dyn OutputSink,
+    ) -> Vec<OutputDrawn> {
         let (width, height) = (job.width, job.height);
         let frame_bytes = v210::frame_bytes(width, height, false);
         let CpuCompositor { pool, mixers, bufs } = self;
@@ -102,7 +112,15 @@ impl Compositor for CpuCompositor {
                     // Out of the map while drawn: a drawing never shows itself.
                     let mut buf = bufs.remove(target).unwrap_or_default();
                     let ls = resolved(layers, sources, bufs, width, height);
-                    let s = mixer.draw(&mut buf, width, height, &ls, *background, Some(pool), job.interval);
+                    let s = mixer.draw(
+                        &mut buf,
+                        width,
+                        height,
+                        &ls,
+                        *background,
+                        Some(pool),
+                        job.interval,
+                    );
                     drop(ls);
                     if let Some(o) = *output {
                         let ok = sink.write(o, &mut |p| copy_frame(p, &buf)).is_ok();
@@ -116,7 +134,9 @@ impl Compositor for CpuCompositor {
                     bufs.insert(*target, buf);
                 }
                 Target::Output(o) => {
-                    let base = over.as_ref().and_then(|(t, top)| grains.get(t).map(|g| (*g, top)));
+                    let base = over
+                        .as_ref()
+                        .and_then(|(t, top)| grains.get(t).map(|g| (*g, top)));
                     let mut stats = None;
                     let mut grain = None;
                     let r = sink.write(o, &mut |p| {
@@ -126,13 +146,29 @@ impl Compositor for CpuCompositor {
                                 // SAFETY: see `grains`.
                                 copy_frame(p, unsafe { std::slice::from_raw_parts(ptr, len) });
                                 let ls = resolved(top, sources, bufs, width, height);
-                                let mut s = mixer.draw(p, width, height, &ls, None, Some(pool), job.interval);
+                                let mut s = mixer.draw(
+                                    p,
+                                    width,
+                                    height,
+                                    &ls,
+                                    None,
+                                    Some(pool),
+                                    job.interval,
+                                );
                                 s.seconds = t.elapsed().as_secs_f64();
                                 s
                             }
                             None => {
                                 let ls = resolved(layers, sources, bufs, width, height);
-                                mixer.draw(p, width, height, &ls, *background, Some(pool), job.interval)
+                                mixer.draw(
+                                    p,
+                                    width,
+                                    height,
+                                    &ls,
+                                    *background,
+                                    Some(pool),
+                                    job.interval,
+                                )
                             }
                         };
                         stats = Some(s);

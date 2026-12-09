@@ -7,13 +7,13 @@
 
 use std::time::Instant;
 
+use super::color::{argb_to, Model, BT709};
 use super::config::PixelRect;
-use super::color::{BT709, Model, argb_to};
 use super::formats::SrcFormat;
 use super::layout::{Item, Plan};
 use super::pool::StripPool;
 use super::render::{
-    CacheMode, Canvas, CanvasFormat, Frame, LayerInput, LayerKey, Prepared, SourceFrame, render,
+    render, CacheMode, Canvas, CanvasFormat, Frame, LayerInput, LayerKey, Prepared, SourceFrame,
 };
 
 /// Native sample values of a frame (8-bit, or 10-bit for v210/P010) and
@@ -470,8 +470,8 @@ pub fn bench_scenario(
     pool: &StripPool,
 ) {
     use super::config::{CompositionBackground, CompositionLayer, LayerFit};
-    use super::layout::{MixerLayer, MixerLayout, SourceGeom, plan};
-    use super::render::{PixelCache, cache_view};
+    use super::layout::{plan, MixerLayer, MixerLayout, SourceGeom};
+    use super::render::{cache_view, PixelCache};
 
     let (cw, ch) = (1920usize, 1080usize);
     let layout = MixerLayout {
@@ -645,7 +645,7 @@ pub fn bench_scene(
     paced: Option<std::time::Duration>,
 ) -> SceneResult {
     use super::config::{CompositionBackground, CompositionLayer, LayerFit};
-    use super::layout::{MixerLayer, MixerLayout, SourceGeom, plan};
+    use super::layout::{plan, MixerLayer, MixerLayout, SourceGeom};
 
     let (cw, ch) = (1920usize, 1080usize);
     let layout = MixerLayout {
@@ -855,7 +855,7 @@ pub fn bench_compositions(
     pool: Option<&StripPool>,
 ) -> (Vec<CompositionResult>, f64) {
     use super::config::{CompositionBackground, CompositionLayer, LayerFit};
-    use super::layout::{MixerLayer, MixerLayout, SourceGeom, plan};
+    use super::layout::{plan, MixerLayer, MixerLayout, SourceGeom};
 
     let (cw, ch) = (1920usize, 1080usize);
     let mut canvases: Vec<OwnedCanvas> = comps

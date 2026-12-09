@@ -99,7 +99,10 @@ impl Store {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                let n = name.strip_prefix(prefix)?.strip_prefix('-')?.strip_suffix(".json")?;
+                let n = name
+                    .strip_prefix(prefix)?
+                    .strip_prefix('-')?
+                    .strip_suffix(".json")?;
                 n.parse::<usize>().ok()
             })
             .max()
@@ -123,12 +126,18 @@ impl Store {
                 let keep = |ext: &str, data: &[u8]| -> Result<(), String> {
                     let p = self.path(slot, ext);
                     let tmp = p.with_extension(format!("{ext}.tmp"));
-                    std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, &p)).map_err(|e| format!("{}: {e}", p.display()))
+                    std::fs::write(&tmp, data)
+                        .and_then(|_| std::fs::rename(&tmp, &p))
+                        .map_err(|e| format!("{}: {e}", p.display()))
                 };
                 keep("v210a", &still.frame)?;
                 keep("png", &still.thumb)?;
-                keep("json", &serde_json::to_vec_pretty(&still.info).unwrap_or_default())?;
-                std::fs::rename(&upload, self.path(slot, "src")).map_err(|e| format!("{}: {e}", upload.display()))?;
+                keep(
+                    "json",
+                    &serde_json::to_vec_pretty(&still.info).unwrap_or_default(),
+                )?;
+                std::fs::rename(&upload, self.path(slot, "src"))
+                    .map_err(|e| format!("{}: {e}", upload.display()))?;
                 Ok(still)
             }
             Err(e) => {
@@ -167,12 +176,19 @@ impl Store {
     pub fn load(&self, slots: std::ops::Range<usize>) -> Vec<Option<Still>> {
         slots
             .map(|slot| {
-                let info: StillInfo = serde_json::from_slice(&std::fs::read(self.path(slot, "json")).ok()?).ok()?;
+                let info: StillInfo =
+                    serde_json::from_slice(&std::fs::read(self.path(slot, "json")).ok()?).ok()?;
                 let want = v210::frame_bytes(self.width, self.height, true);
-                let frame = std::fs::read(self.path(slot, "v210a")).ok().filter(|f| f.len() == want);
+                let frame = std::fs::read(self.path(slot, "v210a"))
+                    .ok()
+                    .filter(|f| f.len() == want);
                 let thumb = std::fs::read(self.path(slot, "png")).unwrap_or_default();
                 match frame {
-                    Some(frame) => Some(Still { info, frame: frame.into(), thumb: thumb.into() }),
+                    Some(frame) => Some(Still {
+                        info,
+                        frame: frame.into(),
+                        thumb: thumb.into(),
+                    }),
                     None => {
                         let src = self.path(slot, "src");
                         let r = decode_rgba(&self.ffmpeg, &src, self.width, self.height);
@@ -180,7 +196,11 @@ impl Store {
                             Ok((rgba, _, _)) => {
                                 let (frame, _) = rgba_to_v210a(&rgba, self.width, self.height);
                                 let _ = std::fs::write(self.path(slot, "v210a"), &frame);
-                                Some(Still { info, frame: frame.into(), thumb: thumb.into() })
+                                Some(Still {
+                                    info,
+                                    frame: frame.into(),
+                                    thumb: thumb.into(),
+                                })
                             }
                             Err(e) => {
                                 tracing::warn!("media: still {}: {e}", slot + 1);
@@ -203,7 +223,8 @@ impl Store {
     /// Rename a still on disk.
     pub fn save_info(&self, slot: usize, info: &StillInfo) -> Result<(), String> {
         let p = self.path(slot, "json");
-        std::fs::write(&p, serde_json::to_vec_pretty(info).unwrap_or_default()).map_err(|e| format!("{}: {e}", p.display()))
+        std::fs::write(&p, serde_json::to_vec_pretty(info).unwrap_or_default())
+            .map_err(|e| format!("{}: {e}", p.display()))
     }
 }
 
@@ -228,7 +249,11 @@ fn ffmpeg(ffmpeg: &str, args: &[&str]) -> Result<(Vec<u8>, String), String> {
         .map_err(|e| format!("cannot run {ffmpeg}: {e}"))?;
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() || out.stdout.is_empty() {
-        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("not a picture");
+        let last = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("not a picture");
         return Err(format!("not a picture ffmpeg reads ({})", last.trim()));
     }
     Ok((out.stdout, err))
@@ -236,14 +261,40 @@ fn ffmpeg(ffmpeg: &str, args: &[&str]) -> Result<(Vec<u8>, String), String> {
 
 /// The picture in `file` as RGBA at `w` × `h` (its shape kept, centred,
 /// transparent around it) and its own size.
-pub fn decode_rgba(bin: &str, file: &Path, w: usize, h: usize) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn decode_rgba(
+    bin: &str,
+    file: &Path,
+    w: usize,
+    h: usize,
+) -> Result<(Vec<u8>, u32, u32), String> {
     let vf = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
     );
     let path = file.to_string_lossy();
-    let (data, err) = ffmpeg(bin, &["-v", "info", "-i", &path, "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])?;
+    let (data, err) = ffmpeg(
+        bin,
+        &[
+            "-v",
+            "info",
+            "-i",
+            &path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ],
+    )?;
     if data.len() < w * h * 4 {
-        return Err(format!("ffmpeg gave {} bytes, expected {}", data.len(), w * h * 4));
+        return Err(format!(
+            "ffmpeg gave {} bytes, expected {}",
+            data.len(),
+            w * h * 4
+        ));
     }
     let (sw, sh) = source_size(&err).unwrap_or((w as u32, h as u32));
     Ok((data[..w * h * 4].to_vec(), sw, sh))
@@ -251,7 +302,9 @@ pub fn decode_rgba(bin: &str, file: &Path, w: usize, h: usize) -> Result<(Vec<u8
 
 /// The input's picture size from ffmpeg's log (`Video: png, rgba(pc), 1920x1080`).
 pub(crate) fn source_size(log: &str) -> Option<(u32, u32)> {
-    let line = log.lines().find(|l| l.contains("Stream #0") && l.contains("Video:"))?;
+    let line = log
+        .lines()
+        .find(|l| l.contains("Stream #0") && l.contains("Video:"))?;
     line.split([',', ' ']).find_map(|t| {
         let (a, b) = t.split_once('x')?;
         Some((a.parse().ok()?, b.parse().ok()?))
@@ -262,7 +315,25 @@ pub(crate) fn source_size(log: &str) -> Option<(u32, u32)> {
 pub fn thumbnail(bin: &str, file: &Path) -> Result<Vec<u8>, String> {
     let vf = format!("scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease,format=rgba");
     let path = file.to_string_lossy();
-    Ok(ffmpeg(bin, &["-v", "error", "-i", &path, "-frames:v", "1", "-vf", &vf, "-f", "image2", "-c:v", "png", "pipe:1"])?.0)
+    Ok(ffmpeg(
+        bin,
+        &[
+            "-v",
+            "error",
+            "-i",
+            &path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "image2",
+            "-c:v",
+            "png",
+            "pipe:1",
+        ],
+    )?
+    .0)
 }
 
 /// RGBA (straight alpha, sRGB treated as BT.709) to a v210a frame: the
@@ -310,7 +381,11 @@ pub fn rgba_to_v210a(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, bool) {
             }
             x += 2;
         }
-        v210::pack(&mut fill[y * stride..(y + 1) * stride], 0, &samples[..2 * w]);
+        v210::pack(
+            &mut fill[y * stride..(y + 1) * stride],
+            0,
+            &samples[..2 * w],
+        );
         v210::pack(&mut key[y * kstride..(y + 1) * kstride], 0, &keys);
     }
     (out, alpha)
@@ -330,7 +405,11 @@ mod tests {
         let mut rgba = vec![0u8; w * h * 4];
         for x in 0..w {
             // White opaque on the left half, red half-transparent on the right.
-            let p = if x < 4 { [255, 255, 255, 255] } else { [255, 0, 0, 128] };
+            let p = if x < 4 {
+                [255, 255, 255, 255]
+            } else {
+                [255, 0, 0, 128]
+            };
             rgba[x * 4..x * 4 + 4].copy_from_slice(&p);
             rgba[(w + x) * 4..(w + x) * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
         }
@@ -371,7 +450,12 @@ mod tests {
         let (still, _) = rgba_to_v210a(&rgba, w, h);
         let white = argb_to_ycbcr10(0xFFFF_FFFF);
         let mut out = vec![0u8; v210::frame_bytes(w, h, false)];
-        let cfg = KeyerConfig { mode: KeyMode::Linear, clip: 0.0, gain: 1.0, ..Default::default() };
+        let cfg = KeyerConfig {
+            mode: KeyMode::Linear,
+            clip: 0.0,
+            gain: 1.0,
+            ..Default::default()
+        };
         let layers = vec![
             crate::compositor::mixer10::Layer10::color(0xFFFF_FFFF, 1.0),
             cfg.layer(Source10::new(&still, w, h, true).unwrap(), 1.0, true),
@@ -379,8 +463,16 @@ mod tests {
         Mixer10::new().draw(&mut out, w, h, &layers, Some(BLACK10), None, 1.0);
         let stride = v210::line_bytes(w);
         let luma = |x: usize, y: usize| v210::sample(&out[y * stride..(y + 1) * stride], 2 * x + 1);
-        assert_eq!(luma(10, 10), argb_to_ycbcr10(0xFF00_00FF)[0], "the still where it is opaque");
-        assert_eq!(luma(80, 10), white[0], "what is under it where it is transparent");
+        assert_eq!(
+            luma(10, 10),
+            argb_to_ycbcr10(0xFF00_00FF)[0],
+            "the still where it is opaque"
+        );
+        assert_eq!(
+            luma(80, 10),
+            white[0],
+            "what is under it where it is transparent"
+        );
     }
 
     #[test]
@@ -408,14 +500,31 @@ mod tests {
         std::fs::create_dir_all(&store.dir).unwrap();
         // A 4:3 red picture: pillarboxed (transparent at the sides).
         let st = Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "lavfi", "-i", "color=red:s=40x30", "-frames:v", "1", "-y"])
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=40x30",
+                "-frames:v",
+                "1",
+                "-y",
+            ])
             .arg(store.upload_path(0).with_extension("png"))
             .status()
             .unwrap();
         assert!(st.success());
-        std::fs::rename(store.upload_path(0).with_extension("png"), store.upload_path(0)).unwrap();
+        std::fs::rename(
+            store.upload_path(0).with_extension("png"),
+            store.upload_path(0),
+        )
+        .unwrap();
         let still = store.import(0, "/tmp/red.png").unwrap();
-        assert_eq!((still.info.width, still.info.height, still.info.alpha), (40, 30, true));
+        assert_eq!(
+            (still.info.width, still.info.height, still.info.alpha),
+            (40, 30, true)
+        );
         assert_eq!(still.info.name, "red.png");
         assert!(still.thumb.starts_with(b"\x89PNG"));
         let loaded = store.load(0..2);

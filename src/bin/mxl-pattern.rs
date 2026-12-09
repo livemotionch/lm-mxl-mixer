@@ -29,7 +29,14 @@ use lm_mxl_mixer::mxlio::{self, domain, flowdef, Clock, Instance};
 /// The colour of flow `i` (distinct hues).
 pub fn colour(i: usize) -> u32 {
     const C: [u32; 8] = [
-        0xFFC0_2020, 0xFF20_A020, 0xFF20_40C0, 0xFFC0_C020, 0xFF20_B0B0, 0xFFB0_20B0, 0xFFE0_8020, 0xFF80_8080,
+        0xFFC0_2020,
+        0xFF20_A020,
+        0xFF20_40C0,
+        0xFFC0_C020,
+        0xFF20_B0B0,
+        0xFFB0_20B0,
+        0xFFE0_8020,
+        0xFF80_8080,
     ];
     C[i % 8] ^ (((i / 8) as u32 * 0x30) << 8)
 }
@@ -47,7 +54,15 @@ fn key_at(x: usize, y: usize, w: usize, h: usize) -> u16 {
     }
 }
 
-fn frame(i: usize, t: usize, frames: usize, w: usize, h: usize, key: bool, premultiplied: bool) -> Vec<u8> {
+fn frame(
+    i: usize,
+    t: usize,
+    frames: usize,
+    w: usize,
+    h: usize,
+    key: bool,
+    premultiplied: bool,
+) -> Vec<u8> {
     let mut bytes = vec![0u8; v210::frame_bytes(w, h, key)];
     let stride = v210::line_bytes(w);
     let bg = argb_to_ycbcr10(colour(i));
@@ -65,7 +80,9 @@ fn frame(i: usize, t: usize, frames: usize, w: usize, h: usize, key: bool, premu
             if key && premultiplied {
                 // Both pixels of a pair have the same key here.
                 let a = (key_at(x, y, w, h) as u32 - 64) * 32768 / 876;
-                let pm = |v: u16, b: u32| (b as i32 + (((v as i32 - b as i32) * a as i32 + 16384) >> 15)) as u16;
+                let pm = |v: u16, b: u32| {
+                    (b as i32 + (((v as i32 - b as i32) * a as i32 + 16384) >> 15)) as u16
+                };
                 c = [pm(c[0], 64), pm(c[1], 512), pm(c[2], 512)];
             }
             row[2 * x] = c[1];
@@ -91,7 +108,13 @@ fn frame(i: usize, t: usize, frames: usize, w: usize, h: usize, key: bool, premu
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut dir = None;
-    let (mut flows, mut format, mut key, mut label, mut seed) = (1usize, "1080p50".to_string(), false, "Pattern".to_string(), None);
+    let (mut flows, mut format, mut key, mut label, mut seed) = (
+        1usize,
+        "1080p50".to_string(),
+        false,
+        "Pattern".to_string(),
+        None,
+    );
     let mut with_audio = false;
     let mut premultiplied = false;
     let mut it = args.iter().skip(1);
@@ -107,7 +130,9 @@ fn main() {
             d => dir = Some(PathBuf::from(d)),
         }
     }
-    let dir = dir.expect("usage: mxl-pattern <domain dir> [--flows N] [--format 1080p50] [--key] [--label L]");
+    let dir = dir.expect(
+        "usage: mxl-pattern <domain dir> [--flows N] [--format 1080p50] [--key] [--label L]",
+    );
     let f = flowdef::VideoFormat::parse(&format).expect("format");
     let seed = seed.unwrap_or_else(|| label.clone());
     let api = mxlio::load().expect("libmxl");
@@ -134,12 +159,22 @@ fn main() {
         if with_audio {
             let aid = mxl_nmos::ids::derive_id(&seed, &format!("audio-{i}"));
             let al = format!("{label} {} Audio", i + 1);
-            let def = flowdef::audio(aid, &al, "mxl-pattern test tone (constant level)", &label, 2);
+            let def = flowdef::audio(
+                aid,
+                &al,
+                "mxl-pattern test tone (constant level)",
+                &label,
+                2,
+            );
             let (aw, _) = inst.writer(&def).expect("audio writer");
             println!("{} {al}", aw.id());
             audio_writers.push((aw, (i + 1) as f32 / 10.0));
         }
-        pictures.push((0..frames_per).map(|t| frame(i, t, frames_per, w, h, key, premultiplied)).collect::<Vec<_>>());
+        pictures.push(
+            (0..frames_per)
+                .map(|t| frame(i, t, frames_per, w, h, key, premultiplied))
+                .collect::<Vec<_>>(),
+        );
     }
     // SIGTERM and SIGINT are blocked here and taken by a waiting thread
     // (which inherits the mask); the loop checks the flag every frame.

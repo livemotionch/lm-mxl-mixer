@@ -91,7 +91,10 @@ fn print(name: &str, t: Timing) {
     } else {
         format!("  {:>5.1}% of a core at 50p", t.avg / 20.0 * 100.0)
     };
-    println!("{name:<52} {:>7.3} ms best {:>7.3} ms avg{share}", t.best, t.avg);
+    println!(
+        "{name:<52} {:>7.3} ms best {:>7.3} ms avg{share}",
+        t.best, t.avg
+    );
 }
 
 fn main() {
@@ -192,9 +195,18 @@ fn main() {
     let full_b = Layer10::full(sb);
     scene("cut", &[full_a.clone()], false);
     scene("mix", &[full_a.clone(), full_b.clone().opacity(0.5)], false);
-    scene("dip", &[full_a.clone(), Layer10::color(0xFF00_0000, 0.4)], false);
+    scene(
+        "dip",
+        &[full_a.clone(), Layer10::color(0xFF00_0000, 0.4)],
+        false,
+    );
     let mut wipe = full_b.clone();
-    wipe.clip = Some(lm_mxl_mixer::compositor::config::PixelRect { x: 0, y: 0, width: 701, height: H as i32 });
+    wipe.clip = Some(lm_mxl_mixer::compositor::config::PixelRect {
+        x: 0,
+        y: 0,
+        width: 701,
+        height: H as i32,
+    });
     scene("wipe hard (clip)", &[full_a.clone(), wipe], false);
     let mut iris = full_b.clone();
     iris.mask = Some(WipeMask {
@@ -216,13 +228,29 @@ fn main() {
     scene("push (moved, not word aligned)", &[odd_b, odd_a], false);
     let mut dsk = Layer10::full(sk);
     dsk.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
-    scene("cut + DSK lower third (v210a key)", &[full_a.clone(), dsk.clone()], false);
-    scene("cut + DSK lower third at 50% (fading)", &[full_a.clone(), dsk.clone().opacity(0.5)], false);
+    scene(
+        "cut + DSK lower third (v210a key)",
+        &[full_a.clone(), dsk.clone()],
+        false,
+    );
+    scene(
+        "cut + DSK lower third at 50% (fading)",
+        &[full_a.clone(), dsk.clone().opacity(0.5)],
+        false,
+    );
     // The same graphic with a premultiplied fill (a CG on a fill+key pair).
     let mut dsk_pm = dsk.clone();
     dsk_pm.source = dsk_pm.source.map(|s| s.with_premultiplied(true));
-    scene("cut + DSK lower third premultiplied", &[full_a.clone(), dsk_pm.clone()], false);
-    scene("cut + DSK lower third premultiplied at 50%", &[full_a.clone(), dsk_pm.clone().opacity(0.5)], false);
+    scene(
+        "cut + DSK lower third premultiplied",
+        &[full_a.clone(), dsk_pm.clone()],
+        false,
+    );
+    scene(
+        "cut + DSK lower third premultiplied at 50%",
+        &[full_a.clone(), dsk_pm.clone().opacity(0.5)],
+        false,
+    );
     let mut luma = full_b.clone();
     luma.keying = Keying::Luma(KeyShape::luma(0.5, 0.1, false));
     scene("cut + full-screen luma key", &[full_a.clone(), luma], false);
@@ -258,7 +286,12 @@ fn main() {
     );
     let quad: Vec<Layer10> = (0..4)
         .map(|i| {
-            let mut l = pip((i % 2) as f64 * 0.5, (i / 2) as f64 * 0.5, 0.5, if i % 2 == 0 { sa_static } else { sb_static });
+            let mut l = pip(
+                (i % 2) as f64 * 0.5,
+                (i / 2) as f64 * 0.5,
+                0.5,
+                if i % 2 == 0 { sa_static } else { sb_static },
+            );
             l.layer.border.width = 0;
             l
         })
@@ -268,10 +301,18 @@ fn main() {
     let sk_static: Source10<'static> = unsafe { std::mem::transmute(sk) };
     let mut keyed_pip = pip(0.1, 0.3, 0.6, sk_static);
     keyed_pip.keying = Keying::Linear(KeyShape::linear(0.0, 1.0, false));
-    scene("cut + keyed v210a box 0.6 (fractional)", &[full_a.clone(), keyed_pip.clone()], false);
+    scene(
+        "cut + keyed v210a box 0.6 (fractional)",
+        &[full_a.clone(), keyed_pip.clone()],
+        false,
+    );
     let mut keyed_pip_pm = keyed_pip;
     keyed_pip_pm.source = keyed_pip_pm.source.map(|s| s.with_premultiplied(true));
-    scene("cut + keyed v210a box 0.6 premultiplied", &[full_a.clone(), keyed_pip_pm], false);
+    scene(
+        "cut + keyed v210a box 0.6 premultiplied",
+        &[full_a.clone(), keyed_pip_pm],
+        false,
+    );
     scene("quad split (4 × 1:2)", &quad, false);
     scene("quad split (4 × 1:2)", &quad, true);
     // The preview mosaic (the 8-bit engine): PVW, PGM and two source
@@ -280,10 +321,18 @@ fn main() {
         for n in [8usize, 16] {
             let ids: Vec<String> = (0..n).map(|i| format!("in-{}", i + 1)).collect();
             let (tx, rx) = lm_mxl_mixer::preview::channel();
-            let mut tap = lm_mxl_mixer::preview::Tap::new(lm_mxl_mixer::preview::layout(&ids), 1.0, 1, W, H, tx);
+            let mut tap = lm_mxl_mixer::preview::Tap::new(
+                lm_mxl_mixer::preview::layout(&ids),
+                1.0,
+                1,
+                W,
+                H,
+                tx,
+            );
             tap.frame_done();
-            let pics: Vec<Option<(&[u8], usize, usize)>> =
-                (0..n).map(|i| Some((if i % 2 == 0 { &a[..] } else { &b[..] }, W, H))).collect();
+            let pics: Vec<Option<(&[u8], usize, usize)>> = (0..n)
+                .map(|i| Some((if i % 2 == 0 { &a[..] } else { &b[..] }, W, H)))
+                .collect();
             print(
                 &format!("preview mosaic frame, {n} sources (PVW, PGM, 2 tiles)"),
                 time(frames, || {
@@ -325,7 +374,11 @@ fn main() {
             }
         }
     }
-    let mut heavy = vec![full_a.clone(), full_b.clone().opacity(0.5), pip(0.65, 0.05, 0.3, sb_static)];
+    let mut heavy = vec![
+        full_a.clone(),
+        full_b.clone().opacity(0.5),
+        pip(0.65, 0.05, 0.3, sb_static),
+    ];
     heavy.push(dsk.clone());
     scene("mix + PiP 0.3 + DSK", &heavy, false);
     scene("mix + PiP 0.3 + DSK", &heavy, true);

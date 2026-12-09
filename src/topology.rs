@@ -52,9 +52,13 @@ impl Ids {
     }
     fn check(&self, what: &str, min: usize) -> Result<(), String> {
         if self.0.len() < min || self.0.len() > MAX_EACH {
-            return Err(format!("{what}: {min}–{MAX_EACH} of them, not {}", self.0.len()));
+            return Err(format!(
+                "{what}: {min}–{MAX_EACH} of them, not {}",
+                self.0.len()
+            ));
         }
-        if self.0.first().is_some_and(|&n| n == 0) || self.0.last().is_some_and(|&n| n > MAX_NUMBER) {
+        if self.0.first().is_some_and(|&n| n == 0) || self.0.last().is_some_and(|&n| n > MAX_NUMBER)
+        {
             return Err(format!("{what}: numbers 1–{MAX_NUMBER}"));
         }
         if self.0.windows(2).any(|w| w[0] >= w[1]) {
@@ -149,7 +153,13 @@ impl Topology {
     pub fn from_config(c: &Config) -> Topology {
         Topology {
             inputs: Ids::upto(c.inputs),
-            mes: vec![MeShape { keyers: Ids::upto(c.keyers_per_me), dsks: Ids::upto(c.dsks) }; c.mes],
+            mes: vec![
+                MeShape {
+                    keyers: Ids::upto(c.keyers_per_me),
+                    dsks: Ids::upto(c.dsks)
+                };
+                c.mes
+            ],
             media_players: Ids::upto(c.media_players),
             scenes: Ids::upto(c.scenes),
         }
@@ -158,7 +168,10 @@ impl Topology {
     /// ME `m` (0-based) with keyers 1…`keyers` and DSKs 1…`dsks`.
     pub fn keyers_and_dsks(&mut self, m: usize, keyers: usize, dsks: usize) {
         if let Some(s) = self.mes.get_mut(m) {
-            *s = MeShape { keyers: Ids::upto(keyers), dsks: Ids::upto(dsks) };
+            *s = MeShape {
+                keyers: Ids::upto(keyers),
+                dsks: Ids::upto(dsks),
+            };
         }
     }
 
@@ -196,7 +209,10 @@ impl Topology {
             saved
                 .mes
                 .iter()
-                .map(|m| MeShape { keyers: Ids::upto(m.keyers.len()), dsks: Ids::upto(m.dsks.len()) })
+                .map(|m| MeShape {
+                    keyers: Ids::upto(m.keyers.len()),
+                    dsks: Ids::upto(m.dsks.len()),
+                })
                 .collect()
         };
         let mes = match (env.mes, env.keyers_per_me, env.dsks) {
@@ -205,7 +221,10 @@ impl Topology {
                 let n = n.unwrap_or(mes.len());
                 (0..n)
                     .map(|m| {
-                        let was = mes.get(m).cloned().unwrap_or_else(|| defaults.mes[0].clone());
+                        let was = mes
+                            .get(m)
+                            .cloned()
+                            .unwrap_or_else(|| defaults.mes[0].clone());
                         MeShape {
                             keyers: k.map(Ids::upto).unwrap_or(was.keyers),
                             dsks: d.map(Ids::upto).unwrap_or(was.dsks),
@@ -214,7 +233,9 @@ impl Topology {
                     .collect()
             }
         };
-        let or_saved = |env: Option<usize>, saved: usize, default: usize| env.unwrap_or(if saved > 0 { saved } else { default });
+        let or_saved = |env: Option<usize>, saved: usize, default: usize| {
+            env.unwrap_or(if saved > 0 { saved } else { default })
+        };
         let t = Topology {
             inputs: Ids::upto(or_saved(env.inputs, count("in-"), defaults.inputs.len())),
             mes,
@@ -274,8 +295,16 @@ impl Topology {
     pub fn describe_change(&self, new: &Topology) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut ids = |what: &str, a: &Ids, b: &Ids| {
-            let added: Vec<String> = b.iter().filter(|n| !a.contains(*n)).map(|n| n.to_string()).collect();
-            let gone: Vec<String> = a.iter().filter(|n| !b.contains(*n)).map(|n| n.to_string()).collect();
+            let added: Vec<String> = b
+                .iter()
+                .filter(|n| !a.contains(*n))
+                .map(|n| n.to_string())
+                .collect();
+            let gone: Vec<String> = a
+                .iter()
+                .filter(|n| !b.contains(*n))
+                .map(|n| n.to_string())
+                .collect();
             if !added.is_empty() {
                 parts.push(format!("{what} +{}", added.join(",")));
             }
@@ -337,13 +366,20 @@ impl EnvSizes {
 pub fn at_start(saved: Option<&Saved>, config: &Config, media: &Path) -> (Topology, &'static str) {
     let defaults = Topology::from_config(config);
     match saved {
-        Some(Saved { topology: Some(t), .. }) => {
+        Some(Saved {
+            topology: Some(t), ..
+        }) => {
             if config.env_sizes.any() {
-                tracing::info!("topology: the saved one; MIXER_* sizes only apply at the first start");
+                tracing::info!(
+                    "topology: the saved one; MIXER_* sizes only apply at the first start"
+                );
             }
             (t.clone().clamped(), "saved")
         }
-        Some(s) => (Topology::infer(s, &config.env_sizes, &defaults, media), "the last run's state"),
+        Some(s) => (
+            Topology::infer(s, &config.env_sizes, &defaults, media),
+            "the last run's state",
+        ),
         None => (defaults, "the environment"),
     }
 }
@@ -357,7 +393,10 @@ mod tests {
     fn base() -> Topology {
         Topology {
             inputs: Ids::upto(8),
-            mes: vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(2) }],
+            mes: vec![MeShape {
+                keyers: Ids::upto(2),
+                dsks: Ids::upto(2),
+            }],
             media_players: Ids::upto(2),
             scenes: Ids::upto(1),
         }
@@ -381,14 +420,42 @@ mod tests {
         std::fs::write(dir.join("still-31.json"), "{}").unwrap();
         let t = Topology::infer(&saved, &EnvSizes::default(), &base(), &dir);
         assert_eq!(t.inputs, Ids::upto(3));
-        assert_eq!(t.mes, vec![MeShape { keyers: Ids::upto(3), dsks: Ids::upto(1) }, MeShape { keyers: Ids::upto(1), dsks: Ids::upto(0) }]);
+        assert_eq!(
+            t.mes,
+            vec![
+                MeShape {
+                    keyers: Ids::upto(3),
+                    dsks: Ids::upto(1)
+                },
+                MeShape {
+                    keyers: Ids::upto(1),
+                    dsks: Ids::upto(0)
+                }
+            ]
+        );
         assert_eq!(t.scenes, Ids::upto(0));
         assert_eq!(t.media_players, Ids::upto(1));
         // The environment's counts win.
-        let env = EnvSizes { inputs: Some(12), keyers_per_me: Some(2), ..Default::default() };
+        let env = EnvSizes {
+            inputs: Some(12),
+            keyers_per_me: Some(2),
+            ..Default::default()
+        };
         let t = Topology::infer(&saved, &env, &base(), &dir);
         assert_eq!(t.inputs, Ids::upto(12));
-        assert_eq!(t.mes, vec![MeShape { keyers: Ids::upto(2), dsks: Ids::upto(1) }, MeShape { keyers: Ids::upto(2), dsks: Ids::upto(0) }]);
+        assert_eq!(
+            t.mes,
+            vec![
+                MeShape {
+                    keyers: Ids::upto(2),
+                    dsks: Ids::upto(1)
+                },
+                MeShape {
+                    keyers: Ids::upto(2),
+                    dsks: Ids::upto(0)
+                }
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -400,27 +467,78 @@ mod tests {
         assert_eq!(t.mes[0].keyers, Ids(vec![1, 3]));
         assert!(t.check().is_ok());
         assert_eq!(t.source_ids(), ["in-1", "in-2", "in-3", "mp-1", "mp-2"]);
-        assert_eq!(serde_json::to_value(&t).unwrap()["inputs"], serde_json::json!([1, 2, 3]));
+        assert_eq!(
+            serde_json::to_value(&t).unwrap()["inputs"],
+            serde_json::json!([1, 2, 3])
+        );
         assert_eq!(t.mes[0].keyers.next(), 4);
         assert_eq!(Ids::default().next(), 1);
         // Ascending, each once, numbers from 1.
         for bad in [vec![2, 1], vec![1, 1], vec![0, 1], vec![1, MAX_NUMBER + 1]] {
-            assert!(Topology { inputs: Ids(bad.clone()), ..t.clone() }.check().is_err(), "{bad:?}");
+            assert!(
+                Topology {
+                    inputs: Ids(bad.clone()),
+                    ..t.clone()
+                }
+                .check()
+                .is_err(),
+                "{bad:?}"
+            );
         }
-        assert_eq!(Topology { inputs: Ids(vec![3, 1, 3, 0]), ..t.clone() }.clamped().inputs, Ids(vec![1, 3]));
+        assert_eq!(
+            Topology {
+                inputs: Ids(vec![3, 1, 3, 0]),
+                ..t.clone()
+            }
+            .clamped()
+            .inputs,
+            Ids(vec![1, 3])
+        );
     }
 
     #[test]
     fn checks_limits() {
         assert!(base().check().is_ok());
-        assert!(Topology { inputs: Ids::upto(0), ..base() }.check().is_err());
-        assert!(Topology { mes: vec![], ..base() }.check().is_err());
+        assert!(Topology {
+            inputs: Ids::upto(0),
+            ..base()
+        }
+        .check()
+        .is_err());
+        assert!(Topology {
+            mes: vec![],
+            ..base()
+        }
+        .check()
+        .is_err());
         // No limit of the mixer's own: 40 inputs, 6 MEs with 8 keys each.
-        assert!(Topology { inputs: Ids::upto(40), mes: vec![MeShape { keyers: Ids::upto(8), dsks: Ids::upto(6) }; 6], scenes: Ids::upto(4), media_players: Ids::upto(8), ..base() }.check().is_ok());
-        assert!(Topology { inputs: Ids::upto(MAX_EACH + 1), ..base() }.check().is_err());
+        assert!(Topology {
+            inputs: Ids::upto(40),
+            mes: vec![
+                MeShape {
+                    keyers: Ids::upto(8),
+                    dsks: Ids::upto(6)
+                };
+                6
+            ],
+            scenes: Ids::upto(4),
+            media_players: Ids::upto(8),
+            ..base()
+        }
+        .check()
+        .is_ok());
+        assert!(Topology {
+            inputs: Ids::upto(MAX_EACH + 1),
+            ..base()
+        }
+        .check()
+        .is_err());
         assert_eq!(
             base().source_ids(),
-            ["in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "mp-1", "mp-2", "scene-1"]
+            [
+                "in-1", "in-2", "in-3", "in-4", "in-5", "in-6", "in-7", "in-8", "mp-1", "mp-2",
+                "scene-1"
+            ]
         );
     }
 }

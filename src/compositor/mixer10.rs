@@ -135,7 +135,11 @@ impl Threading {
             self.parallel = if self.parallel {
                 seconds >= 0.5 * interval
             } else {
-                self.slow = if seconds > 0.7 * interval { self.slow + 1 } else { 0 };
+                self.slow = if seconds > 0.7 * interval {
+                    self.slow + 1
+                } else {
+                    0
+                };
                 self.slow >= SLOW_IN_A_ROW
             };
             if self.parallel {
@@ -234,7 +238,11 @@ impl Mixer10 {
             let Some(src) = &layers[*index].source else {
                 continue;
             };
-            let crop = crop_rect(&layers[*index].layer.crop, src.width as u32, src.height as u32);
+            let crop = crop_rect(
+                &layers[*index].layer.crop,
+                src.width as u32,
+                src.height as u32,
+            );
             let key = LayerKey10 {
                 width: src.width,
                 height: src.height,
@@ -244,7 +252,10 @@ impl Mixer10 {
             stats.layers += 1;
             let slot = &mut self.prepared[*index];
             if slot.as_ref().is_none_or(|p| p.key != key) {
-                *slot = Some(Box::new(Prepared10::with_options(key, self.decimate.unwrap_or_else(super::render10::decimate))));
+                *slot = Some(Box::new(Prepared10::with_options(
+                    key,
+                    self.decimate.unwrap_or_else(super::render10::decimate),
+                )));
                 stats.tables_built += 1;
             }
         }

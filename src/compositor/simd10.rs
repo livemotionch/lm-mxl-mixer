@@ -114,8 +114,14 @@ pub unsafe fn pack_words_ssse3(inp: &[u16], dst: &mut [u8]) -> usize {
     let rounds = words / 4;
     unsafe {
         let m = _mm_set1_epi32(M);
-        let (a0, a1, b0, b1, c0, c1) =
-            (ld(&P_F0_0), ld(&P_F0_1), ld(&P_F1_0), ld(&P_F1_1), ld(&P_F2_0), ld(&P_F2_1));
+        let (a0, a1, b0, b1, c0, c1) = (
+            ld(&P_F0_0),
+            ld(&P_F0_1),
+            ld(&P_F1_0),
+            ld(&P_F1_1),
+            ld(&P_F2_0),
+            ld(&P_F2_1),
+        );
         for r in 0..rounds {
             let p = inp.as_ptr().add(12 * r);
             let i0 = _mm_loadu_si128(p as *const __m128i);
@@ -124,7 +130,10 @@ pub unsafe fn pack_words_ssse3(inp: &[u16], dst: &mut [u8]) -> usize {
             let f1 = _mm_or_si128(_mm_shuffle_epi8(i0, b0), _mm_shuffle_epi8(i1, b1));
             let f2 = _mm_or_si128(_mm_shuffle_epi8(i0, c0), _mm_shuffle_epi8(i1, c1));
             let w = _mm_or_si128(
-                _mm_or_si128(_mm_and_si128(f0, m), _mm_slli_epi32(_mm_and_si128(f1, m), 10)),
+                _mm_or_si128(
+                    _mm_and_si128(f0, m),
+                    _mm_slli_epi32(_mm_and_si128(f1, m), 10),
+                ),
                 _mm_slli_epi32(_mm_and_si128(f2, m), 20),
             );
             _mm_storeu_si128(dst.as_mut_ptr().add(16 * r) as *mut __m128i, w);
@@ -139,8 +148,14 @@ pub unsafe fn pack_words_avx2(inp: &[u16], dst: &mut [u8]) -> usize {
     let rounds = words / 8;
     unsafe {
         let m = _mm256_set1_epi32(M);
-        let (a0, a1, b0, b1, c0, c1) =
-            (ld2(&P_F0_0), ld2(&P_F0_1), ld2(&P_F1_0), ld2(&P_F1_1), ld2(&P_F2_0), ld2(&P_F2_1));
+        let (a0, a1, b0, b1, c0, c1) = (
+            ld2(&P_F0_0),
+            ld2(&P_F0_1),
+            ld2(&P_F1_0),
+            ld2(&P_F1_1),
+            ld2(&P_F2_0),
+            ld2(&P_F2_1),
+        );
         for r in 0..rounds {
             let p = inp.as_ptr().add(24 * r);
             let i0 = _mm256_set_m128i(
@@ -182,15 +197,24 @@ pub unsafe fn mix_words_ssse3(dst: &mut [u8], src: &[u8], a: u32) -> usize {
             let d = _mm_loadu_si128(dp);
             let s = _mm_loadu_si128(src.as_ptr().add(16 * r) as *const __m128i);
             // Fields 0 and 2 in the 16-bit halves; field 1 alone.
-            let d02 = _mm_or_si128(_mm_and_si128(d, m), _mm_and_si128(_mm_srli_epi32(d, 4), mhi));
-            let s02 = _mm_or_si128(_mm_and_si128(s, m), _mm_and_si128(_mm_srli_epi32(s, 4), mhi));
+            let d02 = _mm_or_si128(
+                _mm_and_si128(d, m),
+                _mm_and_si128(_mm_srli_epi32(d, 4), mhi),
+            );
+            let s02 = _mm_or_si128(
+                _mm_and_si128(s, m),
+                _mm_and_si128(_mm_srli_epi32(s, 4), mhi),
+            );
             let d1 = _mm_and_si128(_mm_srli_epi32(d, 10), m);
             let s1 = _mm_and_si128(_mm_srli_epi32(s, 10), m);
             let r02 = _mm_add_epi16(d02, _mm_mulhrs_epi16(_mm_sub_epi16(s02, d02), av));
             let r1 = _mm_add_epi16(d1, _mm_mulhrs_epi16(_mm_sub_epi16(s1, d1), av));
             let lo = _mm_and_si128(r02, m);
             let hi = _mm_slli_epi32(_mm_srli_epi32(r02, 16), 20);
-            let w = _mm_or_si128(_mm_or_si128(lo, hi), _mm_slli_epi32(_mm_and_si128(r1, m), 10));
+            let w = _mm_or_si128(
+                _mm_or_si128(lo, hi),
+                _mm_slli_epi32(_mm_and_si128(r1, m), 10),
+            );
             _mm_storeu_si128(dp, w);
         }
     }
@@ -244,8 +268,14 @@ pub unsafe fn blend16_ssse3(dst: &mut [u16], src: &[u16], alpha: &[u16]) -> usiz
             let dp = dst.as_mut_ptr().add(8 * r) as *mut __m128i;
             let d = _mm_loadu_si128(dp);
             let s = _mm_loadu_si128(src.as_ptr().add(8 * r) as *const __m128i);
-            let a = _mm_min_epu16(_mm_loadu_si128(alpha.as_ptr().add(8 * r) as *const __m128i), cap);
-            _mm_storeu_si128(dp, _mm_add_epi16(d, _mm_mulhrs_epi16(_mm_sub_epi16(s, d), a)));
+            let a = _mm_min_epu16(
+                _mm_loadu_si128(alpha.as_ptr().add(8 * r) as *const __m128i),
+                cap,
+            );
+            _mm_storeu_si128(
+                dp,
+                _mm_add_epi16(d, _mm_mulhrs_epi16(_mm_sub_epi16(s, d), a)),
+            );
         }
     }
     8 * rounds
@@ -265,7 +295,10 @@ pub unsafe fn blend16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16]) -> usize
                 _mm256_loadu_si256(alpha.as_ptr().add(16 * r) as *const __m256i),
                 cap,
             );
-            _mm256_storeu_si256(dp, _mm256_add_epi16(d, _mm256_mulhrs_epi16(_mm256_sub_epi16(s, d), a)));
+            _mm256_storeu_si256(
+                dp,
+                _mm256_add_epi16(d, _mm256_mulhrs_epi16(_mm256_sub_epi16(s, d), a)),
+            );
         }
     }
     16 * rounds
@@ -276,7 +309,12 @@ pub unsafe fn blend16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16]) -> usize
 /// black 512 / 64 for even / odd samples (the slices start at a chroma
 /// sample). Returns the samples done.
 #[target_feature(enable = "ssse3,sse4.1")]
-pub unsafe fn premul16_ssse3(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Option<&[u16]>) -> usize {
+pub unsafe fn premul16_ssse3(
+    dst: &mut [u16],
+    src: &[u16],
+    alpha: &[u16],
+    m: Option<&[u16]>,
+) -> usize {
     let mut n = dst.len().min(src.len()).min(alpha.len());
     if let Some(m) = m {
         n = n.min(m.len());
@@ -290,10 +328,16 @@ pub unsafe fn premul16_ssse3(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Opt
             let dp = dst.as_mut_ptr().add(8 * r) as *mut __m128i;
             let d = _mm_loadu_si128(dp);
             let s = _mm_loadu_si128(src.as_ptr().add(8 * r) as *const __m128i);
-            let a = _mm_min_epu16(_mm_loadu_si128(alpha.as_ptr().add(8 * r) as *const __m128i), cap);
+            let a = _mm_min_epu16(
+                _mm_loadu_si128(alpha.as_ptr().add(8 * r) as *const __m128i),
+                cap,
+            );
             let mut f = _mm_sub_epi16(s, black);
             if let Some(m) = m {
-                let mv = _mm_min_epu16(_mm_loadu_si128(m.as_ptr().add(8 * r) as *const __m128i), cap);
+                let mv = _mm_min_epu16(
+                    _mm_loadu_si128(m.as_ptr().add(8 * r) as *const __m128i),
+                    cap,
+                );
                 f = _mm_mulhrs_epi16(f, mv);
             }
             let t = _mm_mulhrs_epi16(_mm_sub_epi16(d, black), a);
@@ -305,7 +349,12 @@ pub unsafe fn premul16_ssse3(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Opt
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn premul16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Option<&[u16]>) -> usize {
+pub unsafe fn premul16_avx2(
+    dst: &mut [u16],
+    src: &[u16],
+    alpha: &[u16],
+    m: Option<&[u16]>,
+) -> usize {
     let mut n = dst.len().min(src.len()).min(alpha.len());
     if let Some(m) = m {
         n = n.min(m.len());
@@ -320,10 +369,16 @@ pub unsafe fn premul16_avx2(dst: &mut [u16], src: &[u16], alpha: &[u16], m: Opti
             let dp = dst.as_mut_ptr().add(16 * r) as *mut __m256i;
             let d = _mm256_loadu_si256(dp);
             let s = _mm256_loadu_si256(src.as_ptr().add(16 * r) as *const __m256i);
-            let a = _mm256_min_epu16(_mm256_loadu_si256(alpha.as_ptr().add(16 * r) as *const __m256i), cap);
+            let a = _mm256_min_epu16(
+                _mm256_loadu_si256(alpha.as_ptr().add(16 * r) as *const __m256i),
+                cap,
+            );
             let mut f = _mm256_sub_epi16(s, black);
             if let Some(m) = m {
-                let mv = _mm256_min_epu16(_mm256_loadu_si256(m.as_ptr().add(16 * r) as *const __m256i), cap);
+                let mv = _mm256_min_epu16(
+                    _mm256_loadu_si256(m.as_ptr().add(16 * r) as *const __m256i),
+                    cap,
+                );
                 f = _mm256_mulhrs_epi16(f, mv);
             }
             let t = _mm256_mulhrs_epi16(_mm256_sub_epi16(d, black), a);
@@ -345,7 +400,10 @@ pub unsafe fn mix16_avx2(dst: &mut [u16], src: &[u16], a: u32) -> usize {
             let dp = dst.as_mut_ptr().add(16 * r) as *mut __m256i;
             let d = _mm256_loadu_si256(dp);
             let s = _mm256_loadu_si256(src.as_ptr().add(16 * r) as *const __m256i);
-            _mm256_storeu_si256(dp, _mm256_add_epi16(d, _mm256_mulhrs_epi16(_mm256_sub_epi16(s, d), av)));
+            _mm256_storeu_si256(
+                dp,
+                _mm256_add_epi16(d, _mm256_mulhrs_epi16(_mm256_sub_epi16(s, d), av)),
+            );
         }
     }
     16 * rounds
@@ -361,7 +419,10 @@ pub unsafe fn mix16_ssse3(dst: &mut [u16], src: &[u16], a: u32) -> usize {
             let dp = dst.as_mut_ptr().add(8 * r) as *mut __m128i;
             let d = _mm_loadu_si128(dp);
             let s = _mm_loadu_si128(src.as_ptr().add(8 * r) as *const __m128i);
-            _mm_storeu_si128(dp, _mm_add_epi16(d, _mm_mulhrs_epi16(_mm_sub_epi16(s, d), av)));
+            _mm_storeu_si128(
+                dp,
+                _mm_add_epi16(d, _mm_mulhrs_epi16(_mm_sub_epi16(s, d), av)),
+            );
         }
     }
     8 * rounds
@@ -370,7 +431,13 @@ pub unsafe fn mix16_ssse3(dst: &mut [u16], src: &[u16], a: u32) -> usize {
 /// One 6-pixel block per step: the three fields of 4 words in 32-bit lanes,
 /// `f0 | f1 << 16` and `f2`, shuffled straight into Y (6) and Cb, Cr (3 each).
 #[target_feature(enable = "ssse3,sse4.1")]
-pub unsafe fn unpack_planar_ssse3(src: &[u8], y: &mut [u16], cb: &mut [u16], cr: &mut [u16], blocks: usize) {
+pub unsafe fn unpack_planar_ssse3(
+    src: &[u8],
+    y: &mut [u16],
+    cb: &mut [u16],
+    cr: &mut [u16],
+    blocks: usize,
+) {
     // lo (u16): [cb0 y0 y1 cb2 cr2 y3 y4 cr4]; hi: [cr0 _ y2 _ cb4 _ y5 _]
     #[rustfmt::skip]
     const Y_LO: [i8; 16] = [2, 3, 4, 5, Z, Z, 10, 11, 12, 13, Z, Z, Z, Z, Z, Z];
@@ -408,14 +475,21 @@ pub unsafe fn unpack_planar_ssse3(src: &[u8], y: &mut [u16], cb: &mut [u16], cr:
 #[target_feature(enable = "ssse3,sse4.1")]
 pub unsafe fn unpack_words_u8_ssse3(src: &[u8], out: &mut [u8]) -> usize {
     let words = (src.len() / 4).min(out.len() / 3);
-    let steps = if out.len() >= 16 { ((out.len() - 16) / 12 + 1).min(words / 4) } else { 0 };
+    let steps = if out.len() >= 16 {
+        ((out.len() - 16) / 12 + 1).min(words / 4)
+    } else {
+        0
+    };
     unsafe {
         let m = _mm_set1_epi32(M);
         let two = _mm_set1_epi16(2);
         let order = ld(&U8_ORDER);
         for r in 0..steps {
             let v = _mm_loadu_si128(src.as_ptr().add(16 * r) as *const __m128i);
-            let lo = _mm_or_si128(_mm_and_si128(v, m), _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(v, 10), m), 16));
+            let lo = _mm_or_si128(
+                _mm_and_si128(v, m),
+                _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(v, 10), m), 16),
+            );
             let hi = _mm_and_si128(_mm_srli_epi32(v, 20), m);
             let lo = _mm_srli_epi16(_mm_add_epi16(lo, two), 2);
             let hi = _mm_srli_epi16(_mm_add_epi16(hi, two), 2);
@@ -436,7 +510,11 @@ const U8_ORDER: [i8; 16] = [0, 1, 8, 2, 3, 10, 4, 5, 12, 6, 7, 14, Z, Z, Z, Z];
 pub unsafe fn unpack_words_u8_avx2(src: &[u8], out: &mut [u8]) -> usize {
     let words = (src.len() / 4).min(out.len() / 3);
     // Round r writes 16 bytes at 24 r and at 24 r + 12.
-    let rounds = if out.len() >= 28 { ((out.len() - 28) / 24 + 1).min(words / 8) } else { 0 };
+    let rounds = if out.len() >= 28 {
+        ((out.len() - 28) / 24 + 1).min(words / 8)
+    } else {
+        0
+    };
     unsafe {
         let m = _mm256_set1_epi32(M);
         let two = _mm256_set1_epi16(2);

@@ -47,7 +47,8 @@ fn gpu(config: &Config) -> Result<Chosen, String> {
     let software = std::env::var("MIXER_GPU_SOFTWARE").as_deref() == Ok("1");
     let mut g = crate::gpu::GpuCompositor::new(config.gpu.as_deref(), software, config.threads)?;
     let (w, h) = (config.format.width as usize, config.format.height as usize);
-    g.self_test(w, h).map_err(|e| format!("{}: {e}", g.adapter()))?;
+    g.self_test(w, h)
+        .map_err(|e| format!("{}: {e}", g.adapter()))?;
     let adapter = g.adapter().to_string();
     tracing::info!("drawing on the GPU: {adapter} (the test frame is the CPU's)");
     // GPU copies of flows (docs/gpu-backend.md §13): with libmxl-gpu.
@@ -55,7 +56,12 @@ fn gpu(config: &Config) -> Result<Chosen, String> {
         crate::config::GpuFlows::Off => "off (MIXER_GPU_FLOWS=off)".to_string(),
         crate::config::GpuFlows::Auto => match g.enable_flows(
             config.gpu_flows_host,
-            crate::gpu::Waits::for_offset(config.read_offset, config.input_wait_ns, config.gpu_flows_wait_ns),
+            crate::gpu::Waits::for_offset(
+                config.read_offset,
+                config.input_wait_ns,
+                config.gpu_flows_wait_ns,
+            ),
+            config.gpu_flows_agent_drop.at_offset(config.read_offset),
         ) {
             Ok(()) => {
                 tracing::info!("GPU copies of flows: inputs from them when there are, outputs published as GPU copies (host payload {:?})", config.gpu_flows_host);

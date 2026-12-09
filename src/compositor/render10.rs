@@ -42,11 +42,11 @@ use std::cell::RefCell;
 
 use super::config::PixelRect;
 use super::kernels::{self, multiversion};
-use super::scale10::{self, HTab};
 use super::kernels10::{self, KeyShape, ONE};
 use super::layout::{Item, Plan};
 use super::pool::StripPool;
 use super::scale::Table;
+use super::scale10::{self, HTab};
 use super::v210;
 
 /// A v210 (or v210a) source frame.
@@ -230,7 +230,13 @@ impl WipePattern {
     /// The part of the canvas a hard wipe of this pattern shows at
     /// `progress`, if it is one rectangle (drawn with a clip instead of a
     /// mask: no per-pixel levels).
-    pub fn clip_rect(self, progress: f32, reverse: bool, width: u32, height: u32) -> Option<PixelRect> {
+    pub fn clip_rect(
+        self,
+        progress: f32,
+        reverse: bool,
+        width: u32,
+        height: u32,
+    ) -> Option<PixelRect> {
         let p = progress.clamp(0.0, 1.0) as f64;
         let (w, h) = (width as f64, height as f64);
         let r = |x0: f64, y0: f64, x1: f64, y1: f64| PixelRect {
@@ -468,7 +474,9 @@ impl Prepared10 {
             WEIGHTS,
         );
         let boxed = match (luma_x.box_k, chroma_x.box_k, y.box_k) {
-            (Some(kx), Some(kc), Some(ky)) if kx == kc && kx * ky <= 32 => Some((kx as usize, ky as usize)),
+            (Some(kx), Some(kc), Some(ky)) if kx == kc && kx * ky <= 32 => {
+                Some((kx as usize, ky as usize))
+            }
             _ => None,
         };
         Prepared10 {
@@ -517,7 +525,9 @@ pub fn render10(frame: &Frame10, pool: Option<&StripPool>) {
     };
     let edges: Vec<usize> = (0..=strips).map(|i| i * h / strips).collect();
     match pool {
-        Some(pool) if strips > 1 => pool.run(strips, &|i| render_strip(frame, edges[i], edges[i + 1])),
+        Some(pool) if strips > 1 => {
+            pool.run(strips, &|i| render_strip(frame, edges[i], edges[i + 1]))
+        }
         _ => render_strip(frame, 0, h),
     }
 }
@@ -659,10 +669,24 @@ fn draw_span(
         Keying::Linear(shape) if src.key.is_some() && !prep.unscaled => *shape == identity_shape(),
         _ => false,
     };
-    let linear_shape = |shape: &KeyShape| if premultiplied { identity_shape() } else { *shape };
+    let linear_shape = |shape: &KeyShape| {
+        if premultiplied {
+            identity_shape()
+        } else {
+            *shape
+        }
+    };
 
     if !prep.unscaled {
-        if !filter_span(s, input, picture, j, x0, x1, premultiplied && !src.premultiplied) {
+        if !filter_span(
+            s,
+            input,
+            picture,
+            j,
+            x0,
+            x1,
+            premultiplied && !src.premultiplied,
+        ) {
             return;
         }
         if plain {
@@ -730,7 +754,11 @@ fn draw_span(
         },
     }
     let blend = levels(s, input, canvas, y, x0, n, opacity, premultiplied);
-    let fill = if have_fill { None } else { Some((srow, sx0, aligned)) };
+    let fill = if have_fill {
+        None
+    } else {
+        Some((srow, sx0, aligned))
+    };
     blend_runs(s, row, x0, n, fill, blend);
 }
 
@@ -764,7 +792,14 @@ fn levels(
 
 /// Multiply the levels by the layer's wipe mask (left in `s.key_row`).
 /// Whether it has one.
-fn apply_mask(s: &mut Scratch, input: &LayerInput10, canvas: &Canvas10, y: usize, x0: usize, n: usize) -> bool {
+fn apply_mask(
+    s: &mut Scratch,
+    input: &LayerInput10,
+    canvas: &Canvas10,
+    y: usize,
+    x0: usize,
+    n: usize,
+) -> bool {
     if let Some(mask) = &input.mask {
         grow(&mut s.key_row, n);
         mask.row_levels(y, x0, &mut s.key_row[..n], canvas.width, canvas.height);
@@ -892,7 +927,9 @@ fn blend_runs(
                 v210::unpack(row, 2 * (x0 + i), d);
                 match blend {
                     Blend::Straight => kernels10::blend16(d, &s.src[a0..a1], &s.alpha[a0..a1]),
-                    Blend::Premultiplied(k) if k >= ONE => kernels10::premul16(d, &s.src[a0..a1], &s.alpha[a0..a1]),
+                    Blend::Premultiplied(k) if k >= ONE => {
+                        kernels10::premul16(d, &s.src[a0..a1], &s.alpha[a0..a1])
+                    }
                     Blend::Premultiplied(k) => {
                         // The fill at the opacity: one level, per sample.
                         s.m[a0..a1].fill(k as u16);
@@ -942,7 +979,11 @@ fn filter_span(
     let lx0 = lt.start[ox0] as usize;
     let lx1 = lt.start[ox1 - 1] as usize + 2 * lt.pairs;
     let cq0 = ct.start[oc0] as usize;
-    let cq1 = if oc1 > oc0 { ct.start[oc1 - 1] as usize + 2 * ct.pairs } else { cq0 };
+    let cq1 = if oc1 > oc0 {
+        ct.start[oc1 - 1] as usize + 2 * ct.pairs
+    } else {
+        cq0
+    };
     let p0 = lx0.min(2 * cq0) & !1;
     let p1 = ((lx1.max(2 * cq1) + 1) & !1).min(src.width & !1).max(p0);
     let np = p1 - p0;
@@ -981,7 +1022,13 @@ fn filter_span(
         }
         {
             let [py, pcb, pcr, _] = &mut s.planes;
-            v210::unpack_planar(src.row(sy), p0, &mut py[..np + 2], &mut pcb[..np / 2 + 1], &mut pcr[..np / 2 + 1]);
+            v210::unpack_planar(
+                src.row(sy),
+                p0,
+                &mut py[..np + 2],
+                &mut pcb[..np / 2 + 1],
+                &mut pcr[..np / 2 + 1],
+            );
         }
         if key {
             let kr = &mut s.planes[3][..np];
@@ -989,7 +1036,12 @@ fn filter_span(
         }
         if premultiply {
             let [py, pcb, pcr, pk] = &mut s.planes;
-            kernels10::premultiply_planar(&mut py[..np], &mut pcb[..np / 2], &mut pcr[..np / 2], &pk[..np]);
+            kernels10::premultiply_planar(
+                &mut py[..np],
+                &mut pcb[..np / 2],
+                &mut pcr[..np / 2],
+                &pk[..np],
+            );
         }
         for c in 0..nplanes {
             let (acc, row) = (&mut s.acc[c][..len(c)], &s.planes[c][..len(c)]);
@@ -1061,14 +1113,25 @@ fn filter_box(
         let target = if t == 0 { &mut s.q5 } else { &mut s.planes };
         {
             let [py, pcb, pcr, _] = target;
-            v210::unpack_planar(src.row(sy), p0, &mut py[..np + 2], &mut pcb[..np / 2 + 1], &mut pcr[..np / 2 + 1]);
+            v210::unpack_planar(
+                src.row(sy),
+                p0,
+                &mut py[..np + 2],
+                &mut pcb[..np / 2 + 1],
+                &mut pcr[..np / 2 + 1],
+            );
         }
         if key {
             v210::unpack_key(src.key_row(sy).unwrap(), p0, &mut target[3][..np]);
         }
         if premultiply {
             let [py, pcb, pcr, pk] = target;
-            kernels10::premultiply_planar(&mut py[..np], &mut pcb[..np / 2], &mut pcr[..np / 2], &pk[..np]);
+            kernels10::premultiply_planar(
+                &mut py[..np],
+                &mut pcb[..np / 2],
+                &mut pcr[..np / 2],
+                &pk[..np],
+            );
         }
         if t > 0 {
             for c in 0..nplanes {

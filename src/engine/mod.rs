@@ -21,11 +21,11 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::config::Config;
-use crate::control::{Control, SourceKind};
 use crate::compositor::job::{Drawing, FrameJob, JobSrc, OutputSink, Sources, SrcRef, Target};
 use crate::compositor::kernels10::BLACK10;
 use crate::compositor::render10::Source10;
+use crate::config::Config;
+use crate::control::{Control, SourceKind};
 use crate::mxlio::{self, Api, Clock};
 use inputs::{InputCounters, InputFrame, InputState, Instances, Route, VideoInput};
 use outputs::{OutputKind, Outputs};
@@ -206,7 +206,11 @@ pub fn run(
     // in another first.
     let mut n_scenes = 0usize;
     let hold_max_ns = config.hold_max.as_nanos() as u64;
-    let wait_ns = if config.read_offset == 0 { config.input_wait_ns } else { 0 };
+    let wait_ns = if config.read_offset == 0 {
+        config.input_wait_ns
+    } else {
+        0
+    };
     {
         let mut st = lock(&shared.stats);
         st.running = true;
@@ -257,17 +261,26 @@ pub fn run(
             // Inputs come first in the source list; a kept one keeps its
             // reader.
             let n_inputs = t.inputs.len();
-            let mut old: HashMap<String, VideoInput> = inputs.drain(..).map(|i| (i.name.clone(), i)).collect();
+            let mut old: HashMap<String, VideoInput> =
+                inputs.drain(..).map(|i| (i.name.clone(), i)).collect();
             inputs = ids[..n_inputs]
                 .iter()
-                .map(|id| old.remove(id).unwrap_or_else(|| VideoInput::new(id.clone())))
+                .map(|id| {
+                    old.remove(id)
+                        .unwrap_or_else(|| VideoInput::new(id.clone()))
+                })
                 .collect();
             drop(old);
             mes = t.mes.len();
             n_scenes = t.scenes.len();
             outputs.sync(&config, &t);
             outputs_changed = true;
-            tracing::info!("engine: {} input and key receivers, {} ME(s), {} outputs", inputs.len(), mes, outputs.list.len());
+            tracing::info!(
+                "engine: {} input and key receivers, {} ME(s), {} outputs",
+                inputs.len(),
+                mes,
+                outputs.list.len()
+            );
         }
 
         // Outputs opened (a new ME's) or closed: their mixers and counters.
@@ -275,7 +288,8 @@ pub fn run(
             outputs_changed = false;
             compositor.outputs_changed();
             let mut st = lock(&shared.stats);
-            let mut kept: HashMap<String, OutputStatus> = st.outputs.drain(..).map(|o| (o.key.clone(), o)).collect();
+            let mut kept: HashMap<String, OutputStatus> =
+                st.outputs.drain(..).map(|o| (o.key.clone(), o)).collect();
             st.outputs = outputs
                 .list
                 .iter()
@@ -338,7 +352,15 @@ pub fn run(
             .enumerate()
             .map(|(i, input)| {
                 if needed.contains(&i) {
-                    input.frame(&api, &mut instances, &clock, input_time, now, wait_ns, hold_max_ns)
+                    input.frame(
+                        &api,
+                        &mut instances,
+                        &clock,
+                        input_time,
+                        now,
+                        wait_ns,
+                        hold_max_ns,
+                    )
                 } else {
                     input.poll(&api, &mut instances, &clock, now);
                     None
@@ -369,9 +391,8 @@ pub fn run(
                     SourceKind::Input(_) => host_src(SrcRef::Input(i)),
                     SourceKind::MediaPlayer(j) => host_src(SrcRef::Player(*j)),
                     // A scene: drawn before (not itself).
-                    SourceKind::Scene(k) => {
-                        (*k < n_scenes && scene != Some(*k)).then(|| JobSrc::drawn(SrcRef::Scene(*k), width, height))
-                    }
+                    SourceKind::Scene(k) => (*k < n_scenes && scene != Some(*k))
+                        .then(|| JobSrc::drawn(SrcRef::Scene(*k), width, height)),
                     // An ME after this one (re-entry); a scene shows none.
                     SourceKind::Me(j) => me
                         .filter(|m| *j > *m && *j < mes)
@@ -381,7 +402,9 @@ pub fn run(
             let clip_src = |c: usize, i: usize| host_src(SrcRef::Clip { clip: c, frame: i });
             let mut drawings = Vec::new();
             for &j in &scene_order {
-                let Some(f) = scene_frames.get(j) else { continue };
+                let Some(f) = scene_frames.get(j) else {
+                    continue;
+                };
                 drawings.push(Drawing {
                     target: Target::Scene(j),
                     output: outputs.find(j, OutputKind::Scene),
@@ -394,7 +417,9 @@ pub fn run(
                 let o = &me_outs[m];
                 let src = |i: usize| info(i, None, Some(m));
                 let layers = |scene: &[crate::vision::transition::SceneLayer]| {
-                    scene::layers(scene, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height)
+                    scene::layers(
+                        scene, &src, &clip_src, &o.keyers, &o.dsks, f.width, f.height,
+                    )
                 };
                 if m > 0 {
                     // An ME's programme: its frame (re-entry), its output.
@@ -484,7 +509,10 @@ pub fn run(
                     None
                 };
                 let native = r.inputs_native.contains(&i);
-                input.gpu_copy_kind = if native {
+                input.gpu_copy_kind = if r.inputs_dropped.contains(&i) {
+                    input.counters.gpu_copy_dropped += 1;
+                    Some("agent-dropped")
+                } else if native {
                     Some("native")
                 } else if r.inputs_agent.contains(&i) {
                     Some("agent")
@@ -537,7 +565,9 @@ pub fn run(
                 g.redrawn += r.redrawn as u64;
             }
             for d in drawn {
-                let Some(os) = st.outputs.get_mut(d.output) else { continue };
+                let Some(os) = st.outputs.get_mut(d.output) else {
+                    continue;
+                };
                 if d.ok {
                     os.frames += 1;
                     os.render.add(d.seconds * 1e3);
@@ -554,10 +584,23 @@ pub fn run(
             let t1 = clock.index_to_time(&rate, n + 1);
             let (w0, w1) = {
                 let c = lock(&shared.control);
-                (c.audio_weights(t_n, a.inputs()), c.audio_weights(t1, a.inputs()))
+                (
+                    c.audio_weights(t_n, a.inputs()),
+                    c.audio_weights(t1, a.inputs()),
+                )
             };
             let offset = config.read_offset * f.frame_ns();
-            a.frame(&api, &mut instances, &clock, t_n, t1, offset, &w0, &w1, config.input_wait_ns);
+            a.frame(
+                &api,
+                &mut instances,
+                &clock,
+                t_n,
+                t1,
+                offset,
+                &w0,
+                &w1,
+                config.input_wait_ns,
+            );
             if a.stats.frames % 25 == 1 {
                 *lock(&shared.audio) = a.stats.clone();
             }
@@ -568,7 +611,10 @@ pub fn run(
             if tap.wants_sources() {
                 let pics: Vec<Option<(&[u8], usize, usize)>> = frames
                     .iter()
-                    .map(|fr| fr.as_ref().map(|fr| (unsafe { fr.grain.data() }, fr.width, fr.height)))
+                    .map(|fr| {
+                        fr.as_ref()
+                            .map(|fr| (unsafe { fr.grain.data() }, fr.width, fr.height))
+                    })
                     .collect();
                 tap.offer_sources(&pics);
             }
@@ -629,11 +675,17 @@ impl Sources for EngineSources<'_> {
                 let fr = self.frames.get(i)?.as_ref()?;
                 // SAFETY: the grain's reader is open for this frame.
                 let data = unsafe { fr.grain.data() };
-                Source10::new(data, fr.width, fr.height, fr.has_key).map(|s| s.with_premultiplied(fr.premultiplied))
+                Source10::new(data, fr.width, fr.height, fr.has_key)
+                    .map(|s| s.with_premultiplied(fr.premultiplied))
             }
             SrcRef::Still(j) => Source10::new(&self.stills.get(j)?.as_ref()?.frame, w, h, true),
             SrcRef::Player(j) => Source10::new(&self.players.get(j)?.as_ref()?.frame, w, h, true),
-            SrcRef::Clip { clip, frame } => Source10::new(self.clips.get(clip)?.as_ref()?.frames.frame(frame)?, w, h, true),
+            SrcRef::Clip { clip, frame } => Source10::new(
+                self.clips.get(clip)?.as_ref()?.frames.frame(frame)?,
+                w,
+                h,
+                true,
+            ),
             SrcRef::Scene(_) | SrcRef::Me(_) => None,
         }
     }
@@ -787,4 +839,3 @@ impl OutputSink for EngineSink<'_> {
         o.writer.write_invalid(n).map_err(|e| e.to_string())
     }
 }
-
