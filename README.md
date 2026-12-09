@@ -165,9 +165,10 @@ The mixer's:
 | `MIXER_GPU` | the first hardware GPU | Which GPU: an index or part of its name |
 | `MIXER_GPU_IMPORT` | `1` | `0`: grains copied to and from the GPU instead of imported (comparisons) |
 | `MIXER_GPU_OVERLAP` | `1` | `0`: uploads, drawing and downloads on one queue instead of overlapping (comparisons) |
-| `MIXER_GPU_FLOWS` | `auto` | GPU copies of MXL flows ([mxl-gpu](https://github.com/livemotionch/mxl-gpu), with the GPU compositor): `auto` takes an input from its flow's GPU copy on the mixer's GPU where there is one (`mxl-gpu-agent` fills it) and publishes every output as a GPU copy too, when libmxl-gpu loads; `off`: host memory only, as 2.5. [docs/gpu-backend.md §13](docs/gpu-backend.md#13-gpu-copies-of-flows-26) |
+| `MIXER_GPU_FLOWS` | `auto` | GPU copies of MXL flows ([mxl-gpu](https://github.com/livemotionch/mxl-gpu), with the GPU compositor): `auto` takes an input from its flow's GPU copy on the mixer's GPU where there is one (the flow's writer or `mxl-gpu-agent` fills it) and publishes every output as a GPU copy too, when libmxl-gpu loads; `off`: host memory only, as 2.5. [docs/gpu-backend.md §13](docs/gpu-backend.md#13-gpu-copies-of-flows-26) |
 | `MIXER_GPU_FLOWS_HOST` | `always` | Outputs published as GPU copies: `always` writes the host grain too; `on-demand` only while a core MXL reader reads the flow (and ME 1's PGM and PVW for the preview), otherwise the host grain is committed without payload, flagged invalid |
-| `MIXER_GPU_FLOWS_WAIT_US` | `1000` | How long a frame waits in all for its inputs' GPU copies (an agent copies a grain within ~1 ms of its end) before it takes them from host memory |
+| `MIXER_GPU_FLOWS_WAIT_US` | `1000` | At a read offset of 2 and more: how long a frame waits in all for its inputs' GPU copies filled by an agent before it takes them from host memory. At 0 and 1 an agent's copy is not waited for (it is always later than the grain just committed); a native copy (filled by the flow's writer, in step with its host grains) is waited for as long as the host grain |
+| `MIXER_GPU_FLOWS_DIRECT` | `1` | `0`: inputs' GPU copies copied into a buffer of the mixer's and checked before drawing, as 2.6, instead of drawn straight from their slots (comparisons) |
 
 ¹ Only the first start's topology (no `state.json` yet). After that the
 topology is part of the saved state and changes at run time

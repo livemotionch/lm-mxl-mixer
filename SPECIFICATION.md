@@ -59,10 +59,14 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
   `t(N)`, draws every output and commits. Measured on the test VM: a PGM grain
   is complete 0.9–4.4 ms (median, depending on the scene) after its TAI time.
 - For grain `N` it draws the input grains at the time of output grain
-  `N − MIXER_READ_OFFSET_GRAINS` (default 1: one frame of latency; the inputs
-  are always complete by then). With 0 it waits up to `MIXER_INPUT_WAIT_US` for
-  the grain of the same time.
-- **Late input**: the newest complete grain is drawn (counted as `late`).
+  `N − MIXER_READ_OFFSET_GRAINS` (default 1: one frame of latency; a writer
+  whose grain ends at that time, e.g. one committing slices over the period
+  or a capture card, may not be complete yet). With 0 it waits up to
+  `MIXER_INPUT_WAIT_US` for the grain of the same time.
+- **Late input** (not complete yet: the writer is behind, or still
+  committing slices of it): the newest complete grain before it is drawn,
+  if newer than the last one drawn (counted as `late`; 2.7: a partial head
+  grain is skipped, not taken for "nothing newer").
   **No new grain**: the last one is held (`held`), for up to
   `MIXER_HOLD_MAX_S` (default 10 s), also when the writer stopped or its flow
   went away (the reader of the held grain stays open until a new grain comes).
@@ -536,13 +540,18 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   docs/gpu-backend.md §13; [mxl-gpu](https://github.com/livemotionch/mxl-gpu)
   protocol 1). *Inputs*: an input read from its current reader holds the
   demand for its flow's GPU copy on the mixer's GPU (by the Vulkan device
-  UUID); while the copy has the grain drawn (`wait_grain`, all inputs
-  together at most `MIXER_GPU_FLOWS_WAIT_US`), the rows the drawings read
-  are copied from its slot on the GPU instead of uploaded, and no drawing
-  starts before the copy completed and `check_grain` confirmed the slot
-  still held that grain; otherwise (no copy yet, not there in time,
-  overwritten, its filler gone, a new filler: imported again) that input is
-  uploaded from host memory for that frame, as without copies. An input not
+  UUID); while the copy has the grain drawn (`wait_grain`; 2.7: a native
+  copy, filled by the flow's writer in step with its host grains, as long as
+  the host grain (`MIXER_INPUT_WAIT_US` at read offset 0, else not); an
+  agent's copy not at all at read offset 0 or 1, up to
+  `MIXER_GPU_FLOWS_WAIT_US` for all inputs together at 2 and more), the
+  drawings read it straight from its slot on the GPU instead of an upload;
+  once the GPU is done and before anything is committed, `check_grain`
+  must confirm each slot still held that grain, else the frame is drawn
+  again with those inputs from host memory (`engine.gpu.redrawn`);
+  otherwise (no copy yet, not there in time or not waited for, its filler
+  gone, a new filler: imported again) that input is uploaded from host
+  memory for that frame, as without copies. An input not
   read for 250 frames drops its demand. A held grain of a reader that went
   away (re-created or re-routed flow) is always uploaded. *Outputs*: each
   video output is also the native writer of its flow's GPU copy (8 slots,
@@ -554,12 +563,16 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   (ME 1's PGM and PVW), and otherwise commits the host grain without
   payload, flagged `MXL_GRAIN_FLAG_INVALID` (a reader that starts gets
   valid grains after one invalid one). Reported: `engine.gpu_flows` (`on`
-  or why not) in `/state`, per input `counters.gpu_copy` and
-  `counters.gpu_copy_fallback` and `from` (`gpu-copy` or `host`), per
+  or why not) in `/state`, per input `counters.gpu_copy`,
+  `counters.gpu_copy_native`, `counters.gpu_copy_fallback`,
+  `counters.gpu_copy_unwaited`, `from` (`gpu-copy` or `host`) and
+  `gpu_copy_kind` (`native` or `agent`), per
   output `gpu_copy` and `host_skipped`; metrics
   `lm_mixer_input_frames_gpu_copy_total`,
+  `lm_mixer_input_frames_gpu_copy_native_total`,
   `lm_mixer_input_frames_gpu_copy_fallback_total`,
-  `lm_mixer_output_gpu_copy_frames_total`,
+  `lm_mixer_input_frames_gpu_copy_unwaited_total`,
+  `lm_mixer_output_gpu_copy_frames_total`, `lm_mixer_gpu_redrawn_total`,
   `lm_mixer_output_host_skipped_total`, `lm_mixer_gpu_flows`, and for any
   GPU frame `lm_mixer_gpu_frames_total`,
   `lm_mixer_gpu_stage_seconds_total{stage}`, `lm_mixer_gpu_bytes_total{dir}`.

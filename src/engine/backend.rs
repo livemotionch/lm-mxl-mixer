@@ -53,7 +53,10 @@ fn gpu(config: &Config) -> Result<Chosen, String> {
     // GPU copies of flows (docs/gpu-backend.md §13): with libmxl-gpu.
     let gpu_flows = match config.gpu_flows {
         crate::config::GpuFlows::Off => "off (MIXER_GPU_FLOWS=off)".to_string(),
-        crate::config::GpuFlows::Auto => match g.enable_flows(config.gpu_flows_host, config.gpu_flows_wait_ns) {
+        crate::config::GpuFlows::Auto => match g.enable_flows(
+            config.gpu_flows_host,
+            crate::gpu::Waits::for_offset(config.read_offset, config.input_wait_ns, config.gpu_flows_wait_ns),
+        ) {
             Ok(()) => {
                 tracing::info!("GPU copies of flows: inputs from them when there are, outputs published as GPU copies (host payload {:?})", config.gpu_flows_host);
                 "on".to_string()

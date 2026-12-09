@@ -365,8 +365,12 @@ transitions in whole frames, T-bar, keyer fades), the job carries grain
   backend uploads, draws, downloads and commits grain `N`. Late and missed
   frames count the same (`lm_mixer_frames_late_total`: finished after
   `t(N+1)`).
-- Inputs are complete one grain back (`MIXER_READ_OFFSET_GRAINS=1`), so
-  uploads start at `t(N)` at once, in the order the drawings need them.
+- Inputs are read one grain back (`MIXER_READ_OFFSET_GRAINS=1`), so
+  uploads start at `t(N)` at once, in the order the drawings need them. A
+  writer whose grain ends only at `t(N)` (a capture card's latency, a
+  writer committing slices over the period) is often not complete then: the
+  grain before it is drawn (`late`; 2.7: also when the newest grain is
+  still partial, see §13).
 - `MIXER_GPU_PIPELINE=1` (for UHD): frame `N` is uploaded and drawn while
   frame `N−1` downloads; grain `N` is complete by `t(N+1)` plus the
   download. One frame more latency, the same frames.
@@ -532,7 +536,7 @@ the area filter averages all of them.
 
 ## 13. GPU copies of flows (2.6)
 
-With [mxl-gpu](https://github.com/livemotionch/mxl-gpu) (v0.1.0, protocol 1)
+With [mxl-gpu](https://github.com/livemotionch/mxl-gpu) (0.3 since mixer 2.7, protocol 1)
 a flow can also have a GPU copy: a ring of slots in VRAM (grain `i` in slot
 `i % slots`, the host payload's byte layout), shared between processes as a
 CUDA VMM allocation exported as a POSIX fd. Core MXL is unchanged: every
@@ -563,22 +567,39 @@ for each input that is read:
 1. its reader (`Reader::new`, holding the demand; it connects to the filler
    in the background) and the copy's memory imported (again after `Stale`:
    a new filler, a new generation);
-2. `wait_grain(generation, index)`: all inputs together wait at most
-   `MIXER_GPU_FLOWS_WAIT_US` (1 ms; an agent publishes a grain 0.2–0.8 ms
-   after its end);
-3. the slot's rows that are read are copied into the input's slot buffer
-   on the GPU (one submission for all inputs, first on the upload queue,
-   before the host uploads of the other inputs);
-4. the CPU waits for that submission (its timeline value), then
-   `check_grain` per input: only if the slot still held that grain (and the
-   ring copied from is still the imported one) do the drawings use it. **No
-   drawing is submitted before this check**: the drawings wait for the
-   copies' timeline value only after they passed;
+2. `wait_grain(generation, index)`, as long as who fills the copy makes
+   worth it (2.7, mxl-gpu protocol §5.5, `Reader::is_native`):
+   - a **native** copy (the flow's writer uploads its frames itself and
+     publishes grain `i` no later than its host grain `i`, "in step"): as
+     long as for the host grain, i.e. `MIXER_INPUT_WAIT_US` at a read offset
+     of 0, not at all at 1 and more (the host grain is there, so is the
+     copy);
+   - an **agent's** copy (`mxl-gpu-agent` uploads after the host grain is
+     committed, and queues behind every other copy it fills: 0.3–1 ms
+     after the grain with one input, 5–10 ms with 16 whole-frame commits
+     at once): at a read offset of 0 or 1 **not at all** (the grain read is
+     the one just committed: its copy is almost never there yet, and a wait
+     only delays the upload the mixer then makes anyway); at 2 and more up
+     to `MIXER_GPU_FLOWS_WAIT_US` (1 ms, all such inputs together);
+   - libmxl-gpu older than 0.3 can't tell: every copy counts as an agent's;
+3. the drawings read the input **straight from the copy's slot** (2.7; the
+   ring bound as the source buffer at the slot's offset, which is a multiple
+   of `minStorageBufferOffsetAlignment`): no copy into a buffer of the
+   mixer's, no wait of the CPU before the drawings are submitted (2.6 copied
+   the rows into the input's slot buffer, waited for that on the CPU and
+   checked before it submitted any drawing; `MIXER_GPU_FLOWS_DIRECT=0` does
+   so again, for comparisons);
+4. after the frame's GPU work is done and before anything is committed,
+   `check_grain` per input: the slot must still hold that grain (and the
+   ring be the one imported). If one doesn't (the filler overwrote or left
+   it meanwhile), every drawing is recorded again with those inputs uploaded
+   from host memory, and the slots read again are checked again (a third
+   time all inputs are from host memory); `engine.gpu.redrawn` counts such
+   frames. Nothing drawn from a slot that failed its check is committed;
 5. an input whose copy failed anywhere (no reader or memory yet, not there
-   in time, overwritten while copied, the filler gone, a size other than the
-   host grain's) is uploaded from host memory for that frame exactly as
-   before (its staging copy is made only then; imported host grains need
-   none).
+   in time or not waited for, a size other than the host grain's) is
+   uploaded from host memory for that frame exactly as before (its staging
+   copy is made only then; imported host grains need none).
 
 An input not read for 250 frames drops its reader (its demand: the agent
 stops uploading it). Readers and writers are released on another thread
@@ -606,15 +627,22 @@ The mixer itself never reads its outputs' host grains (scenes and MEs stay
 on the GPU), so only the preview needs them.
 
 **Reported.** Per input `counters.gpu_copy` (frames taken from the copy),
-`counters.gpu_copy_fallback` (wanted but from host memory) and `from`
-(`gpu-copy` or `host`, the last frame); per output `gpu_copy` and
+`counters.gpu_copy_native` (of those, from a native copy),
+`counters.gpu_copy_fallback` (wanted but from host memory),
+`counters.gpu_copy_unwaited` (of those, an agent's copy not there and not
+waited for), `from` (`gpu-copy` or `host`, the last frame) and
+`gpu_copy_kind` (`native` or `agent`); per output `gpu_copy` and
 `host_skipped`; metrics `lm_mixer_input_frames_gpu_copy_total`,
+`lm_mixer_input_frames_gpu_copy_native_total`,
 `lm_mixer_input_frames_gpu_copy_fallback_total`,
+`lm_mixer_input_frames_gpu_copy_unwaited_total`,
 `lm_mixer_output_gpu_copy_frames_total`, `lm_mixer_output_host_skipped_total`,
-`lm_mixer_gpu_flows`. For every GPU frame (with or without copies):
-`lm_mixer_gpu_frames_total`, `lm_mixer_gpu_stage_seconds_total{stage}` (when
-after the frame's start its uploads, drawing and downloads were done, summed)
-and `lm_mixer_gpu_bytes_total{dir="up|device"}`; `engine.gpu` in `/state`.
+`lm_mixer_gpu_flows`, `lm_mixer_gpu_redrawn_total`. For every GPU frame (with
+or without copies): `lm_mixer_gpu_frames_total`,
+`lm_mixer_gpu_stage_seconds_total{stage}` (when after the frame's start its
+uploads, drawing and downloads were done, summed) and
+`lm_mixer_gpu_bytes_total{dir="up|device"}` (device: the rows read from GPU
+copies); `engine.gpu` in `/state`.
 
 ### Measured (lm-ob1-io1, 2026-12-08)
 

@@ -1,6 +1,6 @@
 [package]
 name = "lm-mxl-mixer"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 rust-version = "1.97"
 description = "Vision mixer for MXL, drawn on the CPU or a GPU"
@@ -41,7 +41,9 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "debug
 naga = { version = "25", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }
 # GPU copies of MXL flows (feature `gpu`, docs/gpu-backend.md §13): libmxl-gpu
 # loaded at run time; without it the inputs and outputs go through host memory.
-mxl-gpu = { git = "https://github.com/livemotionch/mxl-gpu", tag = "v0.1.0", optional = true }
+# 0.3 (Reader::is_native): main ac24f3c until v0.3.0 is tagged; then
+# `tag = "v0.3.0"` here and MXL_GPU_REF=v0.3.0 in docker/Dockerfile.
+mxl-gpu = { git = "https://github.com/livemotionch/mxl-gpu", rev = "ac24f3c2c8a053218651e4e6243c6d96b444b67e", optional = true }
 
 [features]
 gpu = ["dep:ash", "dep:naga", "dep:mxl-gpu"]

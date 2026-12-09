@@ -207,6 +207,16 @@ pub struct FlowReport {
     /// Of those, the inputs that would have been taken from a GPU copy (no
     /// copy yet, not there in time, overwritten while copied, gone)
     pub inputs_fallback: Vec<usize>,
+    /// Inputs whose GPU copy is filled by their flow's writer (native, in
+    /// step with its host grains), and by an agent
+    pub inputs_native: Vec<usize>,
+    pub inputs_agent: Vec<usize>,
+    /// Inputs whose agent's copy did not hold the grain and was not waited
+    /// for (read offset ≤ 1): from host memory
+    pub inputs_unwaited: Vec<usize>,
+    /// Drawn twice: a slot of a GPU copy drawn from no longer held its grain
+    /// once the GPU was done (those inputs then from host memory)
+    pub redrawn: bool,
     /// Outputs (indices) published as GPU copies
     pub outputs_gpu: Vec<usize>,
     /// Outputs whose host grain was committed without its payload (flagged
@@ -215,7 +225,7 @@ pub struct FlowReport {
     /// The frame on the GPU (ms after its start): uploads done, drawing done,
     /// downloads done
     pub gpu_ms: [f64; 3],
-    /// Bytes uploaded from host memory, and copied on the GPU from GPU copies
+    /// Bytes uploaded from host memory, and read on the GPU from GPU copies
     pub uploaded: u64,
     pub device_copied: u64,
 }

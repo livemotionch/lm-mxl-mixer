@@ -5,7 +5,8 @@
 //! `N − read_offset` is wanted (a writer finishes grain `M` shortly after
 //! its TAI time; one grain back is always complete). If it isn't there:
 //!
-//! - the writer is behind: its newest complete grain (**late**);
+//! - the writer is behind (or the grain still partial, a writer that commits
+//!   slices): the newest complete grain before it (**late**);
 //! - nothing newer than what was drawn last: that again (**held**), for up
 //!   to `MIXER_HOLD_MAX_S`, also when the writer stopped or its flow went
 //!   away (the old reader stays open, so the memory of the last grain stays
@@ -65,8 +66,14 @@ pub struct InputCounters {
     /// Drawn from the flow's GPU copy (mxl-gpu, docs/gpu-backend.md §13)
     pub gpu_copy: u64,
     /// The GPU copy was wanted but not usable (none yet, not there in time,
-    /// overwritten while copied): drawn from the host grain
+    /// overwritten while drawn): drawn from the host grain
     pub gpu_copy_fallback: u64,
+    /// Of `gpu_copy`: from a native copy (its writer uploads it, in step with
+    /// its host grains; mxl-gpu 0.3)
+    pub gpu_copy_native: u64,
+    /// Of `gpu_copy_fallback`: an agent's copy not there yet and not waited
+    /// for (read offset ≤ 1, docs/gpu-backend.md §13)
+    pub gpu_copy_unwaited: u64,
 }
 
 struct Open {
@@ -109,6 +116,9 @@ pub struct VideoInput {
     pub gpu_flows: bool,
     /// Where the GPU took the last frame from (`gpu-copy`, `host`)
     pub from: Option<&'static str>,
+    /// Who fills its GPU copy: `native` (its writer) or `agent`; `None`
+    /// without one
+    pub gpu_copy_kind: Option<&'static str>,
 }
 
 /// The frame of an input to draw.
@@ -162,6 +172,36 @@ impl Instances {
 const RETRY_NS: u64 = 1_000_000_000;
 const CHECK_NS: u64 = 1_000_000_000;
 
+/// The newest complete, valid grain to draw instead of grain `wanted` (not
+/// there, or partial) — older than `wanted`, newer than `last` (the grain
+/// drawn last from this reader) — given the writer's `head`. With `wanted`
+/// `None` (the reader is far behind): the newest complete grain.
+///
+/// The head is the newest grain the writer *began* committing: a writer that
+/// commits slices (a grain in batches over its period) has its head partial
+/// until the period ends, so the grain before it is the newest complete one.
+/// (2.6 took only the head, and only when it was older than `wanted`: with
+/// such a writer at a read offset of 1 the grain wanted is the head itself,
+/// still partial, and the last grain was drawn again and again.)
+fn newest_complete(head: u64, wanted: Option<u64>, last: Option<u64>, grain: impl Fn(u64) -> Option<Grain>) -> Option<Grain> {
+    let top = match wanted {
+        Some(w) => head.min(w.checked_sub(1)?),
+        None => head,
+    };
+    // The head (partial at most while it is written) or the grain before.
+    for i in [Some(top), top.checked_sub(1)].into_iter().flatten() {
+        if last.is_some_and(|l| i <= l) {
+            return None;
+        }
+        if let Some(g) = grain(i) {
+            if g.index == i && !g.invalid() {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
 impl VideoInput {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -180,6 +220,7 @@ impl VideoInput {
             writable: false,
             gpu_flows: false,
             from: None,
+            gpu_copy_kind: None,
         }
     }
 
@@ -341,25 +382,19 @@ impl VideoInput {
             match got {
                 Ok(Some(g)) if !g.invalid() => new_grain = Some((g, false)),
                 Ok(_) => {
-                    // Not there: the newest complete grain, if newer than
-                    // the last one drawn.
+                    // Not there (not yet, or partial): the newest complete
+                    // grain before it, if newer than the last one drawn.
                     if let Ok(head) = o.reader.head() {
-                        let newer = self.last.as_ref().is_none_or(|(l, st)| *st || head > l.index);
-                        if head < index && newer {
-                            if let Ok(Some(g)) = o.reader.grain(head) {
-                                if !g.invalid() {
-                                    new_grain = Some((g, true));
-                                }
-                            }
-                        }
+                        let last = self.last.as_ref().and_then(|(l, st)| (!*st).then_some(l.index));
+                        new_grain = newest_complete(head, Some(index), last, |i| o.reader.grain(i).ok().flatten())
+                            .map(|g| (g, true));
                     }
                 }
                 Err(MxlError::TooLate) => {
-                    // Far behind the writer (a clock offset): its head.
+                    // Far behind the writer (a clock offset): its newest
+                    // complete grain.
                     if let Ok(head) = o.reader.head() {
-                        if let Ok(Some(g)) = o.reader.grain(head) {
-                            new_grain = Some((g, true));
-                        }
+                        new_grain = newest_complete(head, None, None, |i| o.reader.grain(i).ok().flatten()).map(|g| (g, true));
                     }
                 }
                 Err(e) => {
@@ -454,5 +489,64 @@ impl VideoInput {
                 _ => InputState::NoSignal,
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Grains `0..=complete` complete, `partial` (if any) begun.
+    fn ring(complete: u64) -> impl Fn(u64) -> Option<Grain> {
+        move |i| {
+            (i <= complete).then_some(Grain {
+                index: i,
+                ptr: std::ptr::null(),
+                len: 0,
+                flags: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn a_partial_head_gives_the_grain_before() {
+        // Read offset 1, a writer committing slices: grain 99 wanted, still
+        // partial (the head); 98 complete. 2.6 held the last grain (97).
+        let g = newest_complete(99, Some(99), Some(97), ring(98)).unwrap();
+        assert_eq!(g.index, 98);
+        // Never seen before.
+        assert_eq!(newest_complete(99, Some(99), None, ring(98)).unwrap().index, 98);
+        // 98 already drawn: nothing newer, held.
+        assert!(newest_complete(99, Some(99), Some(98), ring(98)).is_none());
+    }
+
+    #[test]
+    fn a_writer_behind() {
+        // Whole grains: 100 wanted, head 98 complete.
+        assert_eq!(newest_complete(98, Some(100), Some(97), ring(98)).unwrap().index, 98);
+        // Head 98 partial (slices), 97 complete and newer than 96.
+        assert_eq!(newest_complete(98, Some(100), Some(96), ring(97)).unwrap().index, 97);
+        // ... but not newer than 97.
+        assert!(newest_complete(98, Some(100), Some(97), ring(97)).is_none());
+    }
+
+    #[test]
+    fn far_behind_takes_the_newest_complete() {
+        assert_eq!(newest_complete(500, None, Some(10), ring(500)).unwrap().index, 500);
+        assert_eq!(newest_complete(500, None, None, ring(499)).unwrap().index, 499);
+    }
+
+    #[test]
+    fn invalid_grains_are_not_drawn() {
+        let g = |i: u64| {
+            Some(Grain {
+                index: i,
+                ptr: std::ptr::null(),
+                len: 0,
+                flags: if i == 98 { mxl_sys::MXL_GRAIN_FLAG_INVALID } else { 0 },
+            })
+        };
+        assert_eq!(newest_complete(99, Some(99), None, g).unwrap().index, 97);
+        assert!(newest_complete(0, Some(0), None, ring(0)).is_none());
     }
 }

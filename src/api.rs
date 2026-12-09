@@ -1159,11 +1159,16 @@ async fn metrics(State(app): State<App>) -> Response {
         (st.gpu_flows == "on") as u8
     );
     let _ = writeln!(m, "# HELP lm_mixer_gpu_frames_total Frames drawn on the GPU\n# TYPE lm_mixer_gpu_frames_total counter\nlm_mixer_gpu_frames_total {}", g.frames);
+    let _ = writeln!(
+        m,
+        "# HELP lm_mixer_gpu_redrawn_total GPU frames drawn twice (a GPU copy's slot drawn from was overwritten meanwhile)\n# TYPE lm_mixer_gpu_redrawn_total counter\nlm_mixer_gpu_redrawn_total {}",
+        g.redrawn
+    );
     let _ = writeln!(m, "# HELP lm_mixer_gpu_stage_seconds_total Per GPU frame, the time after its start when a stage was done (uploads, drawing, downloads), summed\n# TYPE lm_mixer_gpu_stage_seconds_total counter");
     for (stage, ms) in [("upload", g.upload_ms), ("draw", g.draw_ms), ("download", g.download_ms)] {
         let _ = writeln!(m, "lm_mixer_gpu_stage_seconds_total{{stage=\"{stage}\"}} {}", ms / 1e3);
     }
-    let _ = writeln!(m, "# HELP lm_mixer_gpu_bytes_total Bytes of inputs uploaded from host memory (up) and copied on the GPU from GPU copies (device)\n# TYPE lm_mixer_gpu_bytes_total counter");
+    let _ = writeln!(m, "# HELP lm_mixer_gpu_bytes_total Bytes of inputs uploaded from host memory (up) and read on the GPU from GPU copies (device)\n# TYPE lm_mixer_gpu_bytes_total counter");
     let _ = writeln!(m, "lm_mixer_gpu_bytes_total{{dir=\"up\"}} {}\nlm_mixer_gpu_bytes_total{{dir=\"device\"}} {}", g.uploaded_bytes, g.device_copied_bytes);
     let _ = writeln!(m, "# HELP lm_mixer_parallel Whether an output is drawn in parallel strips\n# TYPE lm_mixer_parallel gauge");
     for o in &st.outputs {
@@ -1190,11 +1195,21 @@ async fn metrics(State(app): State<App>) -> Response {
             "Frames whose GPU copy was wanted but not usable (none, not there in time, overwritten): from host memory",
             4,
         ),
+        (
+            "lm_mixer_input_frames_gpu_copy_native_total",
+            "Frames the GPU took from a native GPU copy (filled by the flow's writer, in step with its host grains)",
+            5,
+        ),
+        (
+            "lm_mixer_input_frames_gpu_copy_unwaited_total",
+            "Frames whose agent-filled GPU copy was not there and not waited for (read offset <= 1): from host memory",
+            6,
+        ),
     ] {
         let _ = writeln!(m, "# HELP {name} {help}\n# TYPE {name} counter");
         for i in &st.inputs {
             let c = &i.counters;
-            let v = [c.late, c.held, c.missed, c.gpu_copy, c.gpu_copy_fallback][f];
+            let v = [c.late, c.held, c.missed, c.gpu_copy, c.gpu_copy_fallback, c.gpu_copy_native, c.gpu_copy_unwaited][f];
             let _ = writeln!(m, "{name}{{input=\"{}\"}} {v}", i.id);
         }
     }

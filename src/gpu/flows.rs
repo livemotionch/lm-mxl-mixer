@@ -5,10 +5,12 @@
 //! A flow's GPU copy is a ring of slots in VRAM (grain `i` in slot
 //! `i % slots`, the host payload's layout), shared as a CUDA VMM allocation
 //! (a POSIX fd Vulkan imports as `OPAQUE_FD`). Readers hold its demand, so
-//! `mxl-gpu-agent` fills it from the host flow; a reader waits for grain `i`
-//! (`wait_grain`), copies the slot on the GPU, and only after that copy
-//! completed and `check_grain` says the slot still holds `i` is what was
-//! copied valid. The mixer's outputs are native writers of their copies:
+//! `mxl-gpu-agent` fills it from the host flow, or the flow's writer fills it
+//! itself (a native copy, in step with its host grains). A reader takes grain
+//! `i` from its slot when it is there (`wait_grain`, how long depends on who
+//! fills it: [`Waits`]), the GPU draws straight from the slot, and only after
+//! that GPU work completed and `check_grain` says the slot still holds `i` is
+//! what was drawn valid (else drawn again from host memory). The mixer's outputs are native writers of their copies:
 //! `begin_grain`, the GPU writes the slot, `commit_grain` after the GPU is
 //! done.
 //!
@@ -120,11 +122,54 @@ pub struct OutGrain {
     pub index: u64,
 }
 
+/// How long a frame waits for an input's GPU copy, by who fills it
+/// (mxl-gpu protocol §5.5, docs/gpu-backend.md §13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waits {
+    /// A native copy (the flow's writer uploads itself, publishing grain `i`
+    /// no later than its host grain): as long as for the host grain
+    pub native_ns: u64,
+    /// A copy an agent fills (published after the host grain plus its
+    /// upload): not at all when the grain read is the one just committed
+    /// (read offset ≤ 1), else `MIXER_GPU_FLOWS_WAIT_US`
+    pub agent_ns: u64,
+}
+
+impl Waits {
+    /// For the read offset `read_offset` (grains), the host path's wait
+    /// `host_ns` (`MIXER_INPUT_WAIT_US`, taken at a read offset of 0 only)
+    /// and `MIXER_GPU_FLOWS_WAIT_US` (`agent_ns`).
+    pub fn for_offset(read_offset: u64, host_ns: u64, agent_ns: u64) -> Waits {
+        Waits {
+            native_ns: if read_offset == 0 { host_ns } else { 0 },
+            agent_ns: if read_offset >= 2 { agent_ns } else { 0 },
+        }
+    }
+
+    /// The same for every copy (tests, benches).
+    pub fn all(ns: u64) -> Waits {
+        Waits { native_ns: ns, agent_ns: ns }
+    }
+}
+
+/// What [`Flows::input`] found for an input.
+#[derive(Default)]
+pub struct Lookup {
+    /// Its slot, holding the grain now
+    pub grain: Option<InGrain>,
+    /// Who fills the copy (`Some(true)`: its writer, native), once there is
+    /// a reader
+    pub native: Option<bool>,
+    /// The grain was not there and not waited for (an agent's copy at a
+    /// read offset ≤ 1)
+    pub unwaited: bool,
+}
+
 pub struct Flows {
     api: Api,
     uuid: [u8; 16],
     host: GpuFlowsHost,
-    wait_ns: u64,
+    waits: Waits,
     inputs: HashMap<(PathBuf, Uuid), InCopy>,
     outputs: HashMap<Uuid, OutCopy>,
     /// Problems logged once per kind and flow
@@ -138,7 +183,7 @@ fn release<T: Send + 'static>(t: T) {
 
 impl Flows {
     /// libmxl-gpu loaded, for the GPU `uuid`.
-    pub fn new(vk: &Vk, host: GpuFlowsHost, wait_ns: u64) -> Result<Flows, String> {
+    pub fn new(vk: &Vk, host: GpuFlowsHost, waits: Waits) -> Result<Flows, String> {
         if !vk.fd_import {
             return Err(format!("{}: no VK_KHR_external_memory_fd", vk.name));
         }
@@ -147,7 +192,7 @@ impl Flows {
             api,
             uuid: vk.uuid,
             host,
-            wait_ns,
+            waits,
             inputs: HashMap::new(),
             outputs: HashMap::new(),
             logged: Default::default(),
@@ -216,9 +261,11 @@ impl Flows {
     }
 
     /// Where grain `g.index` of an input is on the GPU now, `bytes` of it
-    /// (its frame): the slot of its flow's GPU copy, waiting for it until
-    /// `deadline`. `None`: read it from host memory.
-    pub fn input(&mut self, vk: &Vk, frame: u64, g: &FlowGrain, bytes: u64, deadline: Instant) -> Option<InGrain> {
+    /// (its frame): the slot of its flow's GPU copy, waited for until
+    /// `start` plus the wait for who fills it ([`Waits`]). No slot: read it
+    /// from host memory.
+    pub fn input(&mut self, vk: &Vk, frame: u64, g: &FlowGrain, bytes: u64, start: Instant) -> Lookup {
+        let mut found = Lookup::default();
         let key = (g.domain.clone(), g.flow);
         let c = self.inputs.entry(key.clone()).or_insert(InCopy {
             reader: None,
@@ -229,7 +276,7 @@ impl Flows {
         c.used = frame;
         if c.reader.is_none() {
             if frame < c.retry_at {
-                return None;
+                return found;
             }
             match Reader::new(
                 &self.api,
@@ -246,23 +293,33 @@ impl Flows {
                     c.retry_at = frame + RETRY;
                     let flow = g.flow;
                     self.log_once(format!("reader {flow}"), || format!("GPU copy of {flow}: no reader ({e})"));
-                    return None;
+                    return found;
                 }
             }
         }
         for attempt in 0..2 {
-            let c = self.inputs.get_mut(&key)?;
+            let Some(c) = self.inputs.get_mut(&key) else { return found };
             if c.ring.is_none() {
                 if frame < c.retry_at {
-                    return None;
+                    return found;
                 }
-                let reader = c.reader.as_ref()?;
-                let m = reader.memory().ok()?;
+                let Some(reader) = c.reader.as_ref() else { return found };
+                let Ok(m) = reader.memory() else { return found };
                 if m.handle_type != mxl_gpu::HANDLE_CUDA_VMM_POSIX_FD || m.device_uuid != self.uuid {
                     c.retry_at = frame + RETRY;
-                    return None;
+                    return found;
                 }
                 let (generation, slot_stride, grain_size, alloc_size) = (m.generation, m.slot_stride, m.grain_size, m.alloc_size);
+                if slot_stride % vk.storage_align != 0 {
+                    // The GPU draws from a slot bound at its offset.
+                    c.retry_at = frame + RETRY;
+                    let flow = g.flow;
+                    let align = vk.storage_align;
+                    self.log_once(format!("align {flow}"), || {
+                        format!("GPU copy of {flow}: slots of {slot_stride} bytes, not aligned to {align}; read from host memory")
+                    });
+                    return found;
+                }
                 match vk.import_fd(m.fd, alloc_size) {
                     Ok(buf) => {
                         tracing::info!(
@@ -283,26 +340,32 @@ impl Flows {
                         self.log_once(format!("import {flow}"), || {
                             format!("GPU copy of {flow}: not imported ({e}); read from host memory")
                         });
-                        return None;
+                        return found;
                     }
                 }
             }
-            let c = self.inputs.get_mut(&key)?;
-            let ring = c.ring.as_ref()?;
+            let Some(c) = self.inputs.get_mut(&key) else { return found };
+            let (Some(ring), Some(reader)) = (c.ring.as_ref(), c.reader.as_ref()) else { return found };
             if bytes > ring.grain_size || ring.grain_size > ring.slot_stride {
                 // Another format than the host grain's (a re-created flow): wait
                 // for a new filler.
-                return None;
+                return found;
             }
+            // Who fills it decides how long it is worth waiting for (§5.5).
+            let native = reader.is_native();
+            found.native = Some(native);
+            let budget = if native { self.waits.native_ns } else { self.waits.agent_ns };
+            let deadline = start + std::time::Duration::from_nanos(budget);
             let timeout = deadline.saturating_duration_since(Instant::now()).as_nanos() as u64;
-            match c.reader.as_ref()?.wait_grain(ring.generation, g.index, timeout) {
+            match reader.wait_grain(ring.generation, g.index, timeout) {
                 Ok((offset, _)) => {
-                    return Some(InGrain {
+                    found.grain = Some(InGrain {
                         key,
                         offset,
                         generation: ring.generation,
                         index: g.index,
-                    })
+                    });
+                    return found;
                 }
                 Err(Status::Stale) if attempt == 0 => {
                     // A new filler: its memory.
@@ -310,14 +373,18 @@ impl Flows {
                         vk.free(r.buf);
                     }
                 }
-                Err(_) => return None,
+                Err(Status::Timeout) => {
+                    found.unwaited = budget == 0;
+                    return found;
+                }
+                Err(_) => return found,
             }
         }
-        None
+        found
     }
 
-    /// After the GPU copied the slot of `g`: whether it still held the grain
-    /// (only then is the copy valid).
+    /// After the GPU work that read the slot of `g` completed: whether it
+    /// still held the grain (only then is what was read valid).
     pub fn check(&self, g: &InGrain) -> bool {
         // The ring copied from is still the one imported, and its slot still
         // holds the grain.
@@ -327,14 +394,15 @@ impl Flows {
         })
     }
 
+    /// Whether the slot found for `g` is of the memory imported now (another
+    /// input of the same flow may have imported it again since).
+    pub fn current(&self, g: &InGrain) -> bool {
+        self.inputs.get(&g.key).and_then(|c| c.ring.as_ref()).is_some_and(|r| r.generation == g.generation)
+    }
+
     /// The imported ring of an input's copy.
     pub fn ring(&self, key: &(PathBuf, Uuid)) -> Option<&Buf> {
         self.inputs.get(key)?.ring.as_ref().map(|r| &r.buf)
-    }
-
-    /// How long a frame waits for the inputs' copies.
-    pub fn wait_ns(&self) -> u64 {
-        self.wait_ns
     }
 
     /// Output `of`'s slot for grain `index` (`bytes` of it), begun; `None`
@@ -522,43 +590,20 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Which way an input's frame reaches the GPU (the choice, without the GPU:
-/// tests).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Way {
-    /// Its rows copied from the slot of its flow's GPU copy
-    GpuCopy,
-    /// Uploaded from host memory (no copy, or it failed)
-    Host,
-    /// Not uploaded (no drawing reads it)
-    None,
-}
-
-/// The way of an input: `rows` whether any of its rows is read, `wanted`
-/// whether it has a flow a GPU copy may hold, `slot` whether the copy's
-/// slot holds its grain now (`wait_grain`), `checked` whether it still did
-/// after the GPU copied it (`check_grain`; `None`: not copied).
-pub fn way(rows: bool, wanted: bool, slot: bool, checked: Option<bool>) -> Way {
-    match (rows, wanted && slot, checked) {
-        (false, _, _) => Way::None,
-        (true, true, Some(true)) => Way::GpuCopy,
-        _ => Way::Host,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_way_of_an_input() {
-        // Not read: not uploaded either way.
-        assert_eq!(way(false, true, true, Some(true)), Way::None);
-        // Only a copy that held the grain before and after the copy is drawn.
-        assert_eq!(way(true, true, true, Some(true)), Way::GpuCopy);
-        assert_eq!(way(true, true, true, Some(false)), Way::Host);
-        assert_eq!(way(true, true, true, None), Way::Host);
-        assert_eq!(way(true, true, false, None), Way::Host);
-        assert_eq!(way(true, false, true, Some(true)), Way::Host);
+    fn how_long_copies_are_waited_for() {
+        let (host, agent) = (5_000_000, 1_000_000);
+        // Read offset 0: a native copy as long as the host grain; an agent's
+        // copy, always later than the grain just committed, not at all.
+        assert_eq!(Waits::for_offset(0, host, agent), Waits { native_ns: host, agent_ns: 0 });
+        // 1: the host path doesn't wait; neither copy is waited for.
+        assert_eq!(Waits::for_offset(1, host, agent), Waits { native_ns: 0, agent_ns: 0 });
+        // 2 and up: slack for an agent's upload.
+        assert_eq!(Waits::for_offset(2, host, agent), Waits { native_ns: 0, agent_ns: agent });
+        assert_eq!(Waits::for_offset(3, host, agent), Waits { native_ns: 0, agent_ns: agent });
     }
 }

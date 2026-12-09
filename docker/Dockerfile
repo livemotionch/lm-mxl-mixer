@@ -3,7 +3,8 @@
 #   docker build -f docker/Dockerfile -t lm-mxl-mixer:dev .
 # MXL pin: dmf-mxl/mxl release/v1.1 218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7, fabrics off
 # (the mxl-stack functions' pin). libmxl-gpu (GPU copies of flows,
-# docs/gpu-backend.md §13): livemotionch/mxl-gpu v0.1.0, the library only.
+# docs/gpu-backend.md §13): livemotionch/mxl-gpu 0.3 (main ac24f3c until v0.3.0 is
+# tagged: then MXL_GPU_REF=v0.3.0, and the tag in Cargo.toml), the library only.
 
 FROM ubuntu:24.04 AS mxl
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -15,9 +16,10 @@ RUN VCPKG_ROOT=/opt/vcpkg MXL_BUILD_DIR=/tmp/mxl /usr/local/bin/build-mxl.sh /op
 
 # libmxl-gpu: no link dependencies (libmxl and libcuda are loaded at run time).
 FROM mxl AS mxlgpu
-ARG MXL_GPU_REF=v0.1.0
-RUN git clone --depth 1 --branch ${MXL_GPU_REF} https://github.com/livemotionch/mxl-gpu /tmp/mxl-gpu \
-    && cd /tmp/mxl-gpu \
+# A tag or a commit.
+ARG MXL_GPU_REF=ac24f3c2c8a053218651e4e6243c6d96b444b67e
+RUN git init -q /tmp/mxl-gpu && cd /tmp/mxl-gpu \
+    && git fetch -q --depth 1 https://github.com/livemotionch/mxl-gpu "${MXL_GPU_REF}" && git checkout -q FETCH_HEAD \
     && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMXL_GPU_BUILD_AGENT=OFF -DMXL_GPU_BUILD_TESTS=OFF \
         -DCMAKE_INSTALL_PREFIX=/opt/mxl-gpu \
     && cmake --build build && cmake --install build \
@@ -63,5 +65,5 @@ LABEL org.opencontainers.image.title="lm-mxl-mixer" \
       org.opencontainers.image.description="Vision mixer for MXL, CPU or GPU (Livemotion)" \
       org.opencontainers.image.version="${VERSION}" \
       io.dmf.mxl.revision="${MXL_REF}" \
-      ch.livemotion.mxl-gpu.version="0.1.0"
+      ch.livemotion.mxl-gpu.version="0.3.0"
 ENTRYPOINT ["/usr/local/bin/lm-mxl-mixer"]

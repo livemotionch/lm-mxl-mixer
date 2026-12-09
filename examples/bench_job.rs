@@ -298,7 +298,7 @@ fn main() {
     #[cfg(feature = "gpu")]
     let copies = match gpu.as_mut().filter(|_| std::env::var("GPU_FLOWS").as_deref() == Ok("1")) {
         Some(g) => {
-            g.enable_flows(lm_mxl_mixer::config::GpuFlowsHost::Always, 5_000_000).expect("libmxl-gpu");
+            g.enable_flows(lm_mxl_mixer::config::GpuFlowsHost::Always, lm_mxl_mixer::gpu::Waits::all(5_000_000)).expect("libmxl-gpu");
             let c = copies::Copies::new(g.device_uuid(), &f);
             f.flows = Some((c.domain.clone(), c.flows.clone()));
             Some(c)

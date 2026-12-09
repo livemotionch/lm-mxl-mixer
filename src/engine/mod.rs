@@ -72,6 +72,10 @@ pub struct InputStatus {
     /// Where the GPU took its last frame from: `gpu-copy` (the flow's GPU
     /// copy) or `host` (uploaded); `None` when it was not uploaded
     pub from: Option<&'static str>,
+    /// Who fills its flow's GPU copy: `native` (the flow's writer, in step
+    /// with its host grains) or `agent` (mxl-gpu-agent); `None`: no copy
+    /// (yet), or not read on the GPU
+    pub gpu_copy_kind: Option<&'static str>,
 }
 
 /// An output's state.
@@ -105,6 +109,9 @@ pub struct GpuTotals {
     /// GPU copies
     pub uploaded_bytes: u64,
     pub device_copied_bytes: u64,
+    /// Frames drawn twice: a slot of an input's GPU copy no longer held its
+    /// grain once the GPU had drawn from it
+    pub redrawn: u64,
 }
 
 /// What the engine did, for `/metrics` and the UI.
@@ -476,8 +483,22 @@ pub fn run(
                 } else {
                     None
                 };
+                let native = r.inputs_native.contains(&i);
+                input.gpu_copy_kind = if native {
+                    Some("native")
+                } else if r.inputs_agent.contains(&i) {
+                    Some("agent")
+                } else {
+                    None
+                };
+                if native && r.inputs_gpu.contains(&i) {
+                    input.counters.gpu_copy_native += 1;
+                }
                 if r.inputs_fallback.contains(&i) {
                     input.counters.gpu_copy_fallback += 1;
+                    if r.inputs_unwaited.contains(&i) {
+                        input.counters.gpu_copy_unwaited += 1;
+                    }
                 }
             }
         }
@@ -513,6 +534,7 @@ pub fn run(
                 g.download_ms += r.gpu_ms[2];
                 g.uploaded_bytes += r.uploaded;
                 g.device_copied_bytes += r.device_copied;
+                g.redrawn += r.redrawn as u64;
             }
             for d in drawn {
                 let Some(os) = st.outputs.get_mut(d.output) else { continue };
@@ -577,6 +599,7 @@ pub fn run(
                     alpha: i.alpha(),
                     alpha_setting: i.alpha_setting,
                     from: i.from,
+                    gpu_copy_kind: i.gpu_copy_kind,
                 })
                 .collect();
         }

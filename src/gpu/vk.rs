@@ -103,6 +103,10 @@ pub struct Vk {
     /// Memory exported by another API or process can be imported as a POSIX
     /// fd (`VK_KHR_external_memory_fd`, `OPAQUE_FD`): GPU copies of flows
     pub fd_import: bool,
+    /// The alignment of a storage buffer binding's offset
+    /// (`minStorageBufferOffsetAlignment`): a slot of a GPU copy is bound at
+    /// its offset
+    pub storage_align: u64,
 }
 
 /// The SPIR-V of the kernels.
@@ -290,6 +294,7 @@ impl Vk {
                 )
                 .map_err(e("query pool"))?;
             let tick_ns = p.limits.timestamp_period as f64;
+            let storage_align = p.limits.min_storage_buffer_offset_alignment.max(1);
             Ok(Vk {
                 _entry: entry,
                 instance,
@@ -311,6 +316,7 @@ impl Vk {
                 host,
                 uuid,
                 fd_import,
+                storage_align,
             })
         }
     }
@@ -670,11 +676,12 @@ impl Vk {
     }
 
     /// One dispatch of `pipeline` over `groups` with the bindings (canvas,
-    /// source, parameters, scratch) and the parameters at word `off`.
-    pub fn dispatch(&self, pipeline: vk::Pipeline, bufs: [&Buf; 4], off: u32, groups: (u32, u32)) {
+    /// source, parameters, scratch; each from a byte offset, a multiple of
+    /// `storage_align`) and the parameters at word `off`.
+    pub fn dispatch(&self, pipeline: vk::Pipeline, bufs: [(&Buf, u64); 4], off: u32, groups: (u32, u32)) {
         let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs
             .iter()
-            .map(|b| [vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(0).range(vk::WHOLE_SIZE)])
+            .map(|(b, at)| [vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(*at).range(vk::WHOLE_SIZE)])
             .collect();
         let writes: Vec<vk::WriteDescriptorSet> = infos
             .iter()

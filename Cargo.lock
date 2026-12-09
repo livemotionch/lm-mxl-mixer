@@ -1033,7 +1033,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lm-mxl-mixer"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "ash",
  "axum",
@@ -1140,8 +1140,8 @@ dependencies = [
 
 [[package]]
 name = "mxl-gpu"
-version = "0.1.0"
-source = "git+https://github.com/livemotionch/mxl-gpu?tag=v0.1.0#a5336ed447e8ca6e642d6bdec747c7ccf2655b7d"
+version = "0.3.0"
+source = "git+https://github.com/livemotionch/mxl-gpu?rev=ac24f3c2c8a053218651e4e6243c6d96b444b67e#ac24f3c2c8a053218651e4e6243c6d96b444b67e"
 dependencies = [
  "libloading",
 ]
