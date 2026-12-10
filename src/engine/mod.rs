@@ -335,8 +335,11 @@ pub fn run(
             .store(outputs.all_open(), Ordering::Relaxed);
         // A standby, or a mixer that handed over: no grain of this frame
         // (the other mixer writes it). The inputs stay open, the engine on
-        // time.
-        if !shared.handover.writes(n) {
+        // time. A standby with the state draws the frame all the same, into
+        // a scratch buffer: threads, caches and the GPU are warm when it
+        // takes over (cold, its first frames on a show came late).
+        let dry = !shared.handover.writes(n);
+        if dry && !shared.handover.warms() {
             for input in inputs.iter_mut() {
                 input.poll(&api, &mut instances, &clock, now);
             }
@@ -510,6 +513,20 @@ pub fn run(
         };
         let pgm = outputs.find(0, OutputKind::Program);
         let pvw = outputs.find(0, OutputKind::Preview);
+        if dry {
+            let size = outputs
+                .list
+                .first()
+                .map_or(0, |o| o.writer.grain_size(height));
+            let _ = compositor.render(&job, &host, &mut DrySink(vec![0; size]));
+            drop(job);
+            if config.parallel.is_none() {
+                threading.took(parallel, started.elapsed().as_secs_f64(), interval);
+            }
+            lock(&shared.stats).index = n;
+            n += 1;
+            continue;
+        }
         let drawn = compositor.render(
             &job,
             &host,
@@ -747,6 +764,21 @@ impl Sources for EngineSources<'_> {
             SrcRef::Clip { clip, .. } => self.clips.get(clip)?.clone()?,
             _ => return None,
         })
+    }
+}
+
+/// A warming standby's frames: drawn into one scratch grain, written
+/// nowhere (no grain opened, no GPU copy published).
+struct DrySink(Vec<u8>);
+
+impl OutputSink for DrySink {
+    fn write(&mut self, _output: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
+        f(&mut self.0);
+        Ok(())
+    }
+
+    fn host_needed(&self, _output: usize) -> bool {
+        false
     }
 }
 

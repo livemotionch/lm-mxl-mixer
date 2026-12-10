@@ -113,6 +113,13 @@ impl Handover {
         self.last_written.store(n, Ordering::Relaxed);
     }
 
+    /// A standby with the state loaded (also once activated, until its
+    /// first grain): it draws every frame it doesn't write (written nowhere)
+    /// to be warm when it takes over. Not a mixer that handed over.
+    pub fn warms(&self) -> bool {
+        self.loaded.load(Ordering::SeqCst) && !self.is_releasing()
+    }
+
     /// Never activated: a standby.
     pub fn is_standby(&self) -> bool {
         self.write_from.load(Ordering::SeqCst) == NEVER
@@ -508,7 +515,11 @@ mod tests {
         assert_eq!(h.phase(), "standby");
         assert!(h.refuses_control().is_some());
         assert!(!h.owns_state());
+        assert!(!h.warms(), "nothing to draw before the load");
+        h.loaded.store(true, Ordering::SeqCst);
+        assert!(h.warms());
         h.write_from.store(100, Ordering::SeqCst);
+        assert!(h.warms(), "until its first grain");
         assert!(!h.writes(99) && h.writes(100) && h.writes(101));
         assert_eq!(h.phase(), "activating");
         h.wrote(100);
@@ -523,6 +534,7 @@ mod tests {
         assert!(h.writes(0) && h.writes(5));
         h.write_until.store(100, Ordering::SeqCst);
         assert!(h.writes(99) && !h.writes(100));
+        assert!(!h.warms(), "a mixer that handed over draws nothing more");
         h.wrote(98);
         assert_eq!(h.phase(), "releasing");
         h.wrote(99);

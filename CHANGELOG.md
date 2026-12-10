@@ -2,6 +2,15 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.8.1
+
+- **A warm standby**: once it has the state, a standby draws every frame
+  it doesn't write, into a scratch grain (no grain opened, no GPU copy
+  published), so its threads, caches and GPU are warm when it takes over.
+  Cold, its first frames on the dev VM's show (1080p50, 8 inputs, scenes)
+  came late: 4 of 1250 programme grains around a handover were missing;
+  `threading` also learns the frame's cost before the switch.
+
 ## 2.8.0
 
 - **Updates without interruption** (`src/handover.rs`, lm-mxl-stack
