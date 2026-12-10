@@ -597,8 +597,9 @@ lm-mxl-stack docs/function-handover.md is the contract; `src/handover.rs`.
   `WEB_PORT` and `NMOS_PORT`). Only when another process holds the shared
   lock libmxl's writers take on the programme flow's `data` file; else it
   starts active (logged). A standby opens its outputs (the same flows: MXL
-  allows several writers), keeps its inputs open, writes no grain, does not
-  register, save `state.json` or remove the output domain, and answers 503
+  allows several writers), keeps its inputs open, writes no grain (2.8.1:
+  once loaded, it draws every frame into a scratch grain, to be warm when
+  it takes over), does not register, save `state.json` or remove the output domain, and answers 503
   to every request that isn't a GET or under `/api/v1/handover`.
 - `GET /api/v1/handover`: `phase` (`standby`, `activating`, `active`,
   `releasing`, `released`), `index` (the engine's grain), `grain_rate`,
