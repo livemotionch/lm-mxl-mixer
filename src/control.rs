@@ -1763,6 +1763,26 @@ impl Control {
         }
     }
 
+    /// Something moves: a transition, a fade (FTB, keyer, DSK) or a scene
+    /// layer fading or moving. A handover waits for it to end.
+    pub fn animating(&self) -> bool {
+        self.mes.iter().any(Me::animating) || self.scene_runtime.iter().any(|r| r.busy())
+    }
+
+    /// What is on air beyond [`Control::saved`], per ME (handover).
+    pub fn live(&self) -> Vec<crate::vision::me::MeLive> {
+        self.mes.iter().map(Me::live).collect()
+    }
+
+    /// Takes over another mixer's [`Control::live`] (after [`Control::apply`]
+    /// of its saved state), cut.
+    pub fn set_live(&mut self, live: &[crate::vision::me::MeLive]) {
+        for (me, l) in self.mes.iter_mut().zip(live) {
+            me.set_live(l);
+        }
+        self.changed();
+    }
+
     /// The saved state.
     pub fn saved(&self) -> Saved {
         Saved {

@@ -587,3 +587,41 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
 - Shutdown (SIGTERM, within `SHUTDOWN_TIMEOUT_S`): engine stopped (writers and
   readers released), NMOS resources deleted, state saved, own output domain
   removed with `MXL_CLEANUP_ON_EXIT`.
+
+### 4.1 Updates without interruption (2.8)
+
+lm-mxl-stack docs/function-handover.md is the contract; `src/handover.rs`.
+
+- `LM_HANDOVER=standby`: started next to the running mixer (same
+  `NMOS_SEED`, `MXL_OUTPUT_DOMAIN_DIR` and state directory, its own
+  `WEB_PORT` and `NMOS_PORT`). Only when another process holds the shared
+  lock libmxl's writers take on the programme flow's `data` file; else it
+  starts active (logged). A standby opens its outputs (the same flows: MXL
+  allows several writers), keeps its inputs open, writes no grain, does not
+  register, save `state.json` or remove the output domain, and answers 503
+  to every request that isn't a GET or under `/api/v1/handover`.
+- `GET /api/v1/handover`: `phase` (`standby`, `activating`, `active`,
+  `releasing`, `released`), `index` (the engine's grain), `grain_rate`,
+  `write_from`, `write_until`, `last_written`, `loaded`, `ready` (loaded and
+  every output open), `frozen`, `busy` (something moves), `registered`.
+- `POST …/freeze {timeout_ms?}` (running mixer; default 60 s): control is
+  refused from then on (until `abort`, or the timeout without a release);
+  answers `{snapshot: {saved, live, connections, version}, index}`: the
+  saved state (§3.2), per ME FTB, keyers and DSKs on air and where the
+  T-bar rests, the IS-05 connections. 409 `busy` while a transition, a fade
+  or a scene layer's fade or move runs.
+- `POST …/load <snapshot>` (standby): the media pool read again from disk
+  (what changed since it started), the state applied (topology and NMOS
+  resources as a config import), what is on air cut on, the connections
+  restored.
+- `POST …/release {at}` (frozen running mixer) and `POST …/activate {at}`
+  (loaded standby): the first writes grains below `at`, the second from
+  `at`; each grain is written by exactly one. 409 `too_late` when `at` is
+  less than two grains ahead of the engine.
+- `POST …/register`: the activated mixer registers in NMOS (the same ids;
+  after the old one deregistered).
+- `POST …/abort`: a releasing or released mixer writes again (its writers
+  are still open) and takes control; an activated standby that has not
+  written yet waits again, unloaded.
+- A mixer that released leaves `state.json` and the output domain alone
+  when it stops (they are the new mixer's), and deregisters as usual.

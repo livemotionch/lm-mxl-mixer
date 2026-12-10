@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use lm_mxl_mixer::config::Config;
 use lm_mxl_mixer::control::{self, Control};
 use lm_mxl_mixer::engine::{self, outputs::Outputs, Shared};
+use lm_mxl_mixer::handover::{self, Handover};
 use lm_mxl_mixer::mxlio::{self, domain};
 use lm_mxl_mixer::{api, nmos, preview, tally, topology};
 
@@ -111,6 +112,22 @@ async fn run(config: Config) -> ExitCode {
         }
     };
     let cleanup = config.cleanup_on_exit && !foreign;
+
+    // An update without interruption (handover.rs): a standby only while
+    // another mixer writes the flows it takes over.
+    let standby = std::env::var("LM_HANDOVER").is_ok_and(|v| v == "standby");
+    let standby = standby
+        && {
+            let pgm = engine::outputs::flow_id(&config.seed, "pgm");
+            let other = handover::other_writer(&config.output_domain_dir, pgm);
+            if !other {
+                tracing::warn!("LM_HANDOVER=standby, but no other mixer writes the programme flow {pgm}: starting active");
+            }
+            other
+        };
+    if standby {
+        tracing::info!("standby: taking over from the mixer that writes these flows when told to");
+    }
     let abort = |config: &Config, code: u8, msg: String| {
         if created {
             let _ = domain::remove_output_domain(&config.output_domain_dir, &config.scan_path);
@@ -146,7 +163,15 @@ async fn run(config: Config) -> ExitCode {
             tracing::warn!("saved state: {w}");
         }
     }
-    let shared = Shared::new(control, topology.inputs.len());
+    let shared = Shared::with_handover(
+        control,
+        topology.inputs.len(),
+        if standby {
+            Handover::standby()
+        } else {
+            Handover::active()
+        },
+    );
 
     // The media pool, loaded in the background: whatever is on disk.
     {
@@ -291,6 +316,10 @@ async fn run(config: Config) -> ExitCode {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tick.tick().await;
+                // A standby's or a handed-over mixer's state is the other one's.
+                if !shared.handover.owns_state() {
+                    continue;
+                }
                 let now = shared.control().saved();
                 if now != last {
                     if let Err(e) = control::store_saved(&path, &now) {
@@ -320,7 +349,9 @@ async fn run(config: Config) -> ExitCode {
     });
     let nmos_task = tokio::spawn(nmos_server.run());
     tally::spawn_is07(node.clone(), shared.clone());
-    node.start_registration();
+    if !standby {
+        node.start_registration();
+    }
     tracing::info!(
         "web on {web_addr}, NMOS node {} on {}:{}",
         node.node_id(),
@@ -334,16 +365,27 @@ async fn run(config: Config) -> ExitCode {
     let sequence = async {
         shared.stop.store(true, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || engine_thread.join()).await;
-        node.shutdown(
-            deadline
-                .saturating_sub(Duration::from_secs(1))
-                .max(Duration::from_secs(1)),
-        )
-        .await;
-        if let Err(e) = control::store_saved(&state_path, &shared.control().saved()) {
-            tracing::error!("saving {}: {e}", state_path.display());
+        // A standby never registered: the node's ids are the running mixer's.
+        if shared.handover.registered.load(Ordering::SeqCst) {
+            node.shutdown(
+                deadline
+                    .saturating_sub(Duration::from_secs(1))
+                    .max(Duration::from_secs(1)),
+            )
+            .await;
         }
-        if cleanup {
+        // A standby's state and flows, or those of a mixer that handed
+        // over, are the other mixer's: kept as they are.
+        let owns = shared.handover.owns_state();
+        if !owns {
+            tracing::info!("handover: leaving the state and the output domain to the other mixer");
+        }
+        if owns {
+            if let Err(e) = control::store_saved(&state_path, &shared.control().saved()) {
+                tracing::error!("saving {}: {e}", state_path.display());
+            }
+        }
+        if cleanup && owns {
             match domain::remove_output_domain(&config.output_domain_dir, &config.scan_path) {
                 Ok(()) => tracing::info!(
                     "removed output domain {}",

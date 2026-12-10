@@ -155,11 +155,23 @@ pub struct Shared {
     /// Routes of the audio receivers
     pub audio_routes: Mutex<Vec<Option<Route>>>,
     pub audio: Mutex<audio::AudioStats>,
+    /// Which grains this mixer writes (an update without interruption,
+    /// [`crate::handover`])
+    pub handover: crate::handover::Handover,
 }
 
 impl Shared {
     /// `audio_inputs`: the audio receivers (the inputs at start).
     pub fn new(control: Control, audio_inputs: usize) -> Arc<Shared> {
+        Shared::with_handover(control, audio_inputs, crate::handover::Handover::active())
+    }
+
+    /// [`Shared::new`] of a mixer that starts as `handover` says (a standby).
+    pub fn with_handover(
+        control: Control,
+        audio_inputs: usize,
+        handover: crate::handover::Handover,
+    ) -> Arc<Shared> {
         Arc::new(Shared {
             control: Mutex::new(control),
             routes: Mutex::new(HashMap::new()),
@@ -168,6 +180,7 @@ impl Shared {
             preview: Mutex::new(None),
             audio_routes: Mutex::new(vec![None; audio_inputs]),
             audio: Mutex::new(audio::AudioStats::default()),
+            handover,
         })
     }
 
@@ -315,6 +328,21 @@ pub fn run(
                 input.writable = writable;
                 input.gpu_flows = gpu_flows;
             }
+        }
+        shared
+            .handover
+            .outputs_ready
+            .store(outputs.all_open(), Ordering::Relaxed);
+        // A standby, or a mixer that handed over: no grain of this frame
+        // (the other mixer writes it). The inputs stay open, the engine on
+        // time.
+        if !shared.handover.writes(n) {
+            for input in inputs.iter_mut() {
+                input.poll(&api, &mut instances, &clock, now);
+            }
+            lock(&shared.stats).index = n;
+            n += 1;
+            continue;
         }
         let crate::control::FrameAll {
             topology_rev: frame_rev,
@@ -625,6 +653,7 @@ pub fn run(
         if config.parallel.is_none() {
             threading.took(parallel, secs, interval);
         }
+        shared.handover.wrote(n);
         let mut st = lock(&shared.stats);
         st.frames += 1;
         st.index = n;

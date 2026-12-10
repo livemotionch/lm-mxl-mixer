@@ -123,6 +123,7 @@ The platform's (as every mxl-stack function):
 | `NMOS_PORT` | `3332` | Node and Connection APIs |
 | `NMOS_DNS_SD` | `false` | mDNS (the `dns-sd` feature of mxl-nmos is not built in) |
 | `WEB_PORT` | `8180` | UI, API, metrics |
+| `LM_HANDOVER` | unset | `standby`: take over from the mixer writing these flows when told to (2.8, SPECIFICATION §4.1) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` | Where the domains are |
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan path>/vision-mixer` | Own output domain |
 | `MXL_CLEANUP_ON_EXIT` | `false` | Remove the own domain at shutdown |
@@ -339,6 +340,7 @@ cargo run --release --example bench_frame  # a whole frame of a realistic show, 
 MIXER_GPU_TEST=require cargo test --release --features gpu gpu::   # the GPU against the CPU (a GPU, or lavapipe)
 cargo run --release --features gpu --example bench_job -- 100 1080 gpu   # the same show end to end on the GPU
 BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/e2e.py /Volumes/mxl/e2e
+BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/handover_e2e.py /Volumes/mxl/ho   # an update without interruption
 BENCH_INPUTS=8 GPU_FLOWS=1 cargo run --release --features gpu --example bench_job -- 300 1080 gpu   # inputs from GPU copies
 python3 tests/gpu_flows_e2e.py --image <mixer image>   # GPU copies of flows against a mixer without (NVIDIA host, docker)
 ```
@@ -361,6 +363,12 @@ python3 tests/gpu_flows_e2e.py --image <mixer image>   # GPU copies of flows aga
   override), PiP, re-entry and its tally, FTB (black and silent); no
   missing PGM grains; metrics; config export and import; SIGTERM (exit 143) and
   a restart that restores state and routes. 26 checks, all passing on the VM.
+- **Handover** (`tests/handover_e2e.py`): a second mixer takes over a
+  running one's flows at a grain (SPECIFICATION §4.1): no programme grain
+  missing or invalid, its first 100 grains bit-identical to what the first
+  drew, programme, preview and a keyer on air carried over, control refused
+  while standby or frozen, no freeze during a fade. 19 checks, all passing
+  on the build VM (libmxl built there, flows on disk).
 - **Tools** in the image: `mxl-pattern` (TAI-locked v210/v210a/audio test
   flows) and `mxl-grab` (pixels, PPM frames, grain timing, audio levels and
   per-grain hashes of any flow).

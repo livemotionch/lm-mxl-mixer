@@ -241,6 +241,18 @@ pub struct MeFrame {
     pub events: FrameEvents,
 }
 
+/// What an ME has on air beyond its saved settings ([`Me::live`]): carried
+/// from one mixer to the next in a handover.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MeLive {
+    pub ftb: bool,
+    pub keyers: Vec<bool>,
+    pub dsks: Vec<bool>,
+    /// The T-bar lever rests at the far end (after a transition it completed)
+    pub tbar_inverted: bool,
+}
+
 /// The state machine of one ME. See the module docs.
 #[derive(Debug, Clone)]
 pub struct Me {
@@ -452,6 +464,40 @@ impl Me {
 
     pub fn dsk_level(&self, dsk: usize) -> f64 {
         self.dsks.get(dsk).map_or(0.0, |k| k.level)
+    }
+
+    /// A transition runs or something fades (FTB, a keyer, a DSK): the
+    /// ME's live state is not one [`MeLive`] can carry.
+    pub fn animating(&self) -> bool {
+        self.active.is_some()
+            || self.ftb.moving()
+            || self.keyers.iter().any(Fade::moving)
+            || self.dsks.iter().any(Fade::moving)
+    }
+
+    /// What is on air beyond the saved settings (handover): FTB, keyers,
+    /// DSKs and where the T-bar lever rests. Only whole while nothing
+    /// animates ([`Me::animating`]).
+    pub fn live(&self) -> MeLive {
+        MeLive {
+            ftb: self.ftb.on,
+            keyers: self.keyers.iter().map(|k| k.on).collect(),
+            dsks: self.dsks.iter().map(|k| k.on).collect(),
+            tbar_inverted: self.tbar_inverted,
+        }
+    }
+
+    /// Takes over [`Me::live`] of another mixer, cut (no fades).
+    pub fn set_live(&mut self, l: &MeLive) {
+        self.ftb.set(l.ftb, None);
+        for (k, on) in self.keyers.iter_mut().zip(&l.keyers) {
+            k.set(*on, None);
+        }
+        for (k, on) in self.dsks.iter_mut().zip(&l.dsks) {
+            k.set(*on, None);
+        }
+        self.tbar_inverted = l.tbar_inverted;
+        self.tbar_position = self.tbar_rest();
     }
 
     fn check_input(&self, input: Option<usize>) -> Result<(), VisionError> {

@@ -237,6 +237,15 @@ impl Outputs {
         changed
     }
 
+    /// Every output of the topology is open (none still being opened).
+    pub fn all_open(&self) -> bool {
+        self.opened.is_none()
+            && self
+                .want
+                .iter()
+                .all(|k| self.list.iter().any(|o| &o.key == k))
+    }
+
     pub fn find(&self, me: usize, kind: OutputKind) -> Option<usize> {
         self.list.iter().position(|o| o.me == me && o.kind == kind)
     }

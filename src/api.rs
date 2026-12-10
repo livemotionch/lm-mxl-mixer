@@ -281,6 +281,11 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/config", get(config))
         .route("/api/v1/config/export", get(export))
         .route("/api/v1/config/import", post(import))
+        .merge(crate::handover::router())
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            crate::handover::guard,
+        ))
         .with_state(app)
 }
 

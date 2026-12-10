@@ -2,6 +2,28 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.8.0
+
+- **Updates without interruption** (`src/handover.rs`, lm-mxl-stack
+  docs/function-handover.md). A mixer started with `LM_HANDOVER=standby`
+  next to a running one (same `NMOS_SEED`, output domain and state
+  directory, its own ports) opens the same output flows (libmxl lets
+  several writers hold a flow), reads its inputs, but writes no grain, does
+  not register in NMOS, does not save its state and refuses control (503).
+  `/api/v1/handover`: `freeze` the running mixer (control refused, its
+  saved state, what is on air (keyers, DSKs, FTB, where the T-bar rests)
+  and its IS-05 connections answered; 409 `busy` while a transition, fade
+  or scene animation runs), `load` that into the standby (the media pool
+  read again from disk), `release` the running one at grain `at` (it
+  writes the grains below) and `activate` the standby there (it writes
+  from `at`), `register` the new one in NMOS once the old one stopped;
+  `abort` undoes either side. A mixer that handed over leaves the state
+  and the output domain alone when it stops. A standby with nobody else
+  writing its programme flow (after a reboot or a crash) starts active.
+  End to end (`tests/handover_e2e.py`): no programme grain missing or
+  invalid across the switch, the new mixer's grains bit-identical to what
+  the old one drew, about 1.1 s from freeze to register.
+
 ## 2.7.0
 
 - **Late inputs: the newest complete grain, never a partial head** (CPU and
