@@ -319,7 +319,14 @@ async fn health(State(app): State<App>) -> Json<Value> {
         "tai_offset_s": app.tai_offset_s,
         "backend": st.backend,
         "adapter": st.adapter,
+        "realtime": realtime_json(),
     }))
+}
+
+/// `MIXER_RT_PRIORITY` and which drawing threads run `SCHED_FIFO`.
+fn realtime_json() -> Value {
+    let (priority, engine, workers) = crate::realtime::status();
+    json!({"priority": priority, "engine": engine, "compositor_threads": workers})
 }
 
 async fn state(State(app): State<App>) -> Json<Value> {
@@ -1475,6 +1482,13 @@ async fn metrics(State(app): State<App>) -> Response {
         m,
         "# HELP lm_mixer_backend_fallbacks_total Times the GPU failed and the CPU took over\n# TYPE lm_mixer_backend_fallbacks_total counter\nlm_mixer_backend_fallbacks_total {}",
         st.backend_fallbacks
+    );
+    let (_, rt_engine, rt_workers) = crate::realtime::status();
+    let _ = writeln!(
+        m,
+        "# HELP lm_mixer_realtime 1 when the engine thread runs SCHED_FIFO (MIXER_RT_PRIORITY and SYS_NICE)\n# TYPE lm_mixer_realtime gauge\nlm_mixer_realtime {}\n# HELP lm_mixer_realtime_compositor_threads Compositor workers running SCHED_FIFO\n# TYPE lm_mixer_realtime_compositor_threads gauge\nlm_mixer_realtime_compositor_threads {}",
+        u8::from(rt_engine),
+        rt_workers
     );
     for (name, help, f) in [
         ("lm_mixer_input_frames_late_total", "Frames drawn from an older grain than wanted (the writer was behind)", 0),

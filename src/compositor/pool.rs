@@ -156,6 +156,7 @@ fn take_tasks(shared: &Shared, tasks: usize, f: &(dyn Fn(usize) + Sync + '_)) {
 }
 
 fn worker(shared: &Shared) {
+    crate::realtime::apply(false);
     let mut seen = 0u64;
     loop {
         let (job, tasks) = {

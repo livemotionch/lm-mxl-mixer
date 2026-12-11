@@ -54,9 +54,17 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=mxl /opt/mxl/lib/libmxl.so* /usr/local/lib/
 COPY --from=mxlgpu /opt/mxl-gpu/lib/libmxl-gpu.so* /usr/local/lib/
 COPY --from=build /usr/local/bin/lm-mxl-mixer /usr/local/bin/mxl-pattern /usr/local/bin/mxl-grab /usr/local/bin/
+# CAP_SYS_NICE as a permitted file capability only (+p, not +e): a container
+# granted SYS_NICE lets it into the permitted set and the mixer raises it to
+# run its drawing threads SCHED_FIFO (MIXER_RT_PRIORITY); one without it
+# starts as before.
 RUN ldconfig && ldd /usr/local/lib/libmxl.so.1 | (! grep -q "not found") \
     && ldd /usr/local/lib/libmxl-gpu.so.0 | (! grep -q "not found") \
-    && ldd /usr/local/bin/lm-mxl-mixer | (! grep -q "not found")
+    && ldd /usr/local/bin/lm-mxl-mixer | (! grep -q "not found") \
+    && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libcap2-bin \
+    && setcap cap_sys_nice+p /usr/local/bin/lm-mxl-mixer \
+    && getcap /usr/local/bin/lm-mxl-mixer | grep -q 'cap_sys_nice=p' \
+    && apt-get purge -y libcap2-bin && rm -rf /var/lib/apt/lists/*
 USER 1000:1000
 ENV MIXER_STATE_DIR=/config
 # Web/API/metrics, NMOS.

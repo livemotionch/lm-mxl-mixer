@@ -14,6 +14,7 @@ pub mod migrate;
 pub mod mxlio;
 pub mod nmos;
 pub mod preview;
+pub mod realtime;
 pub mod sequence;
 pub mod tally;
 pub mod topology;

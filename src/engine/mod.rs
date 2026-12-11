@@ -206,6 +206,7 @@ pub fn run(
     mut audio: Option<audio::AudioPath>,
     chosen: backend::Chosen,
 ) {
+    crate::realtime::apply(true);
     let clock = Clock::new(api.clone());
     let f = config.format;
     let rate = mxlio::rational(f.rate_n, f.rate_d);

@@ -41,6 +41,11 @@ fn main() -> ExitCode {
             config.log_level
         )))
         .init();
+    // Real-time drawing threads (MIXER_RT_PRIORITY): before any of them starts.
+    if let Err(e) = lm_mxl_mixer::realtime::start() {
+        eprintln!("lm-mxl-mixer: invalid configuration: {e}");
+        return ExitCode::from(EX_CONFIG);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

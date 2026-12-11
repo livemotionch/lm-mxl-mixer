@@ -2,6 +2,22 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.9.1
+
+- **Real-time drawing threads** (`MIXER_RT_PRIORITY`, off by default, 1–49):
+  the engine thread and the compositor's strip workers run `SCHED_FIFO` at
+  that priority, so other work on the host can't hold a frame back past its
+  grain. The image gives the binary `CAP_SYS_NICE` as a permitted file
+  capability (`setcap cap_sys_nice+p`); with `SYS_NICE` granted to the
+  container the mixer raises it at start (logged: `effective capabilities:
+  sys_nice`, `engine thread: SCHED_FIFO <p>`), without it it runs
+  `SCHED_OTHER` as before. `/api/v1/health` `realtime: {priority, engine,
+  compositor_threads}`; metrics `lm_mixer_realtime`,
+  `lm_mixer_realtime_compositor_threads`. Why: on the dev VM (1080p50 on 4
+  CPU threads, load ~20 on 16 cores, no reserved cores) 0.5 % of frames ran
+  past 20 ms and a container stopping or starting (also the old mixer's
+  at a handover) pushed one past 40 ms: the engine skipped 2 grains.
+
 ## 2.9.0
 
 - **No TSL out**: the mixer's tally goes out only over IS-07 (its tally

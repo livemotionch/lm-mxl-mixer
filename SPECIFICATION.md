@@ -586,6 +586,13 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
   readers released), NMOS resources deleted, state saved, own output domain
   removed with `MXL_CLEANUP_ON_EXIT`.
 
+- **Real time** (2.9.1, `MIXER_RT_PRIORITY`): the engine thread and the
+  strip workers run `SCHED_FIFO` at that priority (1–49; off by default)
+  when the container grants `SYS_NICE` (the binary's permitted file
+  capability is raised to effective at start); refused or not granted:
+  `SCHED_OTHER`, logged. `/api/v1/health` `realtime`, metric
+  `lm_mixer_realtime`.
+
 ### 4.1 Updates without interruption (2.8)
 
 lm-mxl-stack docs/function-handover.md is the contract; the crate

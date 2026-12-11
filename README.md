@@ -123,6 +123,7 @@ The platform's (as every mxl-stack function):
 | `NMOS_PORT` | `3332` | Node and Connection APIs |
 | `NMOS_DNS_SD` | `false` | mDNS (the `dns-sd` feature of mxl-nmos is not built in) |
 | `WEB_PORT` | `8180` | UI, API, metrics |
+| `MIXER_RT_PRIORITY` | off | `SCHED_FIFO` priority (1–49) of the drawing threads (engine and compositor workers); needs `SYS_NICE` (2.9.1) |
 | `LM_HANDOVER` | unset | `standby`: take over from the mixer writing these flows when told to (2.8, SPECIFICATION §4.1) |
 | `MXL_DOMAIN_SCAN_PATH` | `/Volumes/mxl` | Where the domains are |
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan path>/vision-mixer` | Own output domain |
