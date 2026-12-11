@@ -8,7 +8,7 @@ MXL media function next to the functions of
 [mxl-stack](https://github.com/LeeO86/mxl-stack), with the same conventions (one
 container, host network, uid 1000, the `/Volumes/mxl` tmpfs, NMOS IS-04/IS-05
 with the MXL transport, a web UI, Prometheus metrics, WebRTC previews through
-MediaMTX, TSL tally), and is a drop-in alternative to
+MediaMTX, IS-07 tally), and is a drop-in alternative to
 [FlowXer](https://github.com/firesh0ot/FlowXer), with or without a GPU.
 
 It mixes at 10 bits straight in v210 (see [How it works](#how-it-works)).
@@ -55,8 +55,9 @@ its audio bars from "VM PGM Audio") and preview.*
   boolean sources, `In {n} Tally Program` and `In {n} Tally Preview`, and
   the same per scene and re-entered ME output, each tagged
   `urn:x-lm:tally-of` with the receiver or sender it is about, pushed at once over the node's WebSocket with the
-  grain of the change as `origin_timestamp`), over TSL UMD 5.0,
-  `GET /api/v1/tally` and metrics.
+  grain of the change as `origin_timestamp`), `GET /api/v1/tally` and
+  metrics. No TSL (2.9): the stack lights its tally from the IS-07 senders
+  and speaks TSL to the outside itself.
 - **Audio**: audio follows video (equal-power through transitions, silent with
   FTB) or one input passed through. A full audio mixer is
   [mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer)'s job.
@@ -106,8 +107,7 @@ crosspoint or with IS-05. The UI is on `http://HOST:8180/`.
 
 **Ports** (host network, free in mxl-stack's port plan): web, API and metrics
 `8180`, NMOS `3332` (also the IS-07 Events API and WebSocket of the tally,
-`/x-nmos/events/…`). TSL tally is sent over UDP to the configured TSL
-receivers; no port is opened for it. The preview is published to the shared MediaMTX.
+`/x-nmos/events/…`). The preview is published to the shared MediaMTX.
 
 ## Settings
 
@@ -158,8 +158,6 @@ The mixer's:
 | `MIXER_PARALLEL` | `auto` | `auto` (strips only when a frame takes > 70% of the interval), `on`, `off` |
 | `MIXER_STATE_DIR` | `/config` | `state.json` (operator state), `connections.json` (IS-05) |
 | `PREVIEW_FPS`, `PREVIEW_KBPS` | `25`, `1500` | Preview mosaic |
-| `TSL_TARGETS` | unset | TSL UMD 5.0 receivers, `host:port,...` (also `PUT /api/v1/tally/receivers`) |
-| `TSL_SCREEN` | `0` | TSL screen index |
 | `MIXER_DECIMATE` | on | `0`: strong downscales (7.5:1 and more) read every row (comparisons) |
 | `MIXER_SIMD` | the CPU's best | `none`, `sse41` or `avx2`: cap the kernels (comparisons) |
 | `MIXER_BACKEND` | `auto` | The compositor: `cpu`, `gpu` (exit 78 without a usable GPU) or `auto` (the GPU when there is one and it draws the start-up test frame as the CPU does, else the CPU). See [docs/gpu-backend.md](docs/gpu-backend.md) |
@@ -209,7 +207,7 @@ curl $U/state; curl http://HOST:8180/metrics
 ```
 
 The full list (state, WebSocket, buses, take, cut, auto, T-bar, FTB,
-transitions, next-transition ties, keyers, labels and the buttons' order, tally and TSL receivers,
+transitions, next-transition ties, keyers, labels and the buttons' order, tally,
 inputs, outputs, preview, config export and import, health) is in
 [SPECIFICATION.md §3](SPECIFICATION.md#3-control).
 
@@ -334,7 +332,7 @@ Per-scene costs on one thread are in [docs/v210.md](docs/v210.md).
 ## Tests
 
 ```bash
-cargo test --release                       # unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, TSL, IS-07 tally, premultiplied keys; tests/is07.rs
+cargo test --release                       # unit tests: kernels vs reference, transitions, state machine, API, NMOS ids, IS-07 tally, premultiplied keys; tests/is07.rs
 cargo run --release --example bench10      # renderer benchmarks (scenes, grids of 4/8/16 sources, preview mosaic)
 cargo run --release --example bench_frame  # a whole frame of a realistic show, stage by stage (1080p, 2160p)
 MIXER_GPU_TEST=require cargo test --release --features gpu gpu::   # the GPU against the CPU (a GPU, or lavapipe)
@@ -349,7 +347,7 @@ python3 tests/gpu_flows_e2e.py --image <mixer image>   # GPU copies of flows aga
   layouts (`tests10.rs`), the v210 and SIMD kernels against scalar twins,
   the 8-bit engine's tests, the transition maths and the ME state machine
   (ties, DSKs, clean feed), control (re-entry tally,
-  audio weights, saved state), TSL packets, flow definitions, the IS-07 tally
+  audio weights, saved state), flow definitions, the IS-07 tally
   of each input (cut, transition, keyer, re-entry, preview).
 - **IS-07** (`tests/is07.rs`): the mixer's NMOS node on a real port, its
   tally senders and their IS-05 `active`; an nmos-events client (as the

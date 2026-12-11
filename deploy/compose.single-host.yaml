@@ -6,8 +6,8 @@
 #
 # Port plan (host network, one port space with the stack):
 #   web/API/metrics 8180, NMOS 3332 (both free in the stack's plan: 8170 scopes,
-#   8190 audio mixer; NMOS 3322 scopes, 3342 audio mixer). TSL is sent, not
-#   received (TSL_TARGETS or the API), so no listening port.
+#   8190 audio mixer; NMOS 3322 scopes, 3342 audio mixer). Tally goes out
+#   over IS-07 (the NMOS node), so no tally port.
 # The image is built from this repository (docker/Dockerfile), not pulled.
 
 services:
@@ -46,7 +46,6 @@ services:
       PREVIEW_WHEP_URL: ${PREVIEW_WHEP_URL:-http://${HOST_IP}:8889}
       PREVIEW_HLS_URL: ${PREVIEW_HLS_URL:-http://${HOST_IP}:8888}
       MEDIAMTX_API_URL: http://127.0.0.1:9997
-      # TSL_TARGETS: 192.0.2.40:8900
     volumes:
       - type: bind
         source: ${MXL_ROOT:-/Volumes/mxl}

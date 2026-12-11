@@ -286,7 +286,15 @@ async fn run(config: Config) -> ExitCode {
         Arc::new(layout)
     });
 
-    tally::spawn(shared.clone(), config.tsl_screen);
+    // TSL out is gone (2.9): an old instance's TSL_TARGETS/TSL_SCREEN do nothing.
+    if ["TSL_TARGETS", "TSL_SCREEN"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+    {
+        tracing::info!(
+            "TSL_TARGETS/TSL_SCREEN ignored: no TSL out since 2.9 (tally over IS-07; the stack speaks TSL)"
+        );
+    }
 
     // The compositor: the CPU, or the GPU (MIXER_BACKEND).
     let chosen = match engine::backend::choose(&config) {

@@ -83,8 +83,6 @@ pub struct Config {
     pub preview_fps: u32,
     pub preview_kbps: u32,
     pub ffmpeg: String,
-    pub tsl_targets: Vec<String>,
-    pub tsl_screen: u16,
     pub log_level: String,
 }
 
@@ -340,15 +338,6 @@ impl Config {
             preview_fps: ranged("PREVIEW_FPS", 25, 1, 60)? as u32,
             preview_kbps: ranged("PREVIEW_KBPS", 1500, 100, 20_000)? as u32,
             ffmpeg: var("PREVIEW_FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
-            tsl_targets: var("TSL_TARGETS")
-                .map(|v| {
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            tsl_screen: parse("TSL_SCREEN", 0)?,
             log_level: var("LOG_LEVEL").unwrap_or_else(|| "info".into()),
         })
     }

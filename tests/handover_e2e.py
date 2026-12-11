@@ -9,12 +9,16 @@ programme grain meanwhile: none may be missing or invalid.
 
     BIN=target/release LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/handover_e2e.py [/Volumes/mxl/lmho]
 
+BIN_A (default BIN) is where mixer A's binary is: an older version handing
+over to this one (e.g. 2.8.3, whose state still has TSL receivers).
+
 Exit status 0 when every check passes. Needs libmxl and a tmpfs (the
 default is a directory below /dev/shm).
 """
 import json, math, os, shutil, signal, subprocess, sys, time, urllib.request
 
 BIN = os.environ.get("BIN", "target/release")
+BIN_A = os.environ.get("BIN_A", BIN)
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "/dev/shm/lm-mxl-mixer-handover"
 FMT = os.environ.get("E2E_FORMAT", "720p50")
 PORTS = {"a": (18281, 13433), "b": (18282, 13435)}
@@ -62,7 +66,7 @@ def mixer(name, env, extra=None):
     e = dict(env)
     e.update({"WEB_PORT": str(PORTS[name][0]), "NMOS_PORT": str(PORTS[name][1])})
     e.update(extra or {})
-    p = subprocess.Popen([f"{BIN}/lm-mxl-mixer"], env=e, stderr=open(f"{ROOT}/{name}.log", "w"))
+    p = subprocess.Popen([f"{BIN_A if name == 'a' else BIN}/lm-mxl-mixer"], env=e, stderr=open(f"{ROOT}/{name}.log", "w"))
     procs.append(p)
     wait(f"mixer {name}", lambda: call("GET", api(name, "/health"))[0] == 200)
     return p
@@ -82,6 +86,8 @@ def main():
         "MXL_DOMAIN_SCAN_PATH": ROOT, "MXL_OUTPUT_DOMAIN_DIR": f"{ROOT}/mixer", "MIXER_STATE_DIR": f"{ROOT}/state",
         "MIXER_FORMAT": FMT, "MIXER_INPUTS": "3", "MIXER_MES": "1", "MIXER_KEYERS_PER_ME": "1", "MIXER_DSKS": "1",
         "NMOS_SEED": "handover-mixer", "MIXER_THREADS": "2", "LOG_LEVEL": "info", "MXL_CLEANUP_ON_EXIT": "true",
+        # Set on instances of 2.8 and older; ignored since 2.9 (no TSL out).
+        "TSL_TARGETS": "127.0.0.1:8900",
     })
     # A standby with nobody writing its flows starts active.
     lonely = mixer("b", env, {"LM_HANDOVER": "standby"})
@@ -109,6 +115,8 @@ def main():
     call("POST", api("a", "/mixer/preview"), {"source": "in-3"})
     call("PATCH", api("a", "/keyers/me-1-key-1"), {"source": "in-1"})
     call("POST", api("a", "/keyers/me-1-key-1/cut"), {"on": True})
+    # A 2.8 mixer keeps TSL receivers in its state (and the snapshot); 404 since 2.9.
+    call("PUT", api("a", "/tally/receivers"), {"targets": ["127.0.0.1:8901"]}, ok=(200, 404))
     time.sleep(1.5)
     before = call("GET", api("a", "/state"))[1]["mes"][0]
 
@@ -163,6 +171,11 @@ def main():
           f"{after['program']} {after['preview']}")
     check("B has A's keyer on air", after["keyers"][0]["on"] and before["keyers"][0]["on"],
           json.dumps(after["keyers"][0])[:200])
+    tally = {t["id"]: t for t in call("GET", api("b", "/tally"))[1]}
+    check("B's tally: the programme and the keyer's source red, the preview green",
+          tally["in-2"]["program"] and tally["in-1"]["program"] and tally["in-3"]["preview"],
+          json.dumps(tally)[:200])
+    check("B's state has no TSL receivers", "tally_targets" not in call("GET", api("b", "/state"))[1])
 
     out, _ = sums.communicate(timeout=30)
     procs.remove(sums)

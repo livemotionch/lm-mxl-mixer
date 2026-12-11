@@ -112,8 +112,6 @@ sources list follows. Nothing restarts and nothing else on air moves.
   source, a layout's fixed source, what a media player shows.
 - An ME's outputs (`me<n>-pgm`, `me<n>-pvw`) come and go with it; a removed
   output's flow stays in the output domain until the domain is removed.
-- TSL numbers sources by their place in the list: adding a source moves the
-  numbers of those after it.
 - The `MIXER_INPUTS`, `MIXER_MES`, `MIXER_KEYERS_PER_ME`,
   `MIXER_DSKS`, `MIXER_SCENES` (default 1) and `MIXER_MEDIA_PLAYERS` of the
   environment give only the first start's topology (no saved state). A saved
@@ -383,12 +381,12 @@ Per source: `program` (on the programme of ME 1, through any re-entered ME, as
 background, during a transition, as a keyer's source while it is up, and
 what a scene on air shows) and `preview` (the preview bus of ME 1 and what it
 shows: a re-entered ME's programme, a scene's visible layers, all the way
-down). `GET /api/v1/tally`, `lm_mixer_tally`,
-the WebSocket state, and TSL UMD 5.0 over UDP to `TSL_TARGETS` /
-`PUT /api/v1/tally/receivers`: one display message per source (index = source
-number − 1 in the source list), RH, text and LH tally red (programme) or green
-(preview), brightness 3, the source's label as text; sent on change and once a
-second.
+down). `GET /api/v1/tally`, `lm_mixer_tally`, the WebSocket state and the
+IS-07 senders below. There is no TSL out (2.9; before: TSL UMD 5.0 over UDP to
+`TSL_TARGETS` / `PUT /api/v1/tally/receivers`): the stack lights its tally from
+the IS-07 senders and speaks TSL to the outside itself. `TSL_TARGETS` and
+`TSL_SCREEN` are ignored (one info line at start), `tally_targets` in a state,
+export or handover snapshot of 2.8 is ignored without a warning.
 
 **IS-07** (lm-mxl-stack `docs/tally-is07.md` §4.2.1): per mixer input `n`
 (`in-<n>`, also inputs added at run time; taken away with the input) two
@@ -453,7 +451,7 @@ during a transition).
 | `GET /keyers` | | All keyers |
 | `PATCH /keyers/{id}` | partial keyer settings (§2.3), `enabled` (FlowXer: on/off) | Keyer settings |
 | `POST /keyers/{id}/auto`, `/keyers/{id}/cut` | `{on?}` | Fade or cut on/off (toggle without `on`) |
-| `PATCH /sources/{id}` | `{label?, alpha?}` | Button and TSL label; empty: its own name again (`In 3`, `MP 1`, the state's `name`). `alpha` (2.2, inputs only, else 400): `auto`, `straight` or `premultiplied` (§2.3) |
+| `PATCH /sources/{id}` | `{label?, alpha?}` | Button and tally label; empty: its own name again (`In 3`, `MP 1`, the state's `name`). `alpha` (2.2, inputs only, else 400): `auto`, `straight` or `premultiplied` (§2.3) |
 | `PUT /sources/order` | `{order: [id, …]}` | The order of the buses' buttons: these first, the rest after in the order they had; an id that is no source is left out, one given twice is refused (400). The engine's own order (ids) does not move |
 | `GET /layouts` | | The layouts: `[{id, name, background, layers}]` (also `layouts` in the state) |
 | `POST /layouts` | `{id?, name, background?, layers?}` or `{id?, name, from: scene-n}` | Add a layout (`id` default `layout-<n>`; `from`: that scene's layers and background, it is then in the layout); answers the state with `layout`, the id |
@@ -481,7 +479,7 @@ during a transition).
 | `DELETE /media/clips/{n}`, `GET /media/clips/{n}/thumb` | | Delete a clip (a stinger on it has none); its thumbnail (the cut frame, PNG) |
 | `GET /media/clips/{n}/strip` | | Its filmstrip: 10 frames evenly through it, 160 × 90 each, side by side (PNG with alpha), to set the cut on |
 | `PATCH /media/players/{mp-n}` | `{still: n \| null}` | What a media player shows |
-| `GET /tally`, `PUT /tally/receivers` | `{targets: ["host:port"]}` | Tally (`[{id, label, program, preview, tally_of}]`, `tally_of` the NMOS resource as the IS-07 tag), TSL receivers |
+| `GET /tally` | | Tally (`[{id, label, program, preview, tally_of}]`, `tally_of` the NMOS resource as the IS-07 tag) |
 | `GET /inputs`, `/outputs`, `/engine` | | Reader states and counters (an input: `flow` with its `alpha`, `alpha` drawn, `alpha_setting`), output counters and mix times |
 | `GET /preview` | | WHEP/HLS URLs of the mosaic and where each picture is in it |
 | `GET /config`, `/config/export`, `POST /config/import` | | Settings in force; the operator state as one JSON document (with the topology: an import changes it, on air or not) |
@@ -495,8 +493,8 @@ and `/metrics` (Prometheus) are at the root. The UI is at `/`.
 `MIXER_STATE_DIR/state.json` (written within a second of a change, and at
 shutdown): the topology (§1.5), source labels and their order, the inputs'
 `alpha` settings that aren't `auto` (2.2), per ME the buses, transition, ties, FTB time and the
-keyer settings, the scenes, the layouts, what each media player shows, the TSL
-receivers. The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
+keyer settings, the scenes, the layouts, what each media player shows (2.8 and older:
+also the TSL receivers, `tally_targets`, ignored since 2.9). The stills are in `MIXER_STATE_DIR/media` (§2.3b). Keyers come back off air.
 `connections.json`: the IS-05 connections, re-applied at start.
 
 ### 3.3 NMOS

@@ -2,6 +2,19 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.9.0
+
+- **No TSL out**: the mixer's tally goes out only over IS-07 (its tally
+  senders on the NMOS node) and `GET /api/v1/tally`; the stack lights its
+  tally from those and speaks TSL to the outside itself. Gone: the TSL UMD
+  5.0 sender (UDP), `TSL_TARGETS`, `TSL_SCREEN`, `PUT /api/v1/tally/receivers`
+  (404 now), `tally_targets` in the saved state, the config export and
+  `GET /api/v1/state`, the TSL receivers in the UI's settings.
+- **Compatible with 2.8**: a `state.json`, a config export or a handover
+  snapshot with `tally_targets` loads as before (the field is ignored, no
+  warning); a handover from 2.8.3 to 2.9.0 works. `TSL_TARGETS` or
+  `TSL_SCREEN` still set: one info line at start, nothing else.
+
 ## 2.8.3
 
 - **The standby check by presence** (mxl-handover v0.3.0): every mixer

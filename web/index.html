@@ -155,12 +155,6 @@ td code { font-size: .75rem; color: var(--muted); }
   </div>
   <div id="view-settings" class="hidden">
     <section>
-      <h2>Tally (TSL UMD 5.0, UDP)</h2>
-      <label>Receivers <input id="tsl" style="width:28rem" placeholder="10.0.0.40:8900, 10.0.0.41:8900"></label>
-      <button class="btn" id="tsl-save">Save</button>
-      <p class="muted">Red: on the programme of ME 1 (also through re-entered MEs). Green: on its preview. Display index = source number − 1.</p>
-    </section>
-    <section>
       <h2>Configuration</h2>
       <button class="btn" id="export">Export</button>
       <label class="btn" style="display:inline-flex">Import <input type="file" id="import" accept="application/json" class="hidden"></label>
@@ -340,7 +334,6 @@ function renderIo() {
 }
 
 function renderSettings() {
-  if (document.activeElement !== $("tsl")) $("tsl").value = (S.tally_targets || []).join(", ");
   if (cfg) $("cfg").textContent = JSON.stringify(cfg, null, 2);
 }
 
@@ -411,7 +404,6 @@ async function sendTbar(v) {
 $("tbar").addEventListener("pointerdown", () => tbarDragging = true);
 $("tbar").addEventListener("pointerup", () => tbarDragging = false);
 $("tbar").addEventListener("input", (e) => sendTbar(e.target.value / 1000));
-$("tsl-save").onclick = () => api("PUT", "/tally/receivers", { targets: $("tsl").value.split(",").map(s => s.trim()).filter(Boolean) });
 $("export").onclick = () => { location.href = "api/v1/config/export"; };
 $("import").onchange = async (e) => { const f = e.target.files[0]; if (!f) return; const j = await post("/config/import", JSON.parse(await f.text())); if (j.warnings && j.warnings.length) toast(j.warnings.join("; ")); };
 document.addEventListener("keydown", (e) => {

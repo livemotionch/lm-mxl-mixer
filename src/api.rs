@@ -2,7 +2,7 @@
 //! `/metrics` and the embedded UI. Routes and bodies follow FlowXer's where
 //! there is an equivalent (`/mixer/cut`, `/mixer/auto`, `/mixer/preview`,
 //! `/mixer/take`, `/mixer/position`, `/mixer/fade-to-black`,
-//! `/panels/{id}/transition`, `/keyers/{id}`, `/tally/receivers`,
+//! `/panels/{id}/transition`, `/keyers/{id}`,
 //! `/config/export`, `/config/import`).
 
 use std::sync::Arc;
@@ -147,12 +147,6 @@ struct OrderBody {
     order: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct TallyTargets {
-    #[serde(alias = "receivers")]
-    targets: Vec<Value>,
-}
-
 fn me_json(app: &App) -> Json<Value> {
     Json(app.shared.control().snapshot())
 }
@@ -273,7 +267,6 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/media/clips/{n}/thumb", get(clip_thumb))
         .route("/api/v1/media/clips/{n}/strip", get(clip_strip))
         .route("/api/v1/tally", get(tally))
-        .route("/api/v1/tally/receivers", put(tally_receivers))
         .route(
             "/api/v1/topology",
             get(topology).put(topology_put).patch(topology_put),
@@ -1085,32 +1078,6 @@ async fn tally(State(app): State<App>) -> Json<Value> {
             v
         })
         .collect::<Vec<_>>()))
-}
-
-async fn tally_receivers(State(app): State<App>, Json(b): Json<TallyTargets>) -> ApiResult {
-    let mut targets = Vec::new();
-    for t in b.targets {
-        let s = match &t {
-            Value::String(s) => s.clone(),
-            Value::Object(o) => match (
-                o.get("host").and_then(|v| v.as_str()),
-                o.get("port").and_then(|v| v.as_u64()),
-            ) {
-                (Some(h), Some(p)) => format!("{h}:{p}"),
-                _ => return Err(bad("receiver: expected \"host:port\" or {host, port}")),
-            },
-            _ => return Err(bad("receiver: expected \"host:port\" or {host, port}")),
-        };
-        if s.parse::<std::net::SocketAddr>().is_err() && !s.contains(':') {
-            return Err(bad(format!("receiver {s:?}: expected host:port")));
-        }
-        targets.push(s);
-    }
-    command(&app, |c| {
-        c.tally_targets = targets;
-        c.revision += 1;
-        Ok(())
-    })
 }
 
 async fn topology(State(app): State<App>) -> Json<Value> {

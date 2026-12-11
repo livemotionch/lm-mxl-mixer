@@ -231,7 +231,8 @@ pub struct Saved {
     /// The scenes (missing before 1.1)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scenes: Vec<SceneConfig>,
-    pub tally_targets: Vec<String>,
+    // `tally_targets` (TSL receivers, before 2.9) in an older state, export or
+    // handover snapshot is ignored like every unknown field.
     /// Inputs whose alpha isn't `auto`, by id (2.2)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub alpha: BTreeMap<String, AlphaSetting>,
@@ -285,7 +286,6 @@ pub struct Control {
     pub tally_time: u64,
     /// Notified when the tally changed (the IS-07 sources follow at once)
     pub tally_changed: std::sync::Arc<tokio::sync::Notify>,
-    pub tally_targets: Vec<String>,
     /// The layouts, for every scene
     pub layouts: Vec<Layout>,
     pub scenes: Vec<SceneConfig>,
@@ -322,7 +322,6 @@ impl Control {
             order: Vec::new(),
             mes: Vec::new(),
             settings: Vec::new(),
-            tally_targets: config.tsl_targets.clone(),
             layouts: Layout::presets(),
             scenes: Vec::new(),
             scene_runtime: Vec::new(),
@@ -1797,7 +1796,6 @@ impl Control {
             layouts: Some(self.layouts.clone()),
             media_players: self.players.clone(),
             scenes: self.scenes.clone(),
-            tally_targets: self.tally_targets.clone(),
             // Only inputs there are.
             alpha: self
                 .alpha
@@ -1887,7 +1885,6 @@ impl Control {
                 warnings.push(format!("media player {}: {}", j + 1, e.message));
             }
         }
-        self.tally_targets = saved.tally_targets.clone();
         self.changed();
         warnings
     }
@@ -1947,7 +1944,6 @@ impl Control {
             "layouts": self.layouts,
             "scenes": self.scenes_json(),
             "media": self.media_json(),
-            "tally_targets": self.tally_targets,
         })
     }
 }
@@ -2474,6 +2470,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.set_transition(1, bad).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn tally_targets_of_an_older_state_are_ignored() {
+        // A state, export or handover snapshot of 2.8 and older has the TSL
+        // receivers (`tally_targets`): it loads as ever, without a warning.
+        let mut c = Control::new(&config());
+        c.set_label("in-1", "Cam 1").unwrap();
+        let mut v = serde_json::to_value(c.saved()).unwrap();
+        v["tally_targets"] = json!(["10.0.0.40:8900"]);
+        let old: Saved = serde_json::from_value(v).unwrap();
+        assert_eq!(old, c.saved());
+        let mut d = Control::new(&config());
+        assert!(d.apply(&old).is_empty());
+        assert_eq!(d.sources[0].label, "Cam 1");
+        let out = serde_json::to_value(d.saved()).unwrap();
+        assert!(out.get("tally_targets").is_none());
+        assert!(d.snapshot().get("tally_targets").is_none());
     }
 
     #[test]

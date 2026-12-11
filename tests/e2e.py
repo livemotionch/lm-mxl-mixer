@@ -119,6 +119,8 @@ def main():
         "MIXER_FORMAT": FMT, "MIXER_INPUTS": "4", "MIXER_KEY_INPUTS": "1", "MIXER_MES": "2",
         "MIXER_KEYERS_PER_ME": "2", "MIXER_DSKS": "1", "NMOS_SEED": "e2e-mixer",
         "WEB_PORT": str(WEB), "NMOS_PORT": str(NMOS), "MIXER_THREADS": "2", "LOG_LEVEL": "info",
+        # TSL receivers of 2.8 and older: ignored since 2.9 (tally over IS-07).
+        "TSL_TARGETS": "127.0.0.1:8900",
     })
     # A mixer of 1.1 with a key input routed to the key source: 1.2 makes it
     # input 4 and keeps its route. Its SuperSource (inputs 1 and 2 side by
@@ -129,7 +131,7 @@ def main():
                "super_sources": [{"background": "#000000", "rate_ms": 0, "boxes": [
                    {"enabled": True, "source": "in-1", "x": 0, "y": 0, "w": 0.5, "h": 1, "fit": "stretch"},
                    {"enabled": True, "source": "in-2", "x": 0.5, "y": 0, "w": 0.5, "h": 1, "fit": "stretch"}]}],
-               "labels": {"key-1": "Key 1", "ssrc-1": "Split"}},
+               "labels": {"key-1": "Key 1", "ssrc-1": "Split"}, "tally_targets": ["127.0.0.1:8900"]},
               open(f"{ROOT}/state/state.json", "w"))
     json.dump([{"role": "receiver", "key": "key-1", "master_enable": True, "peer_id": None,
                 "mxl_domain_id": key_domain, "mxl_flow_id": key_flow}], open(f"{ROOT}/state/connections.json", "w"))
@@ -431,6 +433,18 @@ def main():
     exported = call("GET", f"{API}/config/export")
     imported = call("POST", f"{API}/config/import", exported)
     check("config export/import", imported.get("warnings") == [], str(imported.get("warnings")))
+    # An export of 2.8 has TSL receivers: ignored, no warning; no TSL API any more.
+    imported = call("POST", f"{API}/config/import", dict(exported, tally_targets=["127.0.0.1:8900"]))
+    check("config import with TSL receivers (2.8)", imported.get("warnings") == []
+          and "tally_targets" not in call("GET", f"{API}/state"), str(imported.get("warnings")))
+    try:
+        call("PUT", f"{API}/tally/receivers", {"targets": ["127.0.0.1:8900"]})
+        check("no TSL receivers API", False)
+    except RuntimeError as e:
+        check("no TSL receivers API", ": 404 " in str(e) or ": 405 " in str(e), str(e))
+    log = open(f"{ROOT}/mixer.log").read()
+    check("TSL_TARGETS: one info line, no warning", log.count("TSL_TARGETS") == 1
+          and not any("WARN" in l and ("TSL" in l or "tally_targets" in l) for l in log.splitlines()))
 
     # Restart: the routes (IS-05) and the state come back.
     mixer.send_signal(signal.SIGTERM)

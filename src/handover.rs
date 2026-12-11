@@ -153,4 +153,19 @@ mod tests {
         a.set_keyer(0, Some(true), false).unwrap();
         assert!(a.animating(), "a keyer fading in");
     }
+
+    #[test]
+    fn a_snapshot_of_2_8_loads() {
+        // 2.8's snapshot has the TSL receivers in its saved state.
+        let v = serde_json::json!({
+            "saved": {"labels": {"in-1": "Cam 1"}, "mes": [], "media_players": [],
+                      "tally_targets": ["10.0.0.40:8900"]},
+            "live": [],
+            "connections": [],
+            "version": "2.8.3",
+        });
+        let s: super::Snapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(s.saved.labels["in-1"], "Cam 1");
+        assert_eq!(s.version, "2.8.3");
+    }
 }
