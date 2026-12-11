@@ -590,7 +590,9 @@ from `NMOS_*` (README). Shutdown deletes every resource, the Node last.
 
 ### 4.1 Updates without interruption (2.8)
 
-lm-mxl-stack docs/function-handover.md is the contract; `src/handover.rs`.
+lm-mxl-stack docs/function-handover.md is the contract; the crate
+[mxl-handover](https://github.com/livemotionch/mxl-handover) (2.8.2) does the
+state machine, routes and guard, `src/handover.rs` the mixer's part.
 
 - `LM_HANDOVER=standby`: started next to the running mixer (same
   `NMOS_SEED`, `MXL_OUTPUT_DOMAIN_DIR` and state directory, its own

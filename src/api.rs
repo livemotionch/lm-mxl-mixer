@@ -281,10 +281,13 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/config", get(config))
         .route("/api/v1/config/export", get(export))
         .route("/api/v1/config/import", post(import))
-        .merge(crate::handover::router())
+        .merge(mxl_handover::router(
+            app.shared.handover.clone(),
+            Arc::new(crate::handover::Mixer(app.clone())),
+        ))
         .layer(axum::middleware::from_fn_with_state(
-            app.clone(),
-            crate::handover::guard,
+            app.shared.handover.clone(),
+            mxl_handover::guard,
         ))
         .with_state(app)
 }

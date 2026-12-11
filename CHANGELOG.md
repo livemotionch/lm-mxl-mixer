@@ -2,6 +2,16 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.8.2
+
+- **The handover from mxl-handover** (github.com/livemotionch/mxl-handover
+  v0.1.0): the state machine, the start-up check, the routes and the control
+  guard are that crate's now, shared with the functions that follow;
+  `src/handover.rs` keeps only what is the mixer's (`mxl_handover::Function`:
+  its snapshot, loading it, the media pool read again, when something
+  moves). The same API and behaviour; refusals say "function" instead of
+  "mixer". `tests/handover_e2e.py`: 19 checks pass.
+
 ## 2.8.1
 
 - **A warm standby**: once it has the state, a standby draws every frame
