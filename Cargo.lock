@@ -1033,7 +1033,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lm-mxl-mixer"
-version = "2.8.2"
+version = "2.8.3"
 dependencies = [
  "ash",
  "axum",
@@ -1149,8 +1149,8 @@ dependencies = [
 
 [[package]]
 name = "mxl-handover"
-version = "0.1.0"
-source = "git+https://github.com/livemotionch/mxl-handover?tag=v0.1.0#90ce18e4053c7c841890b886e1d8f2308ac45d62"
+version = "0.3.0"
+source = "git+https://github.com/livemotionch/mxl-handover?tag=v0.3.0#9d4bfdbc621950245a91d81b268443d1f24d0e7f"
 dependencies = [
  "axum",
  "libc",

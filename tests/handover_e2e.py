@@ -118,6 +118,7 @@ def main():
     procs.append(sums)
     time.sleep(1)
 
+    check("A holds its presence lock", os.path.exists(f"{ROOT}/state/.mxl-handover.lock"))
     b = mixer("b", env, {"LM_HANDOVER": "standby"})
     st = call("GET", api("b", "/handover"))[1]
     check("B is a standby", st["phase"] == "standby", st["phase"])

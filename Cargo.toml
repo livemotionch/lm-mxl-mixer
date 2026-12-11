@@ -1,6 +1,6 @@
 [package]
 name = "lm-mxl-mixer"
-version = "2.8.2"
+version = "2.8.3"
 edition = "2021"
 rust-version = "1.97"
 description = "Vision mixer for MXL, drawn on the CPU or a GPU"
@@ -24,7 +24,7 @@ libc = "0.2"
 # (scripts/build-mxl.sh builds it with fabrics off).
 mxl = { git = "https://github.com/dmf-mxl/mxl", rev = "218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7", features = ["mxl-not-built"] }
 mxl-sys = { git = "https://github.com/dmf-mxl/mxl", rev = "218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7", features = ["mxl-not-built"] }
-mxl-handover = { git = "https://github.com/livemotionch/mxl-handover", tag = "v0.1.0" }
+mxl-handover = { git = "https://github.com/livemotionch/mxl-handover", tag = "v0.3.0" }
 mxl-nmos = { git = "https://github.com/livemotionch/mxl-nmos", tag = "v0.2.0-lm.1", features = ["events"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -2,6 +2,14 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.8.3
+
+- **The standby check by presence** (mxl-handover v0.3.0): every mixer
+  holds a shared lock on `.mxl-handover.lock` in `MIXER_STATE_DIR`; one
+  started with `LM_HANDOVER=standby` is a standby when another holds it (or
+  writes any flow in the output domain), no longer by the programme flow
+  alone. Taken before any flow is opened, held for the whole run.
+
 ## 2.8.2
 
 - **The handover from mxl-handover** (github.com/livemotionch/mxl-handover

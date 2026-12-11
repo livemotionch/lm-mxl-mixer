@@ -74,6 +74,25 @@ async fn run(config: Config) -> ExitCode {
             format!("MIXER_STATE_DIR {}: {e}", config.state_dir.display()),
         );
     }
+    // An update without interruption (mxl-handover): a standby only while
+    // another process of this mixer runs (its presence lock in the state
+    // directory, or a flow it writes). Before any flow is opened; the
+    // presence is held for the whole run.
+    let (handover, _presence) = match Handover::start(&config.state_dir, &config.output_domain_dir)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            return fail(
+                EX_CONFIG,
+                format!(
+                    "MIXER_STATE_DIR {}: presence lock: {e}",
+                    config.state_dir.display()
+                ),
+            )
+        }
+    };
+    let handover = std::sync::Arc::new(handover);
+    let standby = handover.is_standby();
     let api = match mxlio::load() {
         Ok(a) => a,
         Err(e) => return fail(EX_UNAVAILABLE, e),
@@ -113,13 +132,6 @@ async fn run(config: Config) -> ExitCode {
     };
     let cleanup = config.cleanup_on_exit && !foreign;
 
-    // An update without interruption (mxl-handover): a standby only while
-    // another mixer writes the flows it takes over.
-    let handover = std::sync::Arc::new(Handover::at_start(
-        &config.output_domain_dir,
-        engine::outputs::flow_id(&config.seed, "pgm"),
-    ));
-    let standby = handover.is_standby();
     let abort = |config: &Config, code: u8, msg: String| {
         if created {
             let _ = domain::remove_output_domain(&config.output_domain_dir, &config.scan_path);
