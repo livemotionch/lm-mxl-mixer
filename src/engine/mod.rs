@@ -288,7 +288,9 @@ pub fn run(
                         .unwrap_or_else(|| VideoInput::new(id.clone()))
                 })
                 .collect();
-            drop(old);
+            for (_, gone) in old {
+                gone.close(&mut instances);
+            }
             mes = t.mes.len();
             n_scenes = t.scenes.len();
             outputs.sync(&config, &t);
@@ -329,7 +331,7 @@ pub fn run(
             let writable = compositor.name() == "gpu";
             let gpu_flows = compositor.gpu_flows();
             for input in inputs.iter_mut() {
-                input.set_route(routes.get(&input.name).cloned());
+                input.set_route(&mut instances, routes.get(&input.name).cloned());
                 input.writable = writable;
                 input.gpu_flows = gpu_flows;
             }
@@ -627,7 +629,7 @@ pub fn run(
 
         // Programme audio for this frame.
         if let Some(a) = audio.as_mut() {
-            a.set_routes(&lock(&shared.audio_routes));
+            a.set_routes(&mut instances, &lock(&shared.audio_routes));
             let t1 = clock.index_to_time(&rate, n + 1);
             let (w0, w1) = {
                 let c = lock(&shared.control);

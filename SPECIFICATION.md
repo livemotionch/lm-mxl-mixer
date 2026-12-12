@@ -71,7 +71,9 @@ Flow ids are UUIDv5 of `NMOS_SEED` and the key, so they stay across restarts.
   `MIXER_HOLD_MAX_S` (default 10 s), also when the writer stopped or its flow
   went away (the reader of the held grain stays open until a new grain comes).
   After that, or with nothing ever read: black (`missed`). A flow re-created by
-  its writer (new inode) is opened again.
+  its writer (new inode) is opened again. Inputs (video and audio) are
+  opened and closed on a thread of their own (`mxl-opener`, 2.9.2), never on
+  the engine's: the last grain is held until the new reader is there.
 - The output never waits for an input. A frame the engine could not start in
   time (more than a grain late) is skipped (`lm_mixer_frames_missed_total`).
 

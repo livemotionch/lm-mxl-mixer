@@ -2,6 +2,16 @@
 
 Earlier versions (up to 2.0.0) are described in their commit messages.
 
+## 2.9.2
+
+- **Inputs opened off the engine thread**: making an MXL instance, opening
+  an input's reader (video or audio) and closing it run on a thread of
+  their own (`mxl-opener`); the engine asks and takes the reader at a later
+  frame, holding the last grain meanwhile. Why: when a player re-created
+  its flows (a restart), the engine reopened three inputs within one frame
+  and took 80 ms on the dev VM: 4 grains skipped, 3 missing in the
+  programme.
+
 ## 2.9.1
 
 - **Real-time drawing threads** (`MIXER_RT_PRIORITY`, off by default, 1–49):

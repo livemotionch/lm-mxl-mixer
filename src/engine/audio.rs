@@ -19,6 +19,8 @@ struct AudioIn {
     name: String,
     route: Option<Route>,
     reader: Option<AudioReader>,
+    /// The reader being opened on the opener thread
+    pending: Option<std::sync::mpsc::Receiver<Result<AudioReader, String>>>,
     retry_at: u64,
     error: Option<String>,
     /// Samples read (per channel) for this frame
@@ -111,6 +113,7 @@ impl AudioPath {
                     name: k,
                     route: None,
                     reader: None,
+                    pending: None,
                     retry_at: 0,
                     error: None,
                     buf: Vec::new(),
@@ -128,26 +131,52 @@ impl AudioPath {
         }))
     }
 
-    pub fn set_routes(&mut self, routes: &[Option<Route>]) {
+    pub fn set_routes(&mut self, instances: &mut Instances, routes: &[Option<Route>]) {
         for (a, r) in self.inputs.iter_mut().zip(routes) {
             if a.route != *r {
                 a.route = r.clone();
-                a.reader = None;
+                if let Some(old) = a.reader.take() {
+                    instances.discard(old);
+                }
+                a.pending = None;
                 a.retry_at = 0;
             }
         }
     }
 
+    /// Readers asked of the opener thread (at most once a second), taken
+    /// once they are there.
     fn open(&mut self, api: &Api, instances: &mut Instances, now: u64) {
+        use std::sync::mpsc::TryRecvError;
         for a in &mut self.inputs {
             let Some(route) = &a.route else { continue };
-            if a.reader.is_some() || now < a.retry_at {
+            if a.reader.is_some() {
                 continue;
             }
-            a.retry_at = now + 1_000_000_000;
-            let r = instances
-                .get(api, &route.domain)
-                .and_then(|i| i.audio_reader(route.flow).map_err(|e| e.to_string()));
+            let r = match &a.pending {
+                Some(rx) => match rx.try_recv() {
+                    Ok(r) => {
+                        a.pending = None;
+                        r
+                    }
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => {
+                        a.pending = None;
+                        continue;
+                    }
+                },
+                None => {
+                    if now >= a.retry_at {
+                        a.retry_at = now + 1_000_000_000;
+                        let (api, route) = (api.clone(), route.clone());
+                        a.pending = Some(instances.ask(move |domains| {
+                            crate::engine::inputs::instance(domains, &api, &route.domain)
+                                .and_then(|i| i.audio_reader(route.flow).map_err(|e| e.to_string()))
+                        }));
+                    }
+                    continue;
+                }
+            };
             match r {
                 Ok(r) if r.rate.numerator == 48_000 => {
                     tracing::info!(
@@ -229,7 +258,9 @@ impl AudioPath {
                         instances.evict(r.instance());
                     }
                     a.error = Some(e.to_string());
-                    a.reader = None;
+                    if let Some(old) = a.reader.take() {
+                        instances.discard(old);
+                    }
                 }
             }
         }

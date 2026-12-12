@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -102,6 +103,8 @@ pub struct VideoInput {
     open: Option<Open>,
     /// A reader that went away, kept while its last grain is held
     stale: Option<Open>,
+    /// The reader being opened on the opener thread ([`Instances::ask`])
+    pending: Option<Receiver<Result<Open, (InputState, String)>>>,
     /// The grain drawn last and whether it is in `stale`
     last: Option<(Grain, bool)>,
     /// TAI time the last grain was new
@@ -144,38 +147,154 @@ pub struct InputFrame {
     pub premultiplied: bool,
 }
 
-/// MXL instances by domain directory, shared by all inputs.
+/// The MXL instances by domain directory, on the opener thread.
+pub type Domains = HashMap<PathBuf, Arc<Instance>>;
+
+type Job = Box<dyn FnOnce(&mut Domains) + Send>;
+
+/// MXL instances by domain directory, shared by all inputs (video and
+/// audio), kept by a thread of their own (`mxl-opener`). Making an
+/// instance, opening a reader and closing them all take longer than a frame
+/// at times: a player that re-created its flows held the engine 80 ms on
+/// the dev VM, and the grains it missed were never written. The engine
+/// thread only asks ([`Instances::ask`]) and takes the reader at a later
+/// frame (meanwhile the last grain is held); a reader or an instance it no
+/// longer needs is closed there too ([`Instances::discard`]).
 #[derive(Default)]
 pub struct Instances {
-    map: HashMap<PathBuf, Arc<Instance>>,
+    tx: Option<mpsc::Sender<Job>>,
 }
 
 impl Instances {
-    pub fn get(&mut self, api: &Api, domain: &Path) -> Result<Arc<Instance>, String> {
-        if let Some(i) = self.map.get(domain) {
-            return Ok(i.clone());
+    fn run(&mut self, job: Job) {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("mxl-opener".into())
+                .spawn(move || {
+                    let mut domains = Domains::new();
+                    for job in rx {
+                        let run = std::panic::AssertUnwindSafe(|| job(&mut domains));
+                        if std::panic::catch_unwind(run).is_err() {
+                            tracing::error!("mxl-opener: a job panicked");
+                        }
+                    }
+                })
+                .expect("the MXL opener thread");
+            tx
+        });
+        if let Err(mpsc::SendError(job)) = tx.send(job) {
+            // Never: the thread ends only when this handle goes.
+            tracing::error!("mxl-opener is gone: running a job on the engine thread");
+            job(&mut Domains::new());
         }
-        let i = Instance::new(api, domain)?;
-        self.map.insert(domain.to_path_buf(), i.clone());
-        Ok(i)
     }
 
-    /// Stop handing out `instance` for its domain: the next `get` makes a
+    /// `f` on the opener thread, in the order asked; its result at a later
+    /// frame. A result no longer wanted (the receiver dropped) is dropped
+    /// there.
+    pub fn ask<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce(&mut Domains) -> T + Send + 'static,
+    ) -> Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        self.run(Box::new(move |d| {
+            let _ = tx.send(f(d));
+        }));
+        rx
+    }
+
+    /// Closed on the opener thread (a reader, its mappings, the last
+    /// reference to an instance).
+    pub fn discard<T: Send + 'static>(&mut self, x: T) {
+        self.run(Box::new(move |_| drop(x)));
+    }
+
+    /// Stop handing out `instance` for its domain: the next open makes a
     /// new one. An MXL instance keeps one reader per flow id while anything
     /// holds it (a held grain does), so a flow its writer re-created would
     /// otherwise be opened again as the same invalid reader. Readers of the
-    /// old instance keep it alive until they are dropped.
+    /// old instance keep it alive until they are dropped. Asked before the
+    /// open that follows, so done before it.
     pub fn evict(&mut self, instance: &Arc<Instance>) {
-        if self
-            .map
-            .get(&instance.domain)
-            .is_some_and(|i| Arc::ptr_eq(i, instance))
-        {
-            tracing::info!(
-                "MXL domain {}: a new instance for re-created flows",
-                instance.domain.display()
-            );
-            self.map.remove(&instance.domain);
+        let instance = instance.clone();
+        self.run(Box::new(move |domains| {
+            if domains
+                .get(&instance.domain)
+                .is_some_and(|i| Arc::ptr_eq(i, &instance))
+            {
+                tracing::info!(
+                    "MXL domain {}: a new instance for re-created flows",
+                    instance.domain.display()
+                );
+                domains.remove(&instance.domain);
+            }
+        }));
+    }
+}
+
+/// On the opener thread: the domain's instance, made on first use.
+pub fn instance(domains: &mut Domains, api: &Api, domain: &Path) -> Result<Arc<Instance>, String> {
+    if let Some(i) = domains.get(domain) {
+        return Ok(i.clone());
+    }
+    let i = Instance::new(api, domain)?;
+    domains.insert(domain.to_path_buf(), i.clone());
+    Ok(i)
+}
+
+/// On the opener thread: a reader of the route's flow, its grains mapped
+/// for a GPU when `writable`.
+fn open_flow(
+    domains: &mut Domains,
+    api: &Api,
+    name: &str,
+    route: &Route,
+    writable: bool,
+) -> Result<Open, (InputState, String)> {
+    let inst = instance(domains, api, &route.domain).map_err(|e| (InputState::Waiting, e))?;
+    let def = inst
+        .flow_def(route.flow)
+        .map_err(|e| (InputState::Waiting, format!("flow {}: {e}", route.flow)))?;
+    let flow = InputFlow::parse(&def).map_err(|e| (InputState::Unsupported, e))?;
+    if let Some(why) = flow.unsupported() {
+        return Err((InputState::Unsupported, why));
+    }
+    let reader = inst
+        .video_reader(route.flow)
+        .map_err(|e| (InputState::Waiting, format!("reader: {e}")))?;
+    let rate = reader
+        .grain_rate()
+        .map_err(|e| (InputState::Waiting, format!("rate: {e}")))?;
+    let files = writable.then(|| grain_files(&reader, &route.domain, route.flow, name));
+    Ok(Open {
+        reader,
+        flow,
+        rate,
+        inode: mxlio::flow_inode(&route.domain, route.flow),
+        mapped: Arc::new(()),
+        domain: route.domain.clone(),
+        flow_id: route.flow,
+        files,
+    })
+}
+
+/// The grains mapped writable for a GPU; `None` when that failed (copied).
+fn grain_files(
+    reader: &VideoReader,
+    domain: &Path,
+    flow: Uuid,
+    name: &str,
+) -> Option<mxlio::GrainFiles> {
+    match reader
+        .grain_count()
+        .map_err(|e| e.to_string())
+        .and_then(|c| mxlio::GrainFiles::open(domain, flow, c).map_err(|e| e.to_string()))
+    {
+        Ok(f) => Some(f),
+        Err(e) => {
+            tracing::warn!("{name}: grains not mapped for the GPU ({e}): copied");
+            None
         }
     }
 }
@@ -225,6 +344,7 @@ impl VideoInput {
             route: None,
             open: None,
             stale: None,
+            pending: None,
             last: None,
             last_new: 0,
             retry_at: 0,
@@ -257,68 +377,73 @@ impl VideoInput {
 
     /// A new route (`None`: unrouted). The current picture is held until the
     /// new flow has a grain.
-    pub fn set_route(&mut self, route: Option<Route>) {
+    pub fn set_route(&mut self, instances: &mut Instances, route: Option<Route>) {
         if self.route == route {
             return;
         }
         self.route = route;
-        self.retire();
+        self.pending = None;
+        self.retire(instances);
         if self.route.is_none() {
-            self.stale = None;
+            if let Some(s) = self.stale.take() {
+                instances.discard(s);
+            }
             self.last = None;
             self.state = InputState::NoRoute;
         }
         self.retry_at = 0;
     }
 
-    /// Keep the current reader only for the held grain.
-    fn retire(&mut self) {
+    /// Keep the current reader only for the held grain (closed otherwise,
+    /// on the opener thread).
+    fn retire(&mut self, instances: &mut Instances) {
         if let Some(o) = self.open.take() {
-            if let Some((_, in_stale)) = &mut self.last {
-                if !*in_stale {
+            match &mut self.last {
+                Some((_, in_stale)) if !*in_stale => {
                     self.stale = Some(o);
                     *in_stale = true;
                 }
+                _ => instances.discard(o),
             }
         }
     }
 
+    /// Everything it holds closed on the opener thread (an input the
+    /// topology no longer has).
+    pub fn close(mut self, instances: &mut Instances) {
+        self.pending = None;
+        instances.discard((self.open.take(), self.stale.take()));
+    }
+
+    /// The reader: asked of the opener thread (at most once per
+    /// `RETRY_NS`), taken once it is there.
     fn try_open(&mut self, api: &Api, instances: &mut Instances, now: u64) {
         let Some(route) = self.route.clone() else {
             return;
         };
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    return;
+                }
+            };
+            self.pending = None;
+            self.opened(&route, result);
+            return;
+        }
         if now < self.retry_at {
             return;
         }
         self.retry_at = now + RETRY_NS;
-        let result = (|| -> Result<Open, (InputState, String)> {
-            let inst = instances
-                .get(api, &route.domain)
-                .map_err(|e| (InputState::Waiting, e))?;
-            let def = inst
-                .flow_def(route.flow)
-                .map_err(|e| (InputState::Waiting, format!("flow {}: {e}", route.flow)))?;
-            let flow = InputFlow::parse(&def).map_err(|e| (InputState::Unsupported, e))?;
-            if let Some(why) = flow.unsupported() {
-                return Err((InputState::Unsupported, why));
-            }
-            let reader = inst
-                .video_reader(route.flow)
-                .map_err(|e| (InputState::Waiting, format!("reader: {e}")))?;
-            let rate = reader
-                .grain_rate()
-                .map_err(|e| (InputState::Waiting, format!("rate: {e}")))?;
-            Ok(Open {
-                reader,
-                flow,
-                rate,
-                inode: mxlio::flow_inode(&route.domain, route.flow),
-                mapped: Arc::new(()),
-                domain: route.domain.clone(),
-                flow_id: route.flow,
-                files: None,
-            })
-        })();
+        let (api, name, writable) = (api.clone(), self.name.clone(), self.writable);
+        self.pending =
+            Some(instances.ask(move |domains| open_flow(domains, &api, &name, &route, writable)));
+    }
+
+    fn opened(&mut self, route: &Route, result: Result<Open, (InputState, String)>) {
         match result {
             Ok(o) => {
                 tracing::info!(
@@ -361,7 +486,7 @@ impl VideoInput {
             if inode != o.inode {
                 tracing::info!("{}: the flow was re-created; opening it again", self.name);
                 instances.evict(o.reader.instance());
-                self.retire();
+                self.retire(instances);
                 self.retry_at = 0;
             }
         }
@@ -432,7 +557,7 @@ impl VideoInput {
                         instances.evict(o.reader.instance());
                     }
                     self.error = Some(e.to_string());
-                    self.retire();
+                    self.retire(instances);
                 }
             }
         }
@@ -442,7 +567,9 @@ impl VideoInput {
             }
             // The stale reader is no longer needed once a grain of the
             // current one is drawn.
-            self.stale = None;
+            if let Some(s) = self.stale.take() {
+                instances.discard(s);
+            }
             self.last = Some((g, false));
             self.last_new = now;
             self.state = if late {
@@ -475,21 +602,8 @@ impl VideoInput {
             self.open.as_mut()
         }?;
         if writable && o.files.is_none() {
-            o.files = Some(
-                match o
-                    .reader
-                    .grain_count()
-                    .map_err(|e| e.to_string())
-                    .and_then(|c| {
-                        mxlio::GrainFiles::open(&o.domain, o.flow_id, c).map_err(|e| e.to_string())
-                    }) {
-                    Ok(f) => Some(f),
-                    Err(e) => {
-                        tracing::warn!("{name}: grains not mapped for the GPU ({e}): copied");
-                        None
-                    }
-                },
-            );
+            // A GPU took over after the reader was opened.
+            o.files = Some(grain_files(&o.reader, &o.domain, o.flow_id, name));
         }
         let writable = o
             .files
