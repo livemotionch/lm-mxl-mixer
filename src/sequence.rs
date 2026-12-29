@@ -182,7 +182,7 @@ pub fn unpack(
                 if !entry.is_file() {
                     continue;
                 }
-                let name = entry.name().to_string();
+                let name = entry.name().map_err(|e| format!("ZIP: {e}"))?.to_string();
                 let size = entry.size();
                 take(&name, size, &mut entry)?;
             }

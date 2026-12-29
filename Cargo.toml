@@ -35,7 +35,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.23", features = ["v4", "v5", "serde"] }
 tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # The GPU compositor (feature `gpu`, docs/gpu-backend.md): Vulkan loaded at
 # run time, the shaders in WGSL compiled to SPIR-V at start.
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"], optional = true }
